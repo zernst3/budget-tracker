@@ -819,6 +819,15 @@ impl FundService {
         // The buffer fronts the cash now; the installments restore it (D7). The
         // tracking row stays is_fund_draw=false and is excluded via its obligation.
         fund.balance -= price;
+        // Clear the category triage just assigned (SERVICE-TX-1 caller sets
+        // txn.category_id BEFORE dispatching to this treatment): the tracking row
+        // must be uncategorized like the brand-new-purchase path's
+        // `purchase_txn(.., None, ..)`, or CATEGORY_SPENT_SQL — which excludes a
+        // buffer-financed row purely via `category_id IS NOT NULL`, not any
+        // fund/obligation-aware predicate — re-charges the full price to that
+        // category every month even though counts_in_month_expense_remaining
+        // correctly excludes the row from the month net via the obligation.
+        txn.category_id = None;
         txn.updated_at = now;
 
         // installment = price / months; the final installment absorbs the rounding

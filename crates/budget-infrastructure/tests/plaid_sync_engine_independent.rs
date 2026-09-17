@@ -670,6 +670,116 @@ async fn reconcile_corrects_amount_and_pending_drift_on_an_existing_row() {
     );
 }
 
+// ===========================================================================
+// (g) USER TRIAGE FLAGS SURVIVE RE-SYNC — `apply_modified` only re-threads
+// `category_id`; `is_transfer`/`comment` must ALSO survive an `added`/
+// `modified` upsert issued by the rolling reconcile, or every triaged
+// transfer/note is silently wiped back to the Plaid ingest default on the
+// very next sync (BUDGET-TRANSFER-EXCLUDE-1, SPEC §7).
+// ===========================================================================
+
+#[tokio::test]
+async fn reconcile_upsert_preserves_user_set_is_transfer_and_comment() {
+    // First sync: a $500 outflow (a credit-card autopay) arrives via `added` and
+    // lands with Plaid ingest defaults (is_transfer=false, comment=None).
+    let h = harness_with(
+        vec![page(
+            vec![plaid_txn(
+                "t1",
+                Decimal::new(50000, 2),
+                date(2026, 6, 5),
+                false,
+            )],
+            vec![],
+            vec![],
+            "c1",
+            false,
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(ITEM(), h.user_id, "tok", TSD(), TODAY())
+        .await
+        .unwrap();
+    let ingested = {
+        let rows = h.txns.rows.lock().unwrap();
+        rows.iter()
+            .find(|t| t.plaid_transaction_id.as_deref() == Some("t1"))
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        !ingested.is_transfer,
+        "sanity: a freshly-ingested Plaid row defaults is_transfer=false"
+    );
+    assert_eq!(
+        ingested.comment, None,
+        "sanity: a freshly-ingested Plaid row defaults comment=None"
+    );
+
+    // User triages it: this IS a transfer (a CC autopay), and they leave a note.
+    // TransactionRepository::save is the exact upsert-by-id path the ledger/
+    // triage UI uses.
+    let mut triaged = ingested.clone();
+    triaged.is_transfer = true;
+    triaged.comment = Some("CC autopay".to_owned());
+    h.txns.save(&triaged, None).await.unwrap();
+    {
+        let rows = h.txns.rows.lock().unwrap();
+        let t = rows
+            .iter()
+            .find(|t| t.plaid_transaction_id.as_deref() == Some("t1"))
+            .unwrap();
+        assert!(t.is_transfer, "sanity: triage persisted is_transfer=true");
+        assert_eq!(t.comment.as_deref(), Some("CC autopay"));
+    }
+
+    // Next sync: the incremental cursor stream is empty, but the rolling 30-day
+    // reconcile re-pull reports the SAME row again — Plaid has no reason to think
+    // anything changed, so it re-reports t1 unchanged. This is exactly the
+    // reconcile upsert path every sync runs through for every row still inside
+    // the rolling window, whether or not Plaid actually changed anything.
+    let engine2 = engine_over(
+        &h.txns,
+        h.user_id,
+        vec![page(vec![], vec![], vec![], "c2", false)],
+        Some(page(
+            vec![plaid_txn(
+                "t1",
+                Decimal::new(50000, 2),
+                date(2026, 6, 5),
+                false,
+            )],
+            vec![],
+            vec![],
+            "c3",
+            false,
+        )),
+    );
+    let summary = engine2
+        .sync_item(ITEM(), h.user_id, "tok", TSD(), TODAY())
+        .await
+        .unwrap();
+    assert_eq!(summary.reconciled, 1, "t1 is inside the reconcile window");
+
+    let rows = h.txns.rows.lock().unwrap();
+    let after = rows
+        .iter()
+        .find(|t| t.plaid_transaction_id.as_deref() == Some("t1"))
+        .unwrap();
+    assert!(
+        after.is_transfer,
+        "a reconcile upsert must NOT wipe the user-set is_transfer flag back to \
+         the Plaid ingest default; apply_modified only re-threads category_id \
+         today, silently re-including this transfer in spend totals"
+    );
+    assert_eq!(
+        after.comment.as_deref(),
+        Some("CC autopay"),
+        "a reconcile upsert must NOT wipe the user's triage comment"
+    );
+}
+
 #[tokio::test]
 async fn reconcile_skips_a_row_dated_after_today_upper_bound() {
     // The reconcile window is [lower_bound, today]. A row dated in the FUTURE

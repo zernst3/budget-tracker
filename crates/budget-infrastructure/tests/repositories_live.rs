@@ -297,6 +297,138 @@ async fn aggregates_honor_inclusion_polarity_in_one_query() {
     // MonthLifecycleService::month_net_for in budget-app-services.)
 }
 
+/// SPEC §4.9 D7 / BUDGET-NO-DOUBLE-CHARGE-1 regression: a triage-originated
+/// buffer-financed (`Treatment::SpreadOverMonths`) purchase is a full-price
+/// TRACKING row — `TriageService::triage` / `FundService::prepare_existing_buffer_finance`
+/// (budget-app-services) leave it `category_id = Some(Electronics)`, `status =
+/// Settled`, `is_fund_draw = false`, `is_transfer = false`, `income_kind =
+/// None`, `matched_transaction_id = NULL`, and create a `repayment_obligations`
+/// row with `transaction_id = Some(txn.id)`. Every other money-summation site
+/// (`counts_in_month_expense_remaining` via `buffer_financed_txn_ids`, itself
+/// sourced from `list_buffer_financed_transaction_ids`) excludes that row: its
+/// budget effect is the compulsory installments flowing back into the buffer,
+/// not the tracked full price. `category_spent_for_month` (`CATEGORY_SPENT_SQL`)
+/// must apply the same exclusion — passing all six of its other WHERE terms is
+/// not enough.
+#[tokio::test]
+async fn category_spent_for_month_excludes_buffer_financed_triage_transaction() {
+    use budget_domain::enums::{FundKind, ObligationSource, ObligationStatus};
+    use budget_domain::fund::Fund;
+    use budget_domain::ids::{FundId, RepaymentObligationId};
+    use budget_domain::repayment_obligation::RepaymentObligation;
+    use budget_domain::repositories::FundRepository;
+    use budget_infrastructure::PostgresFundRepository;
+
+    let Some(url) = setup().await else {
+        eprintln!("DATABASE_URL unset — skipping live buffer-financed exclusion test");
+        return;
+    };
+
+    let user_id = UserId::generate();
+    let budget_id = BudgetId::generate();
+    let category_id = CategoryId::generate(); // "Electronics"
+    let month_id = MonthId::generate();
+    let fund_id = FundId::generate();
+    let txn_id = TransactionId::generate();
+
+    let users = PostgresUserRepository::new(connect_fresh(&url).await);
+    let budgets = PostgresBudgetRepository::new(connect_fresh(&url).await);
+    let months = PostgresMonthRepository::new(connect_fresh(&url).await);
+    let txns = PostgresTransactionRepository::new(connect_fresh(&url).await);
+    let funds = PostgresFundRepository::new(connect_fresh(&url).await);
+
+    users.save(&sample_user(user_id), None).await.expect("user");
+    budgets
+        .save(&sample_budget(budget_id, user_id), None)
+        .await
+        .expect("budget");
+    budgets
+        .save_category(&sample_category(category_id, budget_id, false), None)
+        .await
+        .expect("category");
+    months
+        .save(&sample_month(month_id, user_id, budget_id), None)
+        .await
+        .expect("month");
+
+    // The buffer fund fronting the cash (SPEC §4.9): compulsory_repayment=true.
+    funds
+        .save(
+            &Fund {
+                id: fund_id,
+                user_id,
+                name: "Buffer".to_string(),
+                kind: FundKind::Buffer,
+                balance: Money::from_major(2600),
+                target_balance: None,
+                compulsory_repayment: true,
+                created_at: Utc::now(),
+            },
+            None,
+        )
+        .await
+        .expect("buffer fund");
+
+    // T: the settled inbox charge, post-triage. TriageService::triage /
+    // FundService::prepare_existing_buffer_finance assign the category and leave
+    // status/is_fund_draw/is_transfer/income_kind/matched_transaction_id exactly as
+    // `sample_txn` already builds them — the row is categorized, not tracked via
+    // `category_id IS NULL` as CATEGORY_SPENT_SQL's stale comment assumes.
+    txns.save(
+        &sample_txn(
+            txn_id,
+            user_id,
+            month_id,
+            category_id,
+            Money::from_major(-2400),
+            TransactionStatus::Settled,
+        ),
+        None,
+    )
+    .await
+    .expect("buffer-financed tracking txn");
+
+    // The obligation triage created: transaction_id = Some(T) is exactly the link
+    // list_buffer_financed_transaction_ids reads to build the exclusion set that
+    // counts_in_month_expense_remaining / build_days / month_net_for all honor.
+    funds
+        .save_obligation(
+            &RepaymentObligation {
+                id: RepaymentObligationId::generate(),
+                user_id,
+                fund_id,
+                source: ObligationSource::LargePurchase,
+                transaction_id: Some(txn_id),
+                origin_month_id: None,
+                total_amount: Money::from_major(2400),
+                remaining_amount: Money::from_major(2400),
+                installment_amount: Money::from_major(400),
+                months_remaining: 6,
+                status: ObligationStatus::Active,
+                created_at: Utc::now(),
+            },
+            None,
+        )
+        .await
+        .expect("repayment obligation");
+
+    // SPEC §4.9 D7: T's full -$2,400.00 must have ZERO month-budget impact — the
+    // Electronics bucket must not appear at all (T is its only transaction this
+    // month). Before the fix, CATEGORY_SPENT_SQL has no repayment_obligations
+    // exclusion, so it wrongly sums the full price into the bucket and this
+    // assertion fails.
+    let spent = txns
+        .category_spent_for_month(month_id)
+        .await
+        .expect("category spent");
+    assert!(
+        spent.iter().all(|cs| cs.category_id != category_id),
+        "buffer-financed full-price tracking row must be excluded from \
+         category_spent_for_month (SPEC §4.9 D7, BUDGET-NO-DOUBLE-CHARGE-1); got {spent:?} \
+         which double-counts the $2,400.00 tracking row as spent in Electronics"
+    );
+}
+
 #[tokio::test]
 async fn unit_of_work_rolls_back_on_closure_error() {
     let Some(url) = setup().await else {

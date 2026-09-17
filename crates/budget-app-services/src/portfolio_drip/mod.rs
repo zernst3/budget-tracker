@@ -329,7 +329,7 @@ impl DripCatchUpService {
             balance: current + amount,
             reserved,
         };
-        self.balances.upsert(&updated).await?;
+        self.balances.upsert(position.user_id, &updated).await?;
         Ok(())
     }
 

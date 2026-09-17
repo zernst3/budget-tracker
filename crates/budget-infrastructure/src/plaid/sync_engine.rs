@@ -213,9 +213,9 @@ impl SyncApplier {
             .transactions
             .find_by_plaid_transaction_id(&dto.transaction_id)
             .await?;
-        let (id, category_id) = existing
+        let id = existing
             .as_ref()
-            .map_or((TransactionId::generate(), None), |e| (e.id, e.category_id));
+            .map_or_else(TransactionId::generate, |e| e.id);
 
         let mut txn = txn_mapper::plaid_dto_to_domain(
             dto,
@@ -227,8 +227,23 @@ impl SyncApplier {
             Utc::now(),
         )
         .map_err(|e| PlaidError::Mapping(e.to_string()))?;
-        // Keep the user's category assignment (a Plaid modify must not wipe it).
-        txn.category_id = category_id;
+        // Keep every piece of USER-set triage state across a Plaid modify/reconcile
+        // upsert: category, the transfer flag, the free-text comment, and the
+        // rollover/fund-draw flags. `plaid_dto_to_domain` always rebuilds these at
+        // their Plaid-ingest defaults (category_id=None, is_transfer=false,
+        // comment=None, is_rollover=false, is_fund_draw=false) because it has no
+        // notion of what the user did after ingest, so re-threading ONLY
+        // category_id here (as before) silently wiped is_transfer/comment back to
+        // those defaults on every sync — re-including a triaged transfer in spend
+        // totals and dropping the user's note (BUDGET-TRANSFER-EXCLUDE-1, SPEC §7).
+        if let Some(existing) = existing.as_ref() {
+            txn.category_id = existing.category_id;
+            txn.is_transfer = existing.is_transfer;
+            txn.comment.clone_from(&existing.comment);
+            txn.is_rollover = existing.is_rollover;
+            txn.is_fund_draw = existing.is_fund_draw;
+            txn.matched_transaction_id = existing.matched_transaction_id;
+        }
         self.transactions.save(&txn, Some(uow)).await?;
 
         // pending->settled: drop the superseded pending row if it is a DISTINCT

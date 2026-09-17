@@ -656,11 +656,21 @@ pub trait PositionRepository: PositionSource {
 /// single write is an upsert.
 #[async_trait]
 pub trait CashBalanceRepository: CashBalanceSource {
-    /// Insert or update a cash balance for the user, keyed by account label.
+    /// Insert or update a cash balance for `user_id`, keyed by account label
+    /// (`user_id`-scoped, `SPEC §9.1` defense in depth — mirrors
+    /// [`PositionRepository::delete`]/[`PositionRepository::set_drip_enabled`]).
+    /// The domain [`CashBalance`](crate::portfolio::CashBalance) itself carries
+    /// no `user_id` (`BUDGET-CASH-1`), so the CALLER'S authenticated identity
+    /// must be threaded through explicitly on every write — an implementation
+    /// must never substitute a `user_id` fixed at construction time.
     ///
     /// # Errors
     /// [`RepositoryError`] on any persistence failure.
-    async fn upsert(&self, balance: &crate::portfolio::CashBalance) -> Result<(), RepositoryError>;
+    async fn upsert(
+        &self,
+        user_id: UserId,
+        balance: &crate::portfolio::CashBalance,
+    ) -> Result<(), RepositoryError>;
 }
 
 /// The `dividend_events` ticker-keyed cache (`REPO-1`, Phase 7 `m0008`).

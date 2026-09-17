@@ -1086,13 +1086,13 @@ pub async fn upsert_cash_balance(input: CashBalanceDto) -> Result<CashBalanceDto
     use crate::server_state::PortfolioState;
     use crate::services::gate::require_authed_user;
 
-    let _user = require_authed_user().await?;
+    let user = require_authed_user().await?;
     let state = PortfolioState::extract().await?;
 
     let balance = cash_balance_dto_to_domain(&input).map_err(internal_error)?;
     state
         .balance_source
-        .upsert(&balance)
+        .upsert(user.id(), &balance)
         .await
         .map_err(|e| internal_error(e.to_string()))?;
     Ok(cash_balance_to_dto(input.id, &balance))

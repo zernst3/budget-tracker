@@ -201,7 +201,7 @@ impl CashBalanceSource for MemBalances {
 
 #[async_trait]
 impl CashBalanceRepository for MemBalances {
-    async fn upsert(&self, balance: &CashBalance) -> Result<(), RepositoryError> {
+    async fn upsert(&self, _user_id: UserId, balance: &CashBalance) -> Result<(), RepositoryError> {
         self.rows
             .lock()
             .map_err(|_| RepositoryError::Database("poisoned".into()))?

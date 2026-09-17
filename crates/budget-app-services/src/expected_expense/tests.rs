@@ -503,6 +503,77 @@ async fn matching_to_self_is_rejected() {
 }
 
 #[tokio::test]
+async fn match_rejects_real_txn_already_claimed_by_another_placeholder() {
+    // Month M, category X: A (-$100, Expected), B (-$200, Expected), R (-$200,
+    // Settled). Matching A to R succeeds and links it. Matching B to the SAME R
+    // must be rejected -- R is already claimed -- otherwise BOTH placeholders
+    // become matched placeholders (`is_matched_placeholder`), A's -$100 silently
+    // drops out of budget math with nothing left counting it, and a later
+    // `unmatch_by_real_transaction(R)` can only ever restore one of the two
+    // placeholders (`find_expected_matched_to` returns a single row), stranding
+    // the other forever.
+    let h = harness();
+    let a = insert(
+        &h.repo,
+        base(
+            h.month_id,
+            Money::from_major(-100),
+            TransactionStatus::Expected,
+        ),
+    )
+    .await;
+    let b = insert(
+        &h.repo,
+        base(
+            h.month_id,
+            Money::from_major(-200),
+            TransactionStatus::Expected,
+        ),
+    )
+    .await;
+    let r = insert(
+        &h.repo,
+        base(
+            h.month_id,
+            Money::from_major(-200),
+            TransactionStatus::Settled,
+        ),
+    )
+    .await;
+
+    h.service.match_expected(a, r, Utc::now()).await.unwrap();
+
+    let err = h
+        .service
+        .match_expected(b, r, Utc::now())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::Invariant(_)),
+        "R is already the match target of A; B must not be allowed to claim it too"
+    );
+
+    // B must remain an unmatched, budget-reserving placeholder.
+    let b_after = h.repo.find_by_id(b).await.unwrap().unwrap();
+    assert_eq!(
+        b_after.matched_transaction_id, None,
+        "the rejected match must not persist a link on B"
+    );
+    assert!(
+        !b_after.is_matched_placeholder(),
+        "B must still reserve its own -$200 in the month"
+    );
+
+    // Net = A settled-by-R (-$200) + B still active (-$200) = -$400, never -$200.
+    let net = h.repo.month_net(h.month_id).await.unwrap();
+    assert_eq!(
+        net.net,
+        Money::from_major(-400),
+        "both A's settlement and B's own reservation must count"
+    );
+}
+
+#[tokio::test]
 async fn matching_a_missing_real_txn_is_rejected() {
     let h = harness();
     let placeholder_id = insert(
@@ -523,6 +594,81 @@ async fn matching_a_missing_real_txn_is_rejected() {
     assert!(
         matches!(err, DomainError::Invariant(_)),
         "missing real txn must reject"
+    );
+}
+
+#[tokio::test]
+async fn match_rejects_a_still_pending_real_transaction() {
+    // Regression for the FK double-charge hole: P = -$800 AirBnB `expected`
+    // placeholder; R1 = the Plaid-seen real charge, still `Pending` (not yet
+    // settled). If `match_expected` let this link through, the danger is in
+    // `budget-infrastructure`'s `SyncApplier::apply_modified`
+    // (`crates/budget-infrastructure/src/plaid/sync_engine.rs`): Plaid often
+    // settles a pending charge under a BRAND NEW `plaid_transaction_id`, linked
+    // back via `pending_transaction_id`. When that happens,
+    // `drop_superseded_pending` deletes R1 (the now-superseded pending row) in
+    // the SAME unit of work that inserted the new settled row R2. R1's deletion
+    // fires the self-referential FK on `matched_transaction_id`
+    // (migration m0003, `ON DELETE SET NULL`) — which silently clears P's link
+    // and restores it as an active (budget-reserving) placeholder, even though
+    // R2 also counts. Net effect: -$800 (P) + -$800 (R2) = -$1600 for a single
+    // $800 charge, and no code path ever un-does it
+    // (`restore_matched_placeholder` is only reachable from `apply_removed`, not
+    // from `apply_modified`). The fix is upstream of that FK side effect
+    // entirely: never let the link exist while the real row is still Pending, so
+    // there is nothing for `drop_superseded_pending` to delete out from under a
+    // live match.
+    let h = harness();
+    let placeholder_id = insert(
+        &h.repo,
+        base(
+            h.month_id,
+            Money::from_major(-800),
+            TransactionStatus::Expected,
+        ),
+    )
+    .await;
+    let pending_real_id = insert(
+        &h.repo,
+        base(
+            h.month_id,
+            Money::from_major(-800),
+            TransactionStatus::Pending,
+        ),
+    )
+    .await;
+
+    let err = h
+        .service
+        .match_expected(placeholder_id, pending_real_id, Utc::now())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::Invariant(_)),
+        "matching to a still-Pending real transaction must reject \
+         (BUDGET-NO-DOUBLE-CHARGE-1): a pending row can be deleted out from under \
+         the match by drop_superseded_pending on settlement, silently restoring \
+         this placeholder via the ON DELETE SET NULL FK while the new settled row \
+         also counts"
+    );
+
+    // The link must NOT have been persisted — the placeholder is untouched and
+    // still independently reserves its own -$800 (proven via the oracle: an
+    // unmatched Expected placeholder plus an unmatched Pending row would NOT
+    // double in the oracle, since Pending is excluded — only the placeholder
+    // counts, exactly as it should pre-match).
+    let placeholder = h.repo.find_by_id(placeholder_id).await.unwrap().unwrap();
+    assert_eq!(
+        placeholder.matched_transaction_id, None,
+        "a rejected match must not write the link"
+    );
+    let net = h.repo.month_net(h.month_id).await.unwrap();
+    assert_eq!(
+        net.net,
+        Money::from_major(-800),
+        "with the match rejected, only the still-reserving placeholder counts \
+         (the pending row is excluded) — never the double that a silently-written \
+         link plus a later settlement would produce"
     );
 }
 

@@ -95,6 +95,14 @@ required-features = ["server"]
 name = "auth_gate"
 path = "tests/auth_gate.rs"
 
+# Regression test for the `triage_transaction` fund-ownership gap
+# (BUDGET-AUTH-GATE-1, SPEC §9.1): a wire-supplied `fund_id` must belong to the
+# authenticated caller, not just the transaction being triaged. Same
+# FullstackContext + in-memory-fakes plumbing as `auth_gate`.
+[[test]]
+name = "triage_fund_ownership"
+path = "tests/triage_fund_ownership.rs"
+
 [dependencies]
 # Dioxus fullstack: the `macro`/`html`/`hooks`/`signals`/`router`/`fullstack`
 # features are target-agnostic and always compiled. The `server` feature is

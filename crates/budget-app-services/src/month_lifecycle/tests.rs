@@ -872,6 +872,56 @@ async fn rollover_refuses_when_income_exists_under_unwired_stub() {
     }
 }
 
+/// Regression (BUG #8 / BUDGET-POINTS-INCOME-1): a NEW income row (the D11
+/// CountAsIncome triage result — points/cashback redemption) must NOT trip the
+/// untrustworthy-income rollover guard, because NEW income is a pure additive
+/// inflow that is correct even under the zero-expectation stub (`actual - 0 =
+/// actual`). Only BUDGETED (paycheck) income, reconciled against expected_income,
+/// is distorted by the stub. Before the fix the guard summed ALL income, so a
+/// single points-redemption triage would permanently brick month lazy-init for a
+/// user whose paycheck wiring is not yet live.
+#[tokio::test]
+async fn rollover_proceeds_under_unwired_stub_with_only_new_income() {
+    let h = harness_with_income(Arc::new(UnwiredIncomeStub::new()));
+
+    // Jan 2026 with a single +$25 NEW income row (a points redemption) and no
+    // expenses — exactly what a D11 CountAsIncome triage produces.
+    let jan = h
+        .service
+        .ensure_current_month(h.user_id, ny_noon(2026, 1, 10))
+        .await
+        .expect("init jan");
+
+    let mut points = base_txn(&h, jan.id, Money::from_major(25));
+    points.income_kind = Some(IncomeKind::New);
+    push_txn(&h, points);
+
+    // Advancing to Feb must SUCCEED (the guard is budgeted-income-only now).
+    h.service
+        .ensure_current_month(h.user_id, ny_noon(2026, 2, 10))
+        .await
+        .expect("rollover must proceed: NEW income is exempt from the stub guard");
+
+    // And the committed Feb rollover carries the correct +$25 (actual - 0 = +25).
+    let feb = h
+        .months
+        .find_by_year_month(h.user_id, 2026, 2)
+        .await
+        .expect("feb lookup")
+        .expect("feb exists");
+    let rollover = h
+        .transactions
+        .find_rollover_for_month(feb.id)
+        .await
+        .expect("rollover lookup")
+        .expect("a rollover row was committed");
+    assert_eq!(
+        rollover.amount,
+        Money::from_major(25),
+        "NEW income nets forward at its true value under the stub (actual - 0)"
+    );
+}
+
 /// Companion: the SAME unwired stub does NOT block a month with zero income
 /// rows. The guard keys off the presence of actual income, not merely the
 /// untrustworthy expectation, so the read-only month view keeps working today

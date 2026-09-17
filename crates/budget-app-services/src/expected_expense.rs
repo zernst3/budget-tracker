@@ -104,15 +104,51 @@ impl ExpectedExpenseService {
             None => {}
         }
 
-        // The real transaction must exist (the charge we are settling against).
-        if self
+        // The real transaction must exist (the charge we are settling against),
+        // AND it must already be Settled — not still Pending at Plaid. A Pending
+        // row is exactly the row `drop_superseded_pending` (budget-infrastructure
+        // plaid/sync_engine.rs) deletes once Plaid settles it under a NEW
+        // `plaid_transaction_id`; the self-referential FK (m0003,
+        // `ON DELETE SET NULL`) would then silently clear THIS link, restoring the
+        // placeholder while the new settled row also counts — double-charging the
+        // same expense (`BUDGET-NO-DOUBLE-CHARGE-1`). Matching only once the real
+        // charge has actually settled closes that hole: a settled row's
+        // `plaid_transaction_id` is never the target of `pending_transaction_id`
+        // supersession, so it is never deleted out from under the match.
+        let real_txn = self
             .transactions
             .find_by_id(real_transaction_id)
             .await?
-            .is_none()
+            .ok_or_else(|| {
+                DomainError::Invariant(format!("real transaction {real_transaction_id} not found"))
+            })?;
+        if !matches!(real_txn.status, TransactionStatus::Settled) {
+            return Err(DomainError::Invariant(format!(
+                "real transaction {real_transaction_id} is not settled yet (status={:?}); \
+                 match only after it settles — a still-Pending row can be deleted by \
+                 drop_superseded_pending on settlement, and the ON DELETE SET NULL FK \
+                 would silently restore this placeholder while the new settled row \
+                 also counts",
+                real_txn.status
+            )));
+        }
+
+        // The real transaction must not already be claimed by a DIFFERENT
+        // placeholder. Without this guard two placeholders can both link to the
+        // same real transaction: both become matched placeholders and drop out of
+        // budget math, so one placeholder's reserved spend silently vanishes
+        // (`BUDGET-NO-DOUBLE-CHARGE-1`), and `find_expected_matched_to` can only
+        // ever restore one of them on un-match, stranding the other.
+        if let Some(existing_claim) = self
+            .transactions
+            .find_expected_matched_to(real_transaction_id)
+            .await?
+            .filter(|c| c.id != placeholder_id)
         {
             return Err(DomainError::Invariant(format!(
-                "real transaction {real_transaction_id} not found"
+                "real transaction {real_transaction_id} is already matched to \
+                 placeholder {}; un-match it before matching {placeholder_id}",
+                existing_claim.id
             )));
         }
 
