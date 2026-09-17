@@ -2,11 +2,14 @@
 # Core infrastructure for the budget tracker (SPEC.md §8), Agora infra pattern
 # shrunk to a single-user app:
 #
-#   Neon (serverless Postgres, scale-to-zero, $0 single-user)
-#     project -> branch -> database -> role
+#   Neon Serverless Postgres, provisioned as an Azure Native ISV resource
+#   (Neon.Postgres/organizations -> project -> branch -> role -> database),
+#   scale-to-zero, ~$0 single-user, billed on the Azure invoice.
 #       |
-#       v  connection string assembled from Neon outputs
-#   Azure Key Vault secret  (neon-database-url)
+#       v  connection URI retrieved post-provision (Neon does not expose the
+#          role password as a Terraform attribute — see docs/AZURE_DEPLOYMENT_DB.md)
+#          and supplied as var.database_url
+#   Azure Key Vault secret  (database-url)
 #       |
 #       v  secret reference (Key Vault -> Container App secret)
 #   Azure Container App  (scale-to-zero monolith, image from GHCR)
@@ -92,65 +95,99 @@ resource "azurerm_role_assignment" "app_kv_reader" {
   principal_id         = azurerm_user_assigned_identity.app.principal_id
 }
 
-# ---- Neon: project -> branch -> database -> role ----------------------------
-
-resource "neon_project" "main" {
+# ---- Neon Serverless Postgres (Azure Native ISV resource) -------------------
+# Provisioned through the first-party AzAPI provider as an Azure resource
+# (Neon.Postgres/organizations) so it is billed on the Azure invoice and managed
+# in the Azure portal, while keeping Neon's scale-to-zero free tier (~$0 idle).
+#
+# The organization embeds a single project -> branch -> role -> database and a
+# read_write endpoint. The autoscaling floor of 1 CU (the min the Azure resource
+# accepts as an int) with scale-to-zero suspension keeps single-user cost at ~$0.
+#
+# marketplaceDetails.offerDetails identifies the Neon SaaS offer that must be
+# subscribed to ONCE in Azure Marketplace before apply (registers the
+# Neon.Postgres RP on the subscription). The offer/plan/publisher IDs are inputs
+# because they are offer-version specific — VERIFY them against the current
+# "Neon Serverless Postgres" offer (docs/AZURE_DEPLOYMENT_DB.md) before apply.
+resource "azapi_resource" "neon" {
+  type      = "Neon.Postgres/organizations@2025-03-01"
   name      = local.name_prefix
-  region_id = var.neon_region_id
+  parent_id = azurerm_resource_group.main.id
+  location  = azurerm_resource_group.main.location
+  tags      = local.tags
+
+  body = {
+    properties = {
+      companyDetails = {
+        companyName = var.neon_company_name
+        country     = var.neon_company_country
+      }
+
+      marketplaceDetails = {
+        offerDetails = {
+          offerId     = var.neon_offer_id
+          planId      = var.neon_plan_id
+          publisherId = var.neon_publisher_id
+        }
+        subscriptionStatus = "Subscribed"
+      }
+
+      userDetails = {
+        emailAddress = var.neon_user_email
+        firstName    = var.neon_user_first_name
+        lastName     = var.neon_user_last_name
+      }
+
+      # Single project -> branch -> role -> database, scale-to-zero endpoint.
+      projectProperties = {
+        regionId = var.neon_region_id
+        defaultEndpointSettings = {
+          autoscalingLimitMinCu = 1
+          autoscalingLimitMaxCu = 1
+        }
+        branch = {
+          databases = [
+            {
+              databaseName = "budget"
+              ownerName    = "budget_app"
+            }
+          ]
+          roles = [
+            {
+              roleName = "budget_app"
+            }
+          ]
+        }
+      }
+    }
+  }
+
+  # The role password / connection URI is NOT surfaced as a stable Terraform
+  # attribute by the Azure Native resource; it is retrieved post-provision (see
+  # below + docs/AZURE_DEPLOYMENT_DB.md). Keep the whole body change-tolerant so
+  # apply does not churn on server-populated fields.
+  schema_validation_enabled = false
+  ignore_missing_property   = true
 }
 
-resource "neon_branch" "main" {
-  project_id = neon_project.main.id
-  name       = "main"
-}
+# ---- Neon connection URI -> Key Vault secret --------------------------------
+# Unlike the previous community-provider path, the Azure Native Neon resource
+# does not expose the role password as a Terraform output, so the URL cannot be
+# assembled in HCL. It is retrieved ONCE after the org/project exists:
+#
+#   az neon postgres project get-connection-uri \
+#     --resource-group <rg> --organization-name <org> \
+#     --project-id <id> --database-name budget --role-name budget_app
+#
+# and supplied as var.database_url (sensitive, no default) on a second apply, or
+# set directly in Key Vault. This matches the "Terraform writes resources, Zach
+# supplies secrets at deploy" contract (SPEC.md §12). The Container App reads it
+# only from Key Vault; the URL never lives in app config, the image, or git.
 
-resource "neon_role" "app" {
-  project_id = neon_project.main.id
-  branch_id  = neon_branch.main.id
-  name       = "budget_app"
-}
-
-resource "neon_database" "main" {
-  project_id = neon_project.main.id
-  branch_id  = neon_branch.main.id
-  name       = "budget"
-  owner_name = neon_role.app.name
-}
-
-# Compute endpoint for the branch — exposes the connection `host` used to
-# assemble the connection string. Scale-to-zero is Neon's default; the
-# autoscaling floor of 0.25 CU keeps the single-user cost at ~$0 (SPEC.md §8).
-resource "neon_endpoint" "main" {
-  project_id               = neon_project.main.id
-  branch_id                = neon_branch.main.id
-  type                     = "read_write"
-  autoscaling_limit_min_cu = 0.25
-  autoscaling_limit_max_cu = 0.25
-  region_id                = var.neon_region_id
-}
-
-# ---- Neon connection string -> Key Vault secret -----------------------------
-# Assemble the libpq/sqlx URL from Neon outputs and the role password, then
-# store it ONLY in Key Vault. The Container App references it (below); the URL
-# never lives in app config, the image, or git.
-
-locals {
-  # neon_role exposes the connection password via the provider; fall back to
-  # the supplied var when a password was provided explicitly for reproducibility.
-  neon_password = var.neon_role_password != "" ? var.neon_role_password : neon_role.app.password
-
-  neon_database_url = format(
-    "postgresql://%s:%s@%s/%s?sslmode=require",
-    neon_role.app.name,
-    local.neon_password,
-    neon_endpoint.main.host,
-    neon_database.main.name,
-  )
-}
-
-resource "azurerm_key_vault_secret" "neon_database_url" {
-  name         = "neon-database-url"
-  value        = local.neon_database_url
+resource "azurerm_key_vault_secret" "database_url" {
+  count        = var.database_url != "" ? 1 : 0
+  name         = "database-url"
+  value        = var.database_url
   key_vault_id = azurerm_key_vault.main.id
 
   depends_on = [azurerm_role_assignment.deployer_kv_admin]
@@ -231,10 +268,17 @@ resource "azurerm_container_app" "main" {
   }
 
   # Key Vault secret reference: Key Vault -> Container App secret -> env var.
-  secret {
-    name                = "database-url"
-    key_vault_secret_id = azurerm_key_vault_secret.neon_database_url.versionless_id
-    identity            = azurerm_user_assigned_identity.app.id
+  # Present only once the connection URI has been supplied (var.database_url),
+  # so the FIRST apply can create the Neon org before the URI exists (two-phase
+  # deploy, docs/AZURE_DEPLOYMENT_DB.md). The paired DATABASE_URL env is likewise
+  # conditional so the app config never references a missing secret.
+  dynamic "secret" {
+    for_each = var.database_url != "" ? [1] : []
+    content {
+      name                = "database-url"
+      key_vault_secret_id = azurerm_key_vault_secret.database_url[0].versionless_id
+      identity            = azurerm_user_assigned_identity.app.id
+    }
   }
 
   ingress {
@@ -258,10 +302,15 @@ resource "azurerm_container_app" "main" {
       cpu    = var.container_cpu
       memory = var.container_memory
 
-      # DATABASE_URL comes from the Key Vault secret reference above.
-      env {
-        name        = "DATABASE_URL"
-        secret_name = "database-url"
+      # DATABASE_URL comes from the Key Vault secret reference above, once the
+      # connection URI has been supplied (var.database_url). Conditional to match
+      # the two-phase deploy — the container secret only exists in phase two.
+      dynamic "env" {
+        for_each = var.database_url != "" ? [1] : []
+        content {
+          name        = "DATABASE_URL"
+          secret_name = "database-url"
+        }
       }
 
       env {

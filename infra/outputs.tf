@@ -23,12 +23,12 @@ output "managed_identity_client_id" {
   value       = azurerm_user_assigned_identity.app.client_id
 }
 
-output "neon_project_id" {
-  description = "Neon project ID."
-  value       = neon_project.main.id
+output "neon_organization_id" {
+  description = "Azure resource ID of the Neon.Postgres organization (use with `az neon postgres project` to retrieve the connection URI)."
+  value       = azapi_resource.neon.id
 }
 
-output "neon_endpoint_host" {
-  description = "Neon compute endpoint host (the connection endpoint)."
-  value       = neon_endpoint.main.host
+output "neon_organization_name" {
+  description = "Neon organization name — the --organization-name arg for `az neon postgres project get-connection-uri`."
+  value       = azapi_resource.neon.name
 }
