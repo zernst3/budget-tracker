@@ -301,10 +301,51 @@ offset expenses). Both must be excluded.
   `TRANSFER_IN`) the triage UI **pre-selects** the Transfer treatment. It is **never auto-applied** — the
   user confirms (or overrides), keeping a Plaid mis-tag from silently mutating budget math. Both legs (the
   checking outflow and the card-side credit) surface in the inbox and get flagged.
-- **Pending-inbox predicate** becomes `status='settled' AND category_id IS NULL AND is_transfer = false`
-  (a triaged transfer leaves the inbox via `is_transfer=true`, not via a category).
+- **Pending-inbox predicate** becomes `status='settled' AND category_id IS NULL AND is_transfer = false
+  AND income_kind IS NULL` (a triaged transfer leaves the inbox via `is_transfer=true` and a triaged
+  income row via `income_kind IS NOT NULL`, not via a category; see §4.12).
 - *(Auto-pairing the two legs into a linked, reconciled match is a possible future enhancement; V1 flags
   each leg independently via the suggestion.)*
+
+**Checking-account outflows ARE handled (clarification, no code change — 2026-09-16).** A recurring
+question: "when money leaves checking, is that counted?" Yes. There is **no account-type-specific ingest
+logic** — every linked account's transactions (checking, credit, savings) flow through the SAME
+Pull → Pending → triage path. A checking withdrawal is pulled, sign-flipped to a negative (expense)
+amount (`BUDGET-PLAID-SIGN-1`), and lands in the triage inbox uncategorized. It becomes a counted
+**payment/expense** the moment it is triaged `PayDirectly` (the default), and is correctly **excluded**
+as an internal movement if triaged `Transfer` (a card payment or checking↔savings move, this section).
+The only nuance is that, like every transaction, an **untriaged** withdrawal does not count until it is
+categorized — that is the deliberate triage step, not a gap. Money leaving checking is therefore always
+a payment toward *something* once triaged; the app never silently drops it and never double-counts it
+against a linked card charge (the `is_transfer` exclusion is what prevents the double-count).
+
+### 4.12 Points / cashback redemptions as income (D11, added 2026-09-16)
+A real inflow the model previously had no home for (Zach, 2026-09-16): **redeeming credit-card points or
+cashback** posts a **statement credit** on the card — an inflow, not spending. Before this, triage offered
+only the four expense/transfer treatments, so a rewards credit could not be classified correctly (it would
+sit in the inbox, or be mis-triaged as a negative-magnitude expense). It is genuinely **income**: money
+coming in, with no matching expense to offset.
+
+- **Model:** reuse the existing income machinery (`SPEC §4.8`). A rewards redemption is an ordinary
+  **income flow** — a `transactions` row with `income_kind = new` (the "unplanned inflow" kind, alongside
+  gifts/refunds/bonuses) and a positive amount. **No new enum value, no migration** — `income_kind` already
+  carries `budgeted | new`.
+- **Budget math (counted exactly once):** an income row is **excluded** from the expense-remaining sum
+  (`!is_income()` in `counts_in_month_expense_remaining`) and **included** in the month's `actual_income`,
+  so it nets into the rolling Other by the **D5** formula
+  (`net = (actual_income − expected_income) + Σ expense remaining`). A $50 redemption raises actual income
+  by $50, which raises Other by $50 — the same way any over-expected inflow does (`SPEC §4.8` / D5). It
+  never touches a category's spent (mirrored by `income_kind IS NULL` on the category-spent SQL aggregate).
+- **Detection = MANUAL + Plaid AUTO-SUGGEST (DECIDED 2026-09-16),** exactly parallel to the §4.11 transfer
+  suggestion. Triage gains a **5th treatment, "Count as income (points / cashback),"** which sets
+  `income_kind = new`, requires **no category** (the flag removes the row from the inbox), touches no fund
+  or obligation, and **requires a positive (inflow) amount** (marking an outflow as income is rejected). The
+  app **auto-suggests** it: when the captured `plaid_category` indicates a rewards/cashback redemption or
+  Plaid's miscellaneous-income leaf (`plaid_category_suggests_income` — matches `*REWARD*`, `*CASHBACK*`,
+  `INCOME_OTHER_INCOME`), the triage UI **pre-selects** the income treatment. It is **never auto-applied** —
+  the user confirms (or overrides), so a Plaid mis-tag can never silently mutate budget math. Recurring
+  wage income (`INCOME_WAGES`) is deliberately NOT suggested here — that flows through `paycheck_config`
+  reconciliation (§4.8), not the triage inbox.
 
 ## 5. Data model / schema
 
@@ -639,7 +680,18 @@ in `CONVENTIONS.md` (the Camerata-emitted ruleset).
   `counts_in_month_expense_remaining` predicate + its SQL mirror. Detection = **manual triage 4th treatment
   + Plaid auto-suggest** (capture `personal_finance_category.detailed` into `transactions.plaid_category`;
   pre-select Transfer for card-payment/transfer categories; never auto-applied). Pending inbox =
-  `settled AND category_id IS NULL AND is_transfer = false`.
+  `settled AND category_id IS NULL AND is_transfer = false AND income_kind IS NULL` (income clause added
+  by D11).
+- **D11 — Points / cashback redemptions counted as income (`BUDGET-POINTS-INCOME-1`): RESOLVED 2026-09-16.**
+  See §4.12. A credit-card rewards redemption is an income inflow, modeled by reusing the existing income
+  machinery (`income_kind = new`, no new enum value, **no migration**): excluded from expense-remaining,
+  included in `actual_income`, so it nets into rolling Other by the D5 formula, counted once. Detection =
+  **manual triage 5th treatment ("Count as income") + Plaid auto-suggest** (`plaid_category_suggests_income`
+  matches `*REWARD*`/`*CASHBACK*`/`INCOME_OTHER_INCOME`; pre-selected, never auto-applied). The treatment
+  takes no category, touches no fund/obligation, and requires a positive (inflow) amount. Also RESOLVED
+  alongside: the recurring "is a checking withdrawal counted?" question — YES, checking outflows flow through
+  the same triage-as-expense path with no account-type-specific logic (§4.11 clarification), so no code
+  change was needed there.
 - **Savings funds vs. the buffer — RESOLVED 2026-06-09 (was the open `savings`-routing item).** These
   are two **distinct** things, on opposite sides of the tracked/untracked line:
   - The **buffer** (Zach's rotating ~$15k emergency/overflow reserve) is an **untracked external pool**

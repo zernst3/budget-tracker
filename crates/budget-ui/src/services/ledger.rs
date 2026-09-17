@@ -468,7 +468,11 @@ fn build_envelope_rows(
     let mut rows: Vec<EnvelopeCategoryDto> = Vec::with_capacity(categories.len());
 
     for cat in categories {
-        let counting_sum = spent_map.get(&cat.id).copied().unwrap_or(Money::ZERO);
+        // Presence in the map (not a defaulted-away Money::ZERO) is what tells
+        // envelope_category_spent whether a counting row exists at all --
+        // collapsing "absent" and "present but nets to zero" onto the same
+        // Money::ZERO here would reintroduce the $0.00-settled-charge bug.
+        let counting_sum = spent_map.get(&cat.id).copied();
         // BUDGET-NO-DOUBLE-CHARGE-1 / SPEC §4.5, in one tested domain predicate.
         let spent = envelope_category_spent(cat, counting_sum);
         let remaining = cat.amount + spent;

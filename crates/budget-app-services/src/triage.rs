@@ -75,6 +75,19 @@ pub struct PendingTransaction {
     /// overrides, so a Plaid mis-tag can never silently mutate budget math. A manual /
     /// unlinked row, or a Plaid row with no transfer-indicating category, is `false`.
     pub suggested_transfer: bool,
+    /// `BUDGET-POINTS-INCOME-1` / `SPEC §4.12` — the income AUTO-SUGGEST flag. `true`
+    /// when this row's captured `plaid_category` indicates a credit-card points /
+    /// cashback redemption or Plaid's miscellaneous-income leaf
+    /// ([`budget_domain::plaid_category_suggests_income`]). When `true`, the triage UI
+    /// pre-selects the [`Treatment::CountAsIncome`] treatment for the user to confirm.
+    ///
+    /// SUGGESTION ONLY, exactly like [`Self::suggested_transfer`]: computed from
+    /// `plaid_category`, never a stored fact, and triage never auto-sets `income_kind`
+    /// from it — the user confirms or overrides. A row can never suggest BOTH income
+    /// and transfer (the two predicates match disjoint Plaid taxonomies); if a future
+    /// Plaid tag matched both, the UI treats transfer as the safer default and the user
+    /// still confirms.
+    pub suggested_income: bool,
 }
 
 impl From<&Transaction> for PendingTransaction {
@@ -92,12 +105,19 @@ impl From<&Transaction> for PendingTransaction {
                 .plaid_category
                 .as_deref()
                 .is_some_and(budget_domain::plaid_category_suggests_transfer),
+            // SPEC §4.12 / BUDGET-POINTS-INCOME-1: compute the income suggestion from
+            // the captured Plaid category (None -> false). Suggestion only; it never
+            // writes income_kind (the user confirms at triage).
+            suggested_income: t
+                .plaid_category
+                .as_deref()
+                .is_some_and(budget_domain::plaid_category_suggests_income),
         }
     }
 }
 
 /// The treatment applied to a pending transaction at triage (`SPEC §7` / `§4.9` /
-/// `§4.11`): exactly one of the four settlement paths.
+/// `§4.11` / `§4.12`): exactly one of the five settlement paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Treatment {
     /// (a) Pay from a savings accrual — a fund DRAW from a savings/surplus fund.
@@ -133,6 +153,24 @@ pub enum Treatment {
     ///
     /// [`counts_in_month_expense_remaining`]: budget_domain::predicates::counts_in_month_expense_remaining
     Transfer,
+    /// (e) Count as income — a points / cashback redemption or other unplanned
+    /// inflow (`BUDGET-POINTS-INCOME-1`, `SPEC §4.12`). Structurally parallel to
+    /// [`Treatment::Transfer`]: it assigns NO category and touches NO fund/obligation,
+    /// but instead of excluding the row it marks it an income flow by setting
+    /// `income_kind = New`. The row is then EXCLUDED from the expense-remaining sum
+    /// (`!txn.is_income()` in [`counts_in_month_expense_remaining`]) and INCLUDED in
+    /// the month's `actual_income`, so it nets into the rolling Other by the `D5`
+    /// formula (`net = (actual_income - expected_income) + Σ expense remaining`),
+    /// counted exactly once. It removes the row from the inbox via
+    /// `income_kind IS NOT NULL` (not a category).
+    ///
+    /// REQUIRES a positive (inflow) amount — marking an outflow as income is rejected
+    /// (`DomainError::Invariant`). Auto-suggested from
+    /// [`PendingTransaction::suggested_income`] but NEVER auto-applied — the user
+    /// confirms.
+    ///
+    /// [`counts_in_month_expense_remaining`]: budget_domain::predicates::counts_in_month_expense_remaining
+    CountAsIncome,
 }
 
 /// The input to one atomic triage action (`SPEC §7` / `§4.11`).
@@ -143,10 +181,10 @@ pub struct TriageInput {
     /// The category to assign. REQUIRED for the three expense treatments
     /// ([`Treatment::PayDirectly`], [`Treatment::PayFromSavings`],
     /// [`Treatment::SpreadOverMonths`]) — categorizing is what removes the row from
-    /// the inbox for those. It is `None` for [`Treatment::Transfer`], which removes
-    /// the row from the inbox by setting `is_transfer = true` instead of by
-    /// categorizing (`SPEC §4.11` D10); a category supplied alongside Transfer is
-    /// ignored.
+    /// the inbox for those. It is `None` for [`Treatment::Transfer`] and
+    /// [`Treatment::CountAsIncome`], which remove the row from the inbox by setting
+    /// `is_transfer = true` / `income_kind = New` instead of by categorizing
+    /// (`SPEC §4.11` / `§4.12`); a category supplied alongside either is ignored.
     pub category_id: Option<CategoryId>,
     /// An optional free-text comment (`transactions.comment`, `SPEC §5`/`§7`).
     pub comment: Option<String>,
@@ -288,6 +326,14 @@ impl TriageService {
                 "transaction is already a transfer and has left the triage inbox".to_owned(),
             ));
         }
+        // BUDGET-POINTS-INCOME-1: symmetric with the transfer guard — a row already
+        // marked income (income_kind set) has left the inbox via income_kind IS NOT
+        // NULL; re-triaging it is rejected like a re-triage of a categorized/transfer row.
+        if txn.is_income() {
+            return Err(DomainError::IllegalState(
+                "transaction is already income and has left the triage inbox".to_owned(),
+            ));
+        }
 
         // The Transfer treatment (SPEC §4.11 D10) is structurally different from the
         // three expense treatments: it sets is_transfer=true, assigns NO category, and
@@ -295,6 +341,12 @@ impl TriageService {
         // required expense flow stays untouched.
         if input.treatment == Treatment::Transfer {
             return self.triage_transfer(txn, input.comment, now).await;
+        }
+        // The CountAsIncome treatment (SPEC §4.12) is likewise structurally different:
+        // it sets income_kind=New, assigns NO category, and touches NO fund/obligation.
+        // Own path, before category resolution.
+        if input.treatment == Treatment::CountAsIncome {
+            return self.triage_income(txn, input.comment, now).await;
         }
 
         // Expense treatments require a category — categorizing is what removes the row
@@ -322,6 +374,11 @@ impl TriageService {
                 // Kept as an explicit arm so the match stays exhaustive without a
                 // catch-all that could silently swallow a future treatment.
                 unreachable!("Transfer is handled before category resolution")
+            }
+            Treatment::CountAsIncome => {
+                // Unreachable: handled above on its own path before category resolution
+                // (same reasoning as Transfer). Explicit arm keeps the match exhaustive.
+                unreachable!("CountAsIncome is handled before category resolution")
             }
             Treatment::PayDirectly => {
                 // The default: the row's own amount is the in-month expense.
@@ -432,6 +489,69 @@ impl TriageService {
         Ok(TriageOutcome {
             transaction_id: txn_id,
             // A transfer creates no repayment obligation.
+            obligation_id: None,
+        })
+    }
+
+    /// Apply the [`Treatment::CountAsIncome`] path (`SPEC §4.12`,
+    /// `BUDGET-POINTS-INCOME-1`): mark the row an income flow (`income_kind = New`),
+    /// assign NO category, touch NO fund or obligation, and persist in ONE unit of
+    /// work (`SERVICE-TX-1`).
+    ///
+    /// The caller has already loaded + validated `txn` is a settled, uncategorized,
+    /// not-already-transfer, not-already-income inbox row. This adds one more guard:
+    /// the amount MUST be a positive inflow — a points/cashback redemption or other
+    /// income is money coming IN, so marking an outflow (`amount <= 0`) as income is a
+    /// user error and is rejected rather than silently corrupting `actual_income`.
+    ///
+    /// After this commits the row satisfies `income_kind IS NOT NULL`, so the
+    /// pending-inbox predicate (`status='settled' AND category_id IS NULL AND
+    /// is_transfer=false AND income_kind IS NULL`) no longer returns it — the row
+    /// leaves the inbox via the income flag, not a category. It is then EXCLUDED from
+    /// the expense-remaining sum and INCLUDED in `actual_income`, netting into the
+    /// rolling Other by the `D5` formula, counted once.
+    ///
+    /// # Errors
+    /// [`DomainError::Invariant`] if the amount is not a positive inflow; or any
+    /// persistence failure.
+    async fn triage_income(
+        &self,
+        mut txn: Transaction,
+        comment: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<TriageOutcome, DomainError> {
+        // Income is money coming IN. Reject a non-positive amount so an outflow can
+        // never be mislabeled income (which would wrongly inflate actual_income and the
+        // rolling Other).
+        if txn.amount <= budget_domain::money::Money::ZERO {
+            return Err(DomainError::Invariant(format!(
+                "CountAsIncome requires a positive (inflow) amount, got {}",
+                txn.amount
+            )));
+        }
+        // The ONLY mutations: mark it a NEW income flow and set the optional comment.
+        // category_id stays None (income needs no category); is_fund_draw / is_transfer
+        // stay false — income is neither a fund draw nor a transfer.
+        txn.income_kind = Some(budget_domain::enums::IncomeKind::New);
+        txn.comment = comment;
+        txn.updated_at = now;
+        let txn_id = txn.id;
+
+        let transactions = Arc::clone(&self.transactions);
+        // ONE unit of work: a single transaction save (SERVICE-TX-1). No fund or
+        // obligation write — income is not financing.
+        self.uow
+            .run(move |uow: &dyn UnitOfWork| {
+                Box::pin(async move {
+                    transactions.save(&txn, Some(uow)).await?;
+                    Ok::<(), budget_domain::RepositoryError>(())
+                })
+            })
+            .await?;
+
+        Ok(TriageOutcome {
+            transaction_id: txn_id,
+            // Income creates no repayment obligation.
             obligation_id: None,
         })
     }

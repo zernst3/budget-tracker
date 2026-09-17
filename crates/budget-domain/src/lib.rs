@@ -81,7 +81,7 @@ pub use portfolio::{
 };
 pub use predicates::{
     FixedSettlement, counts_in_budget, counts_in_month_expense_remaining, envelope_category_spent,
-    fixed_category_spent, plaid_category_suggests_transfer,
+    fixed_category_spent, plaid_category_suggests_income, plaid_category_suggests_transfer,
 };
 pub use projections::{CategorySpent, MonthNet};
 pub use repayment_obligation::RepaymentObligation;

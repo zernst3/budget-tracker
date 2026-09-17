@@ -77,7 +77,7 @@ use crate::views::ledger::fmt_currency;
 /// Which of the three `SPEC §4.9` treatments the user has chosen for a row. The
 /// fund id + months live separately in the draft so switching treatment does not
 /// lose a partially-filled value.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TreatmentChoice {
     /// (c) Pay directly through the budget — the DEFAULT / most common case.
     #[default]
@@ -89,6 +89,9 @@ enum TreatmentChoice {
     /// (d) Transfer / card payment — NOT an expense (`SPEC §4.11` D10). Sets
     /// `is_transfer = true`; requires no category and no fund.
     Transfer,
+    /// (e) Count as income — a points/cashback redemption or other unplanned inflow
+    /// (`SPEC §4.12`). Sets `income_kind = New`; requires no category and no fund.
+    CountAsIncome,
 }
 
 impl TreatmentChoice {
@@ -98,6 +101,7 @@ impl TreatmentChoice {
             "savings" => Self::PayFromSavings,
             "spread" => Self::SpreadOverMonths,
             "transfer" => Self::Transfer,
+            "income" => Self::CountAsIncome,
             _ => Self::PayDirectly,
         }
     }
@@ -109,6 +113,7 @@ impl TreatmentChoice {
             Self::PayFromSavings => "savings",
             Self::SpreadOverMonths => "spread",
             Self::Transfer => "transfer",
+            Self::CountAsIncome => "income",
         }
     }
 }
@@ -317,11 +322,13 @@ fn PendingRowCard(
 ) -> Element {
     let txn_id = row.id.clone();
 
-    // Pull this row's current draft (default if not yet touched). SPEC §4.11 D10:
-    // when Plaid's category suggests a transfer AND the user has not yet touched this
-    // row, PRE-SELECT the Transfer treatment for them to confirm. This is a UI
-    // suggestion only — the server never auto-sets is_transfer; the user confirms (or
-    // switches the treatment) and the actual mutation happens on Triage.
+    // Pull this row's current draft (default if not yet touched). SPEC §4.11 D10 /
+    // §4.12: when Plaid's category suggests a transfer or income AND the user has not
+    // yet touched this row, PRE-SELECT that treatment for them to confirm. Transfer
+    // takes precedence if both somehow matched (the safer default — it excludes rather
+    // than adds to income). This is a UI suggestion only — the server never auto-sets
+    // is_transfer / income_kind; the user confirms (or switches) and the actual
+    // mutation happens on Triage.
     let draft = drafts
         .read()
         .get(&txn_id)
@@ -329,6 +336,8 @@ fn PendingRowCard(
         .unwrap_or_else(|| RowDraft {
             treatment: if row.suggested_transfer {
                 TreatmentChoice::Transfer
+            } else if row.suggested_income {
+                TreatmentChoice::CountAsIncome
             } else {
                 TreatmentChoice::PayDirectly
             },
@@ -434,9 +443,12 @@ fn PendingRowCard(
             div { class: "inbox-card__fields",
 
                 // Category — required for the expense treatments, hidden for Transfer
-                // (SPEC §4.11 D10: a transfer carries no category; hiding the
-                // dead-end affordance per PROC-HIDE-DEAD-END-1).
-                if treatment != TreatmentChoice::Transfer {
+                // (SPEC §4.11 D10) and CountAsIncome (SPEC §4.12), neither of which
+                // carries a category; hiding the dead-end affordance per
+                // PROC-HIDE-DEAD-END-1.
+                if treatment != TreatmentChoice::Transfer
+                    && treatment != TreatmentChoice::CountAsIncome
+                {
                     label { class: "field-label",
                         "Category"
                         select {
@@ -474,6 +486,7 @@ fn PendingRowCard(
                         option { value: "savings", "Pay from savings" }
                         option { value: "spread", "Spread over months" }
                         option { value: "transfer", "Transfer / card payment (not an expense)" }
+                        option { value: "income", "Count as income (points / cashback)" }
                     }
                     // SPEC §4.11 D10 / BUDGET-TRANSFER-EXCLUDE-1: show a hint when
                     // Plaid's category indicates a card payment or account transfer. The
@@ -484,6 +497,13 @@ fn PendingRowCard(
                     if treatment == TreatmentChoice::Transfer && row.suggested_transfer {
                         span { class: "transfer-hint",
                             "Plaid: looks like a card payment" }
+                    }
+                    // SPEC §4.12 / BUDGET-POINTS-INCOME-1: parallel hint for the income
+                    // suggestion (points / cashback redemption). Suggestion only; the user
+                    // still clicks "Triage" to confirm.
+                    if treatment == TreatmentChoice::CountAsIncome && row.suggested_income {
+                        span { class: "transfer-hint",
+                            "Plaid: looks like points / cashback income" }
                     }
                 }
 
@@ -602,9 +622,15 @@ fn validate_draft(draft: &RowDraft) -> Option<(Option<String>, TreatmentDto, Opt
         }
         // SPEC §4.11 D10: Transfer requires neither a category nor a fund.
         TreatmentChoice::Transfer => TreatmentDto::Transfer,
+        // SPEC §4.12: CountAsIncome requires neither a category nor a fund.
+        TreatmentChoice::CountAsIncome => TreatmentDto::CountAsIncome,
     };
-    // Category is required for the expense treatments only.
-    let category_id = if matches!(treatment, TreatmentDto::Transfer) {
+    // Category is required for the expense treatments only; Transfer (§4.11) and
+    // CountAsIncome (§4.12) carry none.
+    let category_id = if matches!(
+        treatment,
+        TreatmentDto::Transfer | TreatmentDto::CountAsIncome
+    ) {
         None
     } else {
         if draft.category_id.is_empty() {
@@ -670,6 +696,30 @@ mod tests {
         let (cat, treatment, _) = validate_draft(&d).expect("transfer with no category is valid");
         assert_eq!(cat, None, "Transfer carries no category");
         assert_eq!(treatment, TreatmentDto::Transfer);
+    }
+
+    #[test]
+    fn count_as_income_needs_no_category_or_fund() {
+        // SPEC §4.12: the CountAsIncome treatment validates with NO category and NO
+        // fund — it removes the row via income_kind=New, not a category.
+        let d = RowDraft {
+            treatment: TreatmentChoice::CountAsIncome,
+            ..Default::default()
+        };
+        let (cat, treatment, _) = validate_draft(&d).expect("income with no category is valid");
+        assert_eq!(cat, None, "CountAsIncome carries no category");
+        assert_eq!(treatment, TreatmentDto::CountAsIncome);
+    }
+
+    #[test]
+    fn treatment_choice_income_round_trips_through_select_value() {
+        // The <select> value "income" parses back to CountAsIncome and renders back to
+        // "income" (guards the option value wiring).
+        assert_eq!(
+            TreatmentChoice::from_value("income"),
+            TreatmentChoice::CountAsIncome
+        );
+        assert_eq!(TreatmentChoice::CountAsIncome.as_value(), "income");
     }
 
     #[test]

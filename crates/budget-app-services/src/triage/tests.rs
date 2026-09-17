@@ -264,10 +264,12 @@ impl TransactionRepository for FakeTransactionRepo {
         &self,
         user_id: UserId,
     ) -> Result<Vec<Transaction>, RepositoryError> {
-        // The real query (SPEC §7 / §4.11): settled + uncategorized + NOT a transfer
-        // + this user, oldest first. The `Settled` filter excludes Plaid `pending`
-        // rows (SPEC §4.4); the `!is_transfer` filter is what lets a triaged transfer
-        // LEAVE the inbox via is_transfer=true (BUDGET-TRANSFER-EXCLUDE-1).
+        // The real query (SPEC §7 / §4.11 / §4.12): settled + uncategorized + NOT a
+        // transfer + NOT income + this user, oldest first. The `Settled` filter excludes
+        // Plaid `pending` rows (SPEC §4.4); the `!is_transfer` filter lets a triaged
+        // transfer LEAVE the inbox via is_transfer=true (BUDGET-TRANSFER-EXCLUDE-1); the
+        // `income_kind.is_none()` filter lets a triaged income row LEAVE the inbox via
+        // income_kind IS NOT NULL (BUDGET-POINTS-INCOME-1).
         let store = self.store.lock().map_err(poisoned)?;
         let mut rows: Vec<Transaction> = store
             .txns
@@ -277,6 +279,7 @@ impl TransactionRepository for FakeTransactionRepo {
                     && t.status == TransactionStatus::Settled
                     && t.category_id.is_none()
                     && !t.is_transfer
+                    && t.income_kind.is_none()
             })
             .cloned()
             .collect();
@@ -670,11 +673,15 @@ async fn spread_over_months_posts_zero_net_month_impact_plus_an_obligation() {
         .expect("triage ok");
     let obligation_id = out.obligation_id.expect("obligation created");
 
-    // The tracking row: categorized, is_fund_draw = false, but EXCLUDED from the net
-    // via the obligation list (D7) — so its ZERO net month impact comes from the
-    // exclusion, not the flag.
+    // The tracking row: `prepare_existing_buffer_finance` clears the category
+    // `TriageService::apply` just assigned back to `None` (mirroring the
+    // brand-new-purchase path's `purchase_txn(.., None, ..)`) — CATEGORY_SPENT_SQL
+    // excludes a buffer-financed row purely via `category_id IS NOT NULL`, so a
+    // left-over `cat` here would re-charge the full price to that category every
+    // month even though the row is (also, separately) excluded from the month net
+    // via the obligation list (D7).
     let saved = h.transactions.get(txn_id);
-    assert_eq!(saved.category_id, Some(cat));
+    assert_eq!(saved.category_id, None);
     assert!(!saved.is_fund_draw, "tracking row is not a fund-draw");
 
     // The obligation IS the buffer-financed exclusion key.
@@ -1116,4 +1123,193 @@ fn oracle_counts_with_transfer(t: &Transaction, buffer_financed_ids: &[Transacti
         return false;
     }
     oracle_counts(t, buffer_financed_ids)
+}
+
+// ---------------------------------------------------------------------------
+// CountAsIncome — SPEC §4.12 / BUDGET-POINTS-INCOME-1: a points/cashback
+// redemption is income, counted once via the D5 term, never an expense.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn count_as_income_sets_income_kind_new_assigns_no_category_and_leaves_inbox() {
+    // Property: triaging CountAsIncome sets income_kind=New, assigns NO category,
+    // touches NO fund/obligation, and removes the row from the inbox via the income
+    // flag (not a category).
+    let h = harness();
+    // A +$50 statement credit from redeeming card points — an inflow.
+    let credit = settled_with_plaid_category(
+        h.user_id,
+        h.month_id,
+        Money::from_minor(5_000),
+        "INCOME_OTHER_INCOME",
+    );
+    let txn_id = credit.id;
+    h.transactions.insert(credit);
+
+    // In the inbox before triage, and carrying the income auto-suggest.
+    let before = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    let row = before.iter().find(|p| p.id == txn_id).expect("row present");
+    assert!(
+        row.suggested_income,
+        "an INCOME_OTHER_INCOME row suggests income"
+    );
+    assert!(!row.suggested_transfer, "and does not suggest a transfer");
+
+    let out = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: txn_id,
+                category_id: None, // income requires NO category
+                comment: Some("Amex points redemption".to_owned()),
+                treatment: Treatment::CountAsIncome,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("income triage ok");
+    assert_eq!(out.obligation_id, None, "income creates no obligation");
+
+    let saved = h.transactions.get(txn_id);
+    assert_eq!(
+        saved.income_kind,
+        Some(budget_domain::enums::IncomeKind::New),
+        "income_kind set to New"
+    );
+    assert!(saved.is_income(), "the row is now an income flow");
+    assert_eq!(saved.category_id, None, "income assigns NO category");
+    assert!(!saved.is_fund_draw, "income is not a fund draw");
+    assert!(!saved.is_transfer, "income is not a transfer");
+    assert_eq!(saved.amount, Money::from_minor(5_000), "amount unchanged");
+    assert_eq!(saved.comment.as_deref(), Some("Amex points redemption"));
+
+    // It LEFT the inbox — via income_kind, not a category.
+    let after = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(
+        after.iter().all(|p| p.id != txn_id),
+        "the triaged income row no longer appears in the inbox"
+    );
+
+    // No fund / obligation touched.
+    assert!(h.funds.obligations().is_empty());
+    assert!(h.funds.store.lock().unwrap().funds.is_empty());
+
+    // Counted-once invariant: excluded from expense-remaining (it is income), so it
+    // never lands in a category's spent or the expense term of the net. It reaches the
+    // net solely through the D5 actual_income term (asserted by the domain predicate
+    // here; the actual_income summation is covered in month_lifecycle tests).
+    assert!(
+        !counts_in_month_expense_remaining(&saved, &[], &[]),
+        "an income row is excluded from the expense-remaining sum"
+    );
+    assert!(
+        !oracle_counts(&saved, &[]),
+        "independent oracle agrees an income row is excluded from expenses"
+    );
+}
+
+#[tokio::test]
+async fn count_as_income_rejects_a_non_positive_amount() {
+    // Guard: income is money coming IN. Marking an outflow (negative) — or a $0 row —
+    // as income is rejected, so actual_income can never be corrupted by an expense.
+    let h = harness();
+    let outflow = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-4_250));
+    let txn_id = outflow.id;
+    h.transactions.insert(outflow);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: txn_id,
+                category_id: None,
+                comment: None,
+                treatment: Treatment::CountAsIncome,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("a negative amount cannot be marked income");
+    assert!(matches!(err, DomainError::Invariant(_)));
+
+    // Untouched: not income, still in the inbox.
+    let after = h.transactions.get(txn_id);
+    assert!(after.income_kind.is_none(), "row not mutated on rejection");
+    let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(
+        inbox.iter().any(|p| p.id == txn_id),
+        "the rejected row is still in the inbox"
+    );
+}
+
+#[tokio::test]
+async fn re_triaging_an_already_income_row_is_rejected() {
+    // Guard symmetry with transfer: a row already marked income has left the inbox; a
+    // second triage of any treatment is rejected and nothing is mutated.
+    let h = harness();
+    let mut txn = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(5_000));
+    txn.income_kind = Some(budget_domain::enums::IncomeKind::New); // already income
+    let txn_id = txn.id;
+    h.transactions.insert(txn);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: txn_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("an already-income row cannot be re-triaged");
+    assert!(matches!(err, DomainError::IllegalState(_)));
+
+    let after = h.transactions.get(txn_id);
+    assert!(after.is_income(), "still income");
+    assert!(after.category_id.is_none(), "row not mutated on rejection");
+}
+
+#[tokio::test]
+async fn ordinary_plaid_category_does_not_suggest_income() {
+    // Negative case: an ordinary spend category does NOT pre-select income, and a
+    // paycheck category (INCOME_WAGES) is deliberately NOT suggested here (it flows
+    // through paycheck reconciliation, not triage).
+    let h = harness();
+    let spend = settled_with_plaid_category(
+        h.user_id,
+        h.month_id,
+        Money::from_minor(-4_250),
+        "GENERAL_MERCHANDISE",
+    );
+    let spend_id = spend.id;
+    h.transactions.insert(spend);
+    let wages = settled_with_plaid_category(
+        h.user_id,
+        h.month_id,
+        Money::from_minor(500_000),
+        "INCOME_WAGES",
+    );
+    let wages_id = wages.id;
+    h.transactions.insert(wages);
+
+    let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(
+        !inbox
+            .iter()
+            .find(|p| p.id == spend_id)
+            .expect("spend row")
+            .suggested_income,
+        "GENERAL_MERCHANDISE must NOT suggest income"
+    );
+    assert!(
+        !inbox
+            .iter()
+            .find(|p| p.id == wages_id)
+            .expect("wages row")
+            .suggested_income,
+        "INCOME_WAGES must NOT suggest triage income (it reconciles via paycheck_config)"
+    );
 }

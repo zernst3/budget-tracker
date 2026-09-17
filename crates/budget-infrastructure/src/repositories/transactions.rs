@@ -81,9 +81,21 @@ struct CategorySpentRow {
 // PayFromSavings triage) — the money was already expensed at contribution time, so
 // the categorized draw row must NOT re-charge its category (BUDGET-NO-DOUBLE-CHARGE-1
 // / BUDGET-FUND-EARMARK-1); this matches the close-path predicate
-// counts_in_month_expense_remaining. The buffer-financed full-price tracking row is
-// uncategorized (category_id IS NULL) and is therefore already excluded by
-// construction.
+// counts_in_month_expense_remaining.
+//
+// The NOT IN (SELECT transaction_id FROM repayment_obligations WHERE
+// transaction_id IS NOT NULL) clause excludes a buffer-financed full-price tracking
+// row (SPEC §4.9 D7, the `&& !buffer_financed_txn_ids.contains(&txn.id)` term of
+// counts_in_month_expense_remaining, and the row set
+// list_buffer_financed_transaction_ids reads). A triage-originated SpreadOverMonths
+// purchase (TriageService::triage / FundService::prepare_existing_buffer_finance) IS
+// categorized — it is NOT excluded by construction via category_id IS NULL, contrary
+// to an earlier assumption here. Its budget effect is the compulsory installments
+// flowing back into the buffer, not the tracked full price, so leaving this filter
+// out double-charges the category by the full purchase price
+// (BUDGET-NO-DOUBLE-CHARGE-1). A deficit-financing obligation (ObligationSource::
+// Deficit) has transaction_id = NULL (SPEC §12 D9, no single source row), so the
+// `IS NOT NULL` guard never over-excludes.
 //
 // is_transfer = false mirrors the `&& !txn.is_transfer` term of
 // counts_in_month_expense_remaining (BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 D10): an
@@ -93,6 +105,12 @@ struct CategorySpentRow {
 // A transfer row may carry a category_id (the user can leave a categorized row that
 // they later mark Transfer), so this filter is required here, not implied by
 // category_id. Source table: transactions (m0001, columns from m0006).
+//
+// income_kind IS NULL mirrors the `&& !txn.is_income()` term of
+// counts_in_month_expense_remaining (BUDGET-POINTS-INCOME-1 / SPEC §4.12): an income
+// flow (a points/cashback redemption, other unplanned inflow) belongs to the
+// (actual_income - expected_income) term of the D5 net, NOT to any category's spent,
+// so it is excluded here on the same defensive footing as is_transfer.
 const CATEGORY_SPENT_SQL: &str = "SELECT category_id, SUM(amount) AS spent \
      FROM transactions \
      WHERE month_id = $1 \
@@ -100,7 +118,12 @@ const CATEGORY_SPENT_SQL: &str = "SELECT category_id, SUM(amount) AS spent \
        AND status IN ('settled', 'expected') \
        AND matched_transaction_id IS NULL \
        AND is_fund_draw = false \
+       AND id NOT IN ( \
+         SELECT transaction_id FROM repayment_obligations \
+         WHERE transaction_id IS NOT NULL \
+       ) \
        AND is_transfer = false \
+       AND income_kind IS NULL \
      GROUP BY category_id";
 
 #[async_trait]
@@ -144,6 +167,10 @@ impl TransactionRepository for PostgresTransactionRepository {
             .filter(transactions::Column::Status.eq(transactions::TransactionStatus::Settled))
             .filter(transactions::Column::CategoryId.is_null())
             .filter(transactions::Column::IsTransfer.eq(false))
+            // BUDGET-POINTS-INCOME-1 / SPEC §4.12: a row triaged as income leaves the
+            // inbox via income_kind IS NOT NULL (parallel to is_transfer), so exclude
+            // income rows here just as transfers are excluded.
+            .filter(transactions::Column::IncomeKind.is_null())
             .order_by_asc(transactions::Column::Date)
             .all(&self.db)
             .await

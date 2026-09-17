@@ -976,6 +976,43 @@ async fn month_net_for_excludes_fund_draws_and_income_single_path() {
     );
 }
 
+#[tokio::test]
+async fn points_redemption_new_income_raises_the_month_net_by_the_redemption_amount() {
+    // BUDGET-POINTS-INCOME-1 / SPEC §4.12 / D11: a points/cashback redemption triaged
+    // as income (income_kind = New, positive amount) is EXCLUDED from expense-remaining
+    // and INCLUDED in actual_income, so it nets into Other by the D5 formula
+    // (net = (actual - expected) + Σ expense remaining), counted exactly once.
+    let h = harness(); // semimonthly $2,000 => expected $4,000/month
+
+    let jan = h
+        .service
+        .ensure_current_month(h.user_id, ny_noon(2026, 1, 10))
+        .await
+        .expect("init jan");
+
+    // Budgeted income exactly meets the $4,000 expectation (no paycheck variance)...
+    let mut paycheck = base_txn(&h, jan.id, Money::from_major(4_000));
+    paycheck.income_kind = Some(IncomeKind::Budgeted);
+    push_txn(&h, paycheck);
+
+    // ...plus a +$25 points redemption marked NEW income (the D11 treatment result).
+    let mut points = base_txn(&h, jan.id, Money::from_major(25));
+    points.income_kind = Some(IncomeKind::New);
+    push_txn(&h, points);
+
+    let net = h.service.month_net_for(&jan).await.expect("month net");
+
+    // actual_income = 4,000 + 25 = 4,025; expected = 4,000; no expenses.
+    // net = (4,025 - 4,000) + 0 = +$25 — the redemption raised Other by exactly $25,
+    // and it never touched a category's spent (it carries no category).
+    assert_eq!(
+        net,
+        Money::from_major(25),
+        "the +$25 points redemption raises the month net (rolling Other) by exactly $25 \
+         via the D5 income term, counted once"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // expense_remaining_sum + fund contributions COUNT (D6 Model A / BUDGET-FUND-EARMARK-1)
 // ---------------------------------------------------------------------------

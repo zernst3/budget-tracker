@@ -65,6 +65,12 @@ pub struct PendingRowDto {
     /// user to confirm. SUGGESTION ONLY — never auto-applied (the server never sets
     /// `is_transfer` from it).
     pub suggested_transfer: bool,
+    /// `BUDGET-POINTS-INCOME-1` / `SPEC §4.12` — the income AUTO-SUGGEST. `true` when
+    /// Plaid's captured category indicates a points/cashback redemption or other
+    /// unplanned inflow; the UI pre-selects the "Count as income" treatment for the
+    /// user to confirm. SUGGESTION ONLY — never auto-applied (the server never sets
+    /// `income_kind` from it).
+    pub suggested_income: bool,
 }
 
 /// One selectable fund for the triage treatment pickers (`SPEC §4.9`). Surfaced
@@ -115,6 +121,12 @@ pub enum TreatmentDto {
     /// from the inbox without a category; no fund/obligation is touched. Carries no
     /// parameters; `category_id` on the request is ignored for this treatment.
     Transfer,
+    /// (e) Count as income — a points/cashback redemption or other unplanned inflow
+    /// (`SPEC §4.12`, `BUDGET-POINTS-INCOME-1`). Sets `income_kind = New` and removes
+    /// the row from the inbox without a category; no fund/obligation is touched. The
+    /// row nets into the rolling Other via the D5 income term. Carries no parameters;
+    /// `category_id` on the request is ignored for this treatment.
+    CountAsIncome,
 }
 
 /// The input to one atomic triage (`SPEC §7`).
@@ -241,6 +253,8 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
             // the wire so the UI can pre-select the Transfer treatment (never the
             // server auto-applying it).
             suggested_transfer: p.suggested_transfer,
+            // SPEC §4.12: likewise pass the income suggestion through (never auto-applied).
+            suggested_income: p.suggested_income,
         })
         .collect())
 }
@@ -337,6 +351,8 @@ pub async fn triage_transaction(
         }
         // SPEC §4.11 D10: Transfer takes no fund/category; the flag removes the row.
         TreatmentDto::Transfer => Treatment::Transfer,
+        // SPEC §4.12: CountAsIncome takes no fund/category; income_kind removes the row.
+        TreatmentDto::CountAsIncome => Treatment::CountAsIncome,
     };
 
     // A category is required for the three expense treatments and ignored for
@@ -346,9 +362,12 @@ pub async fn triage_transaction(
         Some(raw) => Some(CategoryId::new(parse_uuid(raw, "category_id")?)),
         None => None,
     };
-    if category_id.is_none() && treatment != Treatment::Transfer {
+    if category_id.is_none()
+        && treatment != Treatment::Transfer
+        && treatment != Treatment::CountAsIncome
+    {
         return Err(bad_request(
-            "a category is required for every triage treatment except Transfer",
+            "a category is required for every triage treatment except Transfer and CountAsIncome",
         ));
     }
 
@@ -374,6 +393,32 @@ pub async fn triage_transaction(
         return Err(bad_request(
             "transaction is not in your pending triage inbox",
         ));
+    }
+
+    // Defense in depth (SPEC §9.1): the two fund-backed treatments carry a
+    // wire-supplied `fund_id` that names a fund to DEBIT. The `owned` check above
+    // only proves the transaction is the caller's; it says nothing about the fund.
+    // Without this, an authenticated user could triage their OWN transaction with
+    // ANOTHER user's `fund_id` and the app-services layer (which loads the fund by
+    // bare id with no user filter) would happily debit it. Verify the fund is in
+    // the caller's own fund list before it ever reaches `triage`.
+    let treatment_fund_id = match &input.treatment {
+        Treatment::PayFromSavings { fund_id } | Treatment::SpreadOverMonths { fund_id, .. } => {
+            Some(*fund_id)
+        }
+        Treatment::PayDirectly | Treatment::Transfer | Treatment::CountAsIncome => None,
+    };
+    if let Some(fund_id) = treatment_fund_id {
+        let fund_owned = state
+            .triage
+            .list_funds(user.id())
+            .await
+            .map_err(|e| domain_error(&e))?
+            .into_iter()
+            .any(|f| f.id == fund_id);
+        if !fund_owned {
+            return Err(bad_request("fund is not one of your funds"));
+        }
     }
 
     let outcome = state

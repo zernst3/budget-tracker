@@ -270,6 +270,10 @@ working. This is the production-safe way to enroll a new authenticator: the
       $-500.00 on the credit card account. Same `plaid_category`. This is the
       **card-side payment-credit leg** (an inflow that would wrongly offset
       expenses if not excluded).
+    - **added**: `mock-txn-0009-points-redemption` — "CASH BACK REWARD
+      REDEMPTION" $-25.00 on the credit card account, Plaid
+      `personal_finance_category.detailed = INCOME_OTHER_INCOME`. This is the
+      **D11 points-redemption-as-income** scenario (triaged in step 19a below).
 16. Verify the gas row is gone from the Ledger.
 17. Triage the coffee row (assign to a category, e.g. Dining).
 
@@ -307,6 +311,28 @@ working. This is the production-safe way to enroll a new authenticator: the
     credit card linked, the card-payment WITHDRAWAL on checking and the
     corresponding CREDIT on the card account are both excluded from budget math,
     so no double-count occurs.
+
+### D11 points / cashback redemption triage (rewards-as-income)
+
+19a. Page 3 also adds a **+$25 points-redemption credit** on the credit card
+     (`mock-txn-0009-points-redemption`, Plaid `INCOME_OTHER_INCOME`). In the
+     triage inbox it should:
+     - Appear as a **+$25 inflow** row (a card statement credit).
+     - Have the **"Count as income (points / cashback)"** treatment
+       **pre-selected** (the `suggested_income` flag; `SPEC §4.12` D11), with the
+       hint "Plaid: looks like points / cashback income". It is a suggestion only
+       — never auto-applied.
+19b. Confirm the **Count as income** treatment. It requires **no category** (the
+     `income_kind = New` flag removes the row from the inbox, not a category).
+19c. After confirming, verify:
+     - The row is **gone from the triage inbox** (left via `income_kind`, not a
+       category).
+     - The row is **visible in the Ledger** as an income inflow (not an expense).
+     - The **rolling Other balance rose by exactly $25** (envelope-summary
+       header): a redemption is unplanned income that nets into Other by the D5
+       formula, counted once. No category's spend changed.
+     - Try to mark an ordinary **expense** (a negative row) as income — it must be
+       **rejected** (income requires a positive inflow amount).
 
 ### Pull (steady state)
 
