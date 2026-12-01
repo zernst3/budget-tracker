@@ -491,9 +491,20 @@ names (`BUDGET-PLAID-TOKEN-VAULT-1`), so Plaid stays on `PLAID_MODE=mock` locall
 ### Local CSV Drop-Folders (no Plaid required)
 - **Bank & credit-card statements:** Drop `.csv` exports into `./imports/bank/`
   (configurable via `CSV_IMPORT_DIR`) and click **Scan Bank CSV Folder** on
-  `/pending`. Rows are auto-deduplicated (`csv:<uuid-v5>`), clamped to
-  `tracking_start_date`, pending rows skipped, and processed files archived to
+  `/pending`. Rows are auto-deduplicated (`csv:<uuid-v5>`), scrubbed of bank,
+  card, and routing numbers before persistence or archiving, clamped to
+  `tracking_start_date`, pending rows skipped, and scrubbed copies archived to
   `./imports/bank/processed/`.
+- **Gemini Pending Triage Auto-Fill:** Click **Auto-Fill with Gemini** on
+  `/pending` to pre-fill categories, treatments, and rationale hints across the
+  pending inbox (uses the high-quota `lite` model in `GEMINI_MODEL_IDS`, e.g.
+  `gemini-3.5-flash-lite`, or deterministic offline heuristics under
+  `AI_MODE=mock`). Ordinary charges default to **Pay directly**, card payments
+  suggest **Transfer**, cashback/points suggest **Count as income**, and large
+  non-rent purchases (`>= $500` or >1.5x a discretionary category budget) flag
+  **Pay from savings** (when a funded savings pool exists) or **Spread over
+  months**. Rent/mortgage payments are always kept on **Pay directly**. Nothing
+  is auto-submitted — review each row and click **Triage** to confirm.
 - **Brokerage positions (3+ accounts):** Drop raw Fidelity/Vanguard/Schwab CSVs
   into `./imports/portfolio/` (configurable via `PORTFOLIO_CSV_DIR`) and click
   **Scan Portfolio CSV Folder** on `/portfolio`. Multi-account CSVs split by

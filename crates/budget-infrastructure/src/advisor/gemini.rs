@@ -59,7 +59,7 @@ pub const GEMINI_API_KEY_SECRET: &str = "gemini-api-key";
 /// The Generative Language API base (the `v1beta` `generateContent` surface).
 /// Not a model id or a rate limit — the endpoint shape itself
 /// (`ORCH-TRAINING-CUTOFF-1`: confirm at build/smoke time, treat as best-effort).
-const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+pub(crate) const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
 /// The real Gemini-backed [`InvestmentAdvisor`].
 ///
@@ -373,7 +373,7 @@ fn sha256_hex(input: &str) -> String {
 /// `reqwest` errors should not contain the key (it rides in a header, not the
 /// URL), but a redaction pass is cheap insurance against any future carrier.
 #[must_use]
-fn redact(message: &str, secret: &str) -> String {
+pub(crate) fn redact(message: &str, secret: &str) -> String {
     if secret.is_empty() {
         return message.to_owned();
     }
@@ -383,17 +383,16 @@ fn redact(message: &str, secret: &str) -> String {
 /// Extract a short, redacted diagnostic message from a non-2xx Gemini JSON
 /// error payload (`{"error": {"message": "..."}}`) for server-side logs only.
 #[must_use]
-fn summarize_gemini_error(raw_body: &str, secret: &str) -> String {
-    let extracted = serde_json::from_str::<serde_json::Value>(raw_body)
+pub(crate) fn summarize_gemini_error(raw_body: &str, secret: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw_body)
         .ok()
         .and_then(|v| {
             v.get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
+                .map(|msg| redact(msg, secret))
         })
-        .unwrap_or_else(|| raw_body.chars().take(200).collect());
-    redact(&extracted, secret)
+        .unwrap_or_else(|| redact(raw_body, secret).chars().take(200).collect())
 }
 
 #[cfg(test)]

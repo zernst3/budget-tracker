@@ -58,7 +58,7 @@
 //! via [`crate::views::ledger::fmt_currency`] (which operates on the exact
 //! `Decimal`, no float). No `f64` appears in this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 
@@ -66,8 +66,8 @@ use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
     EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
-    get_envelope_summary, get_pending_inbox, list_funds, logout, pull, scan_bank_csv_folder,
-    triage_transaction,
+    TriageSuggestionDto, get_envelope_summary, get_pending_inbox, list_funds, logout, pull,
+    scan_bank_csv_folder, suggest_pending_triage, triage_transaction,
 };
 use crate::views::ledger::fmt_currency;
 
@@ -135,6 +135,8 @@ struct RowDraft {
     months: String,
     /// A submit-time error for this row, shown inline (`None` = no error).
     error: Option<String>,
+    /// Optional short rationale from Gemini auto-fill (`None` = not auto-filled).
+    ai_reason: Option<String>,
     /// `true` while this row's submit is in flight (disables its button).
     submitting: bool,
 }
@@ -268,6 +270,51 @@ pub fn PendingView() -> Element {
         });
     };
 
+    let mut auto_filling = use_signal(|| false);
+    let mut ai_status_w = pull_status;
+    let mut drafts_ai_w = drafts;
+    let on_auto_fill = move |_| {
+        if *auto_filling.read() {
+            return;
+        }
+        auto_filling.set(true);
+        spawn(async move {
+            ai_status_w.set(Some(
+                Ok("Auto-filling pending rows with Gemini…".to_owned()),
+            ));
+            match suggest_pending_triage().await {
+                Ok(r) => {
+                    if r.total_pending == 0 {
+                        ai_status_w.set(Some(Ok(
+                            "Inbox is empty — nothing to auto-fill.".to_owned()
+                        )));
+                    } else {
+                        let active_ids: HashSet<String> = match &*inbox.read() {
+                            Some(Ok(rows)) => rows.iter().map(|row| row.id.clone()).collect(),
+                            _ => HashSet::new(),
+                        };
+                        let applied = apply_suggestions_to_drafts(
+                            &mut drafts_ai_w.write(),
+                            &r.suggestions,
+                            &active_ids,
+                        );
+                        ai_status_w.set(Some(Ok(format!(
+                            "Auto-filled {applied} of {} pending row(s) with {}. Review and click Triage to confirm.",
+                            active_ids.len(),
+                            r.model_used
+                        ))));
+                    }
+                }
+                Err(e) => {
+                    ai_status_w.set(Some(Err(format!("Auto-fill failed: {e}"))));
+                }
+            }
+            auto_filling.set(false);
+        });
+    };
+
+    let inbox_has_rows = matches!(&*inbox.read(), Some(Ok(rows)) if !rows.is_empty());
+
     // Derive the category + fund option lists once per render.
     let category_opts: Vec<EnvelopeCategoryDto> = match &*categories.read() {
         Some(Ok(s)) => s.categories.clone(),
@@ -286,13 +333,19 @@ pub fn PendingView() -> Element {
             main { class: "page-content",
                 h1 { class: "page-title", "Pending triage" }
 
-                // -- CSV folder scan + Plaid Pull bar --
+                // -- CSV folder scan + Gemini Auto-Fill + Plaid Pull bar --
                 div { class: "pull-bar",
                     button {
                         class: "pull-btn",
                         disabled: *scanning_csv.read(),
                         onclick: on_scan_csv,
                         if *scanning_csv.read() { "Scanning…" } else { "Scan Bank CSV Folder" }
+                    }
+                    button {
+                        class: "pull-btn",
+                        disabled: *auto_filling.read() || !inbox_has_rows,
+                        onclick: on_auto_fill,
+                        if *auto_filling.read() { "Auto-Filling…" } else { "Auto-Fill with Gemini" }
                     }
                     button {
                         class: "btn--ghost",
@@ -372,63 +425,83 @@ fn PendingRowCard(
     // than adds to income). This is a UI suggestion only — the server never auto-sets
     // is_transfer / income_kind; the user confirms (or switches) and the actual
     // mutation happens on Triage.
+    let default_draft = default_draft_for_row(&row);
     let draft = drafts
         .read()
         .get(&txn_id)
         .cloned()
-        .unwrap_or_else(|| RowDraft {
-            treatment: if row.suggested_transfer {
-                TreatmentChoice::Transfer
-            } else if row.suggested_income {
-                TreatmentChoice::CountAsIncome
-            } else {
-                TreatmentChoice::PayDirectly
-            },
-            ..Default::default()
-        });
+        .unwrap_or_else(|| default_draft.clone());
     let treatment = draft.treatment;
 
     // -- Input handlers (each mutates this row's draft entry in place) --
     let mut drafts_w = drafts;
     let id_cat = txn_id.clone();
+    let def_cat = default_draft.clone();
     let on_category = move |e: FormEvent| {
         let mut map = drafts_w.write();
-        map.entry(id_cat.clone()).or_default().category_id = e.value();
+        let entry = map.entry(id_cat.clone()).or_insert_with(|| def_cat.clone());
+        entry.category_id = e.value();
+        entry.ai_reason = None;
     };
     let id_com = txn_id.clone();
+    let def_com = default_draft.clone();
     let on_comment = move |e: FormEvent| {
         let mut map = drafts_w.write();
-        map.entry(id_com.clone()).or_default().comment = e.value();
+        map.entry(id_com.clone())
+            .or_insert_with(|| def_com.clone())
+            .comment = e.value();
     };
     let id_treat = txn_id.clone();
+    let def_treat = default_draft.clone();
     let on_treatment = move |e: FormEvent| {
         let mut map = drafts_w.write();
-        map.entry(id_treat.clone()).or_default().treatment =
-            TreatmentChoice::from_value(&e.value());
+        let entry = map
+            .entry(id_treat.clone())
+            .or_insert_with(|| def_treat.clone());
+        entry.treatment = TreatmentChoice::from_value(&e.value());
+        entry.ai_reason = None;
     };
     let id_fund = txn_id.clone();
+    let def_fund = default_draft.clone();
     let on_fund = move |e: FormEvent| {
         let mut map = drafts_w.write();
-        map.entry(id_fund.clone()).or_default().fund_id = e.value();
+        map.entry(id_fund.clone())
+            .or_insert_with(|| def_fund.clone())
+            .fund_id = e.value();
     };
     let id_months = txn_id.clone();
+    let def_months = default_draft.clone();
     let on_months = move |e: FormEvent| {
         let mut map = drafts_w.write();
-        map.entry(id_months.clone()).or_default().months = e.value();
+        map.entry(id_months.clone())
+            .or_insert_with(|| def_months.clone())
+            .months = e.value();
     };
 
     // -- Submit: validate the draft -> map to TreatmentDto -> triage_transaction --
     let id_submit = txn_id.clone();
+    let def_submit = default_draft;
     let mut refresh_w = refresh;
     let on_submit = move |_| {
         let id = id_submit.clone();
+        let fallback_draft = def_submit.clone();
         spawn(async move {
-            // Read + validate the current draft.
-            let current = drafts_w.read().get(&id).cloned().unwrap_or_default();
+            // Read + validate the current draft (preserving pre-selected Transfer
+            // / CountAsIncome defaults even if the user clicked Triage directly).
+            let current = drafts_w
+                .read()
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| fallback_draft.clone());
+            if current.submitting {
+                return;
+            }
             let Some((category_id, treatment_dto, comment)) = validate_draft(&current) else {
                 // validate_draft set the error already.
                 let mut map = drafts_w.write();
-                let d = map.entry(id.clone()).or_default();
+                let d = map
+                    .entry(id.clone())
+                    .or_insert_with(|| fallback_draft.clone());
                 if d.error.is_none() {
                     d.error = Some("Please complete the row.".to_owned());
                 }
@@ -438,7 +511,9 @@ fn PendingRowCard(
             // Mark in flight + clear any prior error.
             {
                 let mut map = drafts_w.write();
-                let d = map.entry(id.clone()).or_default();
+                let d = map
+                    .entry(id.clone())
+                    .or_insert_with(|| fallback_draft.clone());
                 d.submitting = true;
                 d.error = None;
             }
@@ -498,9 +573,14 @@ fn PendingRowCard(
                             style: "min-width: 150px;",
                             value: "{draft.category_id}",
                             onchange: on_category,
-                            option { value: "", "— choose —" }
+                            option { value: "", selected: draft.category_id.is_empty(), "— choose —" }
                             for cat in categories.iter() {
-                                option { value: "{cat.id}", "{cat.name}" }
+                                option {
+                                    key: "{cat.id}",
+                                    value: "{cat.id}",
+                                    selected: draft.category_id == cat.id,
+                                    "{cat.name}"
+                                }
                             }
                         }
                     }
@@ -525,11 +605,11 @@ fn PendingRowCard(
                         style: "min-width: 170px;",
                         value: "{treatment.as_value()}",
                         onchange: on_treatment,
-                        option { value: "direct", "Pay directly (default)" }
-                        option { value: "savings", "Pay from savings" }
-                        option { value: "spread", "Spread over months" }
-                        option { value: "transfer", "Transfer / card payment (not an expense)" }
-                        option { value: "income", "Count as income (points / cashback)" }
+                        option { value: "direct", selected: treatment == TreatmentChoice::PayDirectly, "Pay directly (default)" }
+                        option { value: "savings", selected: treatment == TreatmentChoice::PayFromSavings, "Pay from savings" }
+                        option { value: "spread", selected: treatment == TreatmentChoice::SpreadOverMonths, "Spread over months" }
+                        option { value: "transfer", selected: treatment == TreatmentChoice::Transfer, "Transfer / card payment (not an expense)" }
+                        option { value: "income", selected: treatment == TreatmentChoice::CountAsIncome, "Count as income (points / cashback)" }
                     }
                     // SPEC §4.11 D10 / BUDGET-TRANSFER-EXCLUDE-1: show a hint when
                     // Plaid's category indicates a card payment or account transfer. The
@@ -548,6 +628,10 @@ fn PendingRowCard(
                         span { class: "transfer-hint",
                             "Plaid: looks like points / cashback income" }
                     }
+                    if let Some(reason) = &draft.ai_reason {
+                        span { class: "transfer-hint",
+                            "Gemini: {reason}" }
+                    }
                 }
 
                 // Treatment-specific sub-fields.
@@ -558,10 +642,14 @@ fn PendingRowCard(
                             style: "min-width: 170px;",
                             value: "{draft.fund_id}",
                             onchange: on_fund.clone(),
-                            option { value: "", "— choose fund —" }
+                            option { value: "", selected: draft.fund_id.is_empty(), "— choose fund —" }
                             for f in funds.iter() {
-                                option { value: "{f.id}",
-                                    "{f.name} ({f.kind}, {fmt_currency(f.balance)})" }
+                                option {
+                                    key: "{f.id}",
+                                    value: "{f.id}",
+                                    selected: draft.fund_id == f.id,
+                                    "{f.name} ({f.kind}, {fmt_currency(f.balance)})"
+                                }
                             }
                         }
                     }
@@ -573,12 +661,16 @@ fn PendingRowCard(
                             style: "min-width: 170px;",
                             value: "{draft.fund_id}",
                             onchange: on_fund,
-                            option { value: "", "— choose buffer —" }
+                            option { value: "", selected: draft.fund_id.is_empty(), "— choose buffer —" }
                             // Only buffer funds are valid for buffer-financing (D7);
                             // the server re-validates, but we hide the dead-end choice.
                             for f in funds.iter().filter(|f| f.is_buffer) {
-                                option { value: "{f.id}",
-                                    "{f.name} ({fmt_currency(f.balance)})" }
+                                option {
+                                    key: "{f.id}",
+                                    value: "{f.id}",
+                                    selected: draft.fund_id == f.id,
+                                    "{f.name} ({fmt_currency(f.balance)})"
+                                }
                             }
                         }
                     }
@@ -684,6 +776,83 @@ fn validate_draft(draft: &RowDraft) -> Option<(Option<String>, TreatmentDto, Opt
     Some((category_id, treatment, comment))
 }
 
+/// Compute the initial draft for an untouched pending row, honoring server-side
+/// transfer and cashback/points income hints.
+fn default_draft_for_row(row: &PendingRowDto) -> RowDraft {
+    RowDraft {
+        treatment: if row.suggested_transfer {
+            TreatmentChoice::Transfer
+        } else if row.suggested_income {
+            TreatmentChoice::CountAsIncome
+        } else {
+            TreatmentChoice::PayDirectly
+        },
+        ..Default::default()
+    }
+}
+
+/// Apply Gemini (or mock heuristic) triage suggestions into the local `drafts`
+/// map without auto-submitting. Only applies to currently-active inbox rows,
+/// preserves any comment the user has already typed, never clears a user-chosen
+/// category when the AI had no category match, and skips rows mid-submit.
+fn apply_suggestions_to_drafts(
+    drafts: &mut HashMap<String, RowDraft>,
+    suggestions: &[TriageSuggestionDto],
+    active_ids: &HashSet<String>,
+) -> usize {
+    let mut applied = 0;
+    for s in suggestions {
+        if !active_ids.contains(&s.transaction_id) {
+            continue;
+        }
+        let entry = drafts.entry(s.transaction_id.clone()).or_default();
+        if entry.submitting {
+            continue;
+        }
+        if let Some(cat_id) = &s.category_id {
+            entry.category_id.clone_from(cat_id);
+        }
+        match &s.treatment {
+            TreatmentDto::PayDirectly => {
+                entry.treatment = TreatmentChoice::PayDirectly;
+                entry.fund_id.clear();
+                entry.months.clear();
+            }
+            TreatmentDto::PayFromSavings { fund_id } => {
+                entry.treatment = TreatmentChoice::PayFromSavings;
+                entry.fund_id.clone_from(fund_id);
+                entry.months.clear();
+            }
+            TreatmentDto::SpreadOverMonths { fund_id, months } => {
+                entry.treatment = TreatmentChoice::SpreadOverMonths;
+                entry.fund_id.clone_from(fund_id);
+                entry.months = months.to_string();
+            }
+            TreatmentDto::Transfer => {
+                entry.treatment = TreatmentChoice::Transfer;
+                entry.category_id.clear();
+                entry.fund_id.clear();
+                entry.months.clear();
+            }
+            TreatmentDto::CountAsIncome => {
+                entry.treatment = TreatmentChoice::CountAsIncome;
+                entry.category_id.clear();
+                entry.fund_id.clear();
+                entry.months.clear();
+            }
+        }
+        if entry.comment.trim().is_empty()
+            && let Some(comment) = &s.comment
+        {
+            entry.comment.clone_from(comment);
+        }
+        entry.ai_reason.clone_from(&s.reason);
+        entry.error = None;
+        applied += 1;
+    }
+    applied
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -707,7 +876,10 @@ mod tests {
     // established test pattern in this crate (see `services::ledger` tests).
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::{RowDraft, TreatmentChoice, TreatmentDto, validate_draft};
+    use super::{
+        PendingRowDto, RowDraft, TreatmentChoice, TreatmentDto, TriageSuggestionDto,
+        apply_suggestions_to_drafts, default_draft_for_row, validate_draft,
+    };
 
     #[test]
     fn category_is_required() {
@@ -854,5 +1026,81 @@ mod tests {
                 months: 3
             }
         );
+    }
+
+    #[test]
+    fn default_draft_preserves_suggested_transfer_on_direct_submit() {
+        use budget_domain::Money;
+        use rust_decimal::Decimal;
+
+        let row = PendingRowDto {
+            id: "tx-cc-pay".to_owned(),
+            date: "2026-12-01".to_owned(),
+            amount: Money::from_decimal(Decimal::from(-1200)),
+            description: "CHASE CREDIT CRD AUTOPAY".to_owned(),
+            account_id: None,
+            suggested_transfer: true,
+            suggested_income: false,
+        };
+        let draft = default_draft_for_row(&row);
+        let (cat, treatment, _) = validate_draft(&draft).expect("pre-selected transfer validates");
+        assert!(cat.is_none());
+        assert_eq!(treatment, TreatmentDto::Transfer);
+    }
+
+    #[test]
+    fn apply_suggestions_populates_drafts_without_clobbering_user_comments() {
+        let mut drafts = std::collections::HashMap::new();
+        drafts.insert(
+            "tx-piano".to_owned(),
+            RowDraft {
+                comment: "My custom piano note".to_owned(),
+                error: Some("stale error".to_owned()),
+                ..Default::default()
+            },
+        );
+
+        let suggestions = vec![
+            TriageSuggestionDto {
+                transaction_id: "tx-piano".to_owned(),
+                category_id: Some("cat-other".to_owned()),
+                treatment: TreatmentDto::SpreadOverMonths {
+                    fund_id: "buf-1".to_owned(),
+                    months: 4,
+                },
+                comment: Some("AI note".to_owned()),
+                reason: Some("Large non-rent expense — spread over 4 months".to_owned()),
+            },
+            TriageSuggestionDto {
+                transaction_id: "tx-cc".to_owned(),
+                category_id: None,
+                treatment: TreatmentDto::Transfer,
+                comment: None,
+                reason: Some("Card payment".to_owned()),
+            },
+        ];
+
+        let active_ids: std::collections::HashSet<String> =
+            ["tx-piano".to_owned(), "tx-cc".to_owned()]
+                .into_iter()
+                .collect();
+        let applied = apply_suggestions_to_drafts(&mut drafts, &suggestions, &active_ids);
+        assert_eq!(applied, 2);
+
+        let piano = drafts.get("tx-piano").expect("piano draft");
+        assert_eq!(piano.category_id, "cat-other");
+        assert_eq!(piano.treatment, TreatmentChoice::SpreadOverMonths);
+        assert_eq!(piano.fund_id, "buf-1");
+        assert_eq!(piano.months, "4");
+        assert_eq!(piano.comment, "My custom piano note");
+        assert!(piano.error.is_none());
+        assert_eq!(
+            piano.ai_reason.as_deref(),
+            Some("Large non-rent expense — spread over 4 months")
+        );
+
+        let cc = drafts.get("tx-cc").expect("cc draft");
+        assert_eq!(cc.treatment, TreatmentChoice::Transfer);
+        assert!(cc.category_id.is_empty());
     }
 }

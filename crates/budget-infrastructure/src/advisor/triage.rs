@@ -1,0 +1,1369 @@
+//! Gemini + deterministic offline auto-fill for the Pending Triage inbox
+//! (`SPEC §7`, `BUDGET-TRANSFER-EXCLUDE-1`, `BUDGET-POINTS-INCOME-1`,
+//! `BUDGET-PLAID-TOKEN-VAULT-1`, `ORCH-MODEL-TIERING-1`).
+//!
+//! Produces **suggestions only** — never mutates database state. The user
+//! reviews the pre-filled drafts in `/pending` and confirms each row manually.
+//!
+//! ## Safety & Policy Guardrails
+//!
+//! Both live Gemini responses and offline heuristic suggestions pass through the
+//! same deterministic validator ([`validate_and_normalize_suggestions`]):
+//! - Every `transaction_id`, `category_id`, and `fund_id` is checked against the
+//!   caller's real IDs (hallucinated IDs are stripped, never trusted).
+//! - Ordinary everyday expenses default to `PayDirectly`.
+//! - Rent / mortgage / housing payments are NEVER suggested for
+//!   `SpreadOverMonths` or `PayFromSavings` even when large.
+//! - Only large non-rent outflows (`>= $500` or `> 1.5x` a non-fixed category's
+//!   monthly budget when `>= $200`) may be suggested for `SpreadOverMonths` or
+//!   `PayFromSavings`.
+//! - `PayFromSavings` requires a real fund with a positive balance (`> $0`);
+//!   empty `$0` savings funds fall back to `SpreadOverMonths` (if a buffer fund
+//!   exists) or `PayDirectly`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use budget_domain::auth::SecretVault;
+use budget_domain::money::Money;
+use budget_domain::portfolio::AdvisorError;
+
+use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET, redact, summarize_gemini_error};
+use super::wire::GeminiResponse;
+
+/// Outflows at or above this exact dollar amount ($500.00) are eligible to be
+/// flagged as large non-rent expenses for spreading or paying from savings.
+const LARGE_EXPENSE_ABSOLUTE_THRESHOLD: i64 = 500;
+
+/// Minimum dollar amount ($200.00) before a category-budget ratio (> 1.5x) can
+/// flag a non-fixed expense as large.
+const LARGE_EXPENSE_RELATIVE_FLOOR: i64 = 200;
+
+/// Maximum pending rows sent in a single Gemini `generateContent` request so
+/// large backlogs stay well within output-token limits.
+const MAX_ROWS_PER_BATCH: usize = 50;
+
+/// One pending transaction fed into the triage suggester.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriagePromptRow {
+    /// Stable transaction id (UUID string).
+    pub id: String,
+    /// ISO `YYYY-MM-DD` transaction date.
+    pub date: String,
+    /// Exact signed amount (`Money`; negative = expense, positive = inflow).
+    pub amount: Money,
+    /// Scrubbed merchant/bank description.
+    pub description: String,
+    /// Deterministic transfer hint from Plaid/CSV ingestion.
+    pub suggested_transfer: bool,
+    /// Deterministic cashback/points income hint from Plaid/CSV ingestion.
+    pub suggested_income: bool,
+}
+
+/// One user category available for triage assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriagePromptCategory {
+    /// Stable category id (UUID string).
+    pub id: String,
+    /// Display name (e.g. `"Rent"`, `"Groceries"`, `"Other"`).
+    pub name: String,
+    /// `true` for fixed-bill categories (`CategoryGrp::Fixed`).
+    pub is_fixed: bool,
+    /// `true` for the single rolling `"Other"` bucket.
+    pub is_rollover: bool,
+    /// Monthly budgeted amount (exact `Money`).
+    pub monthly_budget: Money,
+}
+
+/// One user fund available for `PayFromSavings` or `SpreadOverMonths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriagePromptFund {
+    /// Stable fund id (UUID string).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// `true` for buffer funds (valid for `SpreadOverMonths`).
+    pub is_buffer: bool,
+    /// Current exact fund balance (`Money`).
+    pub balance: Money,
+}
+
+/// Normalized triage treatment suggested for a pending row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestedTreatment {
+    /// Normal in-month expense (default).
+    PayDirectly,
+    /// Draw from a funded savings/surplus pool.
+    PayFromSavings,
+    /// Buffer-financed spread over N monthly installments.
+    SpreadOverMonths,
+    /// Credit card payment or internal account transfer (not an expense).
+    Transfer,
+    /// Cashback / points / unplanned income inflow.
+    CountAsIncome,
+}
+
+/// One validated triage suggestion for a single pending transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageSuggestion {
+    /// Target transaction id.
+    pub transaction_id: String,
+    /// Validated category id (`None` for `Transfer` / `CountAsIncome`, or when
+    /// no confident category matched).
+    pub category_id: Option<String>,
+    /// Validated treatment choice.
+    pub treatment: SuggestedTreatment,
+    /// Validated fund id (set only for `PayFromSavings` / `SpreadOverMonths`).
+    pub fund_id: Option<String>,
+    /// Validated installment count (set only for `SpreadOverMonths`, `2..=12`).
+    pub months: Option<i32>,
+    /// Optional short suggested comment.
+    pub comment: Option<String>,
+    /// Short human-readable rationale displayed as a UI hint.
+    pub reason: Option<String>,
+}
+
+/// Real Gemini-backed pending-triage suggester.
+pub struct GeminiTriageSuggester {
+    vault: Arc<dyn SecretVault>,
+    model_id: String,
+    http: reqwest::Client,
+}
+
+impl GeminiTriageSuggester {
+    /// Construct a suggester reading its API key from `vault` at call time and
+    /// targeting the config-resolved `model_id` (`ORCH-TRAINING-CUTOFF-1`).
+    #[must_use]
+    pub fn new(vault: Arc<dyn SecretVault>, model_id: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
+        Self {
+            vault,
+            model_id,
+            http,
+        }
+    }
+
+    /// Ask Gemini to suggest categories and treatments for `rows`, then apply
+    /// deterministic Rust guardrails before returning.
+    ///
+    /// # Errors
+    /// Returns [`AdvisorError`] on vault, network, HTTP, rate-limit, or JSON
+    /// decode failure. Never includes the API key in any error string.
+    pub async fn suggest(
+        &self,
+        rows: &[TriagePromptRow],
+        categories: &[TriagePromptCategory],
+        funds: &[TriagePromptFund],
+    ) -> Result<Vec<TriageSuggestion>, AdvisorError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let api_key = self
+            .vault
+            .get_secret(GEMINI_API_KEY_SECRET)
+            .await
+            .map_err(|e| AdvisorError::SecretVault(e.to_string()))?;
+
+        let mut all_suggestions = Vec::with_capacity(rows.len());
+        for batch in rows.chunks(MAX_ROWS_PER_BATCH) {
+            let prompt = render_triage_prompt(batch, categories, funds);
+            let raw_suggestions = self.call_gemini_batch(&api_key, &prompt).await?;
+            let normalized =
+                validate_and_normalize_suggestions(raw_suggestions, batch, categories, funds);
+            all_suggestions.extend(normalized);
+        }
+
+        Ok(all_suggestions)
+    }
+
+    async fn call_gemini_batch(
+        &self,
+        api_key: &str,
+        prompt: &str,
+    ) -> Result<Vec<WireTriageSuggestion>, AdvisorError> {
+        let body = json!({
+            "contents": [{
+                "parts": [{ "text": prompt }]
+            }],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": triage_response_schema(),
+            }
+        });
+
+        let url = format!(
+            "{base}/{model}:generateContent",
+            base = GEMINI_API_BASE,
+            model = self.model_id,
+        );
+        let response = self
+            .http
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), api_key)))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let err_body = response.text().await.unwrap_or_default();
+            let detail = summarize_gemini_error(&err_body, api_key);
+            tracing::warn!(%status, model = %self.model_id, %detail, "gemini triage rate limited");
+            return Err(AdvisorError::RateLimited(format!("gemini http {status}")));
+        }
+        if !status.is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            let detail = summarize_gemini_error(&err_body, api_key);
+            tracing::warn!(%status, model = %self.model_id, %detail, "gemini triage api error");
+            return Err(AdvisorError::Api(format!("gemini http {status}")));
+        }
+
+        let raw_body = response
+            .text()
+            .await
+            .map_err(|e| AdvisorError::Api(redact(&e.to_string(), api_key)))?;
+        parse_triage_gemini_response(&raw_body)
+    }
+}
+
+/// Wire shape returned inside Gemini's structured JSON output.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct WireTriageEnvelope {
+    #[serde(default)]
+    pub(crate) suggestions: Vec<WireTriageSuggestion>,
+}
+
+/// One wire suggestion entry emitted by Gemini.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct WireTriageSuggestion {
+    pub(crate) transaction_id: String,
+    #[serde(default)]
+    pub(crate) category_id: Option<String>,
+    pub(crate) treatment: String,
+    #[serde(default)]
+    pub(crate) fund_id: Option<String>,
+    #[serde(default)]
+    pub(crate) months: Option<i32>,
+    #[serde(default)]
+    pub(crate) comment: Option<String>,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
+/// Structured JSON schema sent to Gemini's `generationConfig.responseSchema`.
+#[must_use]
+fn triage_response_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "suggestions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "transaction_id": { "type": "string" },
+                        "category_id": {
+                            "type": "string",
+                            "description": "Exact category id from the CATEGORIES list. Omit for transfer or count_as_income."
+                        },
+                        "treatment": {
+                            "type": "string",
+                            "enum": [
+                                "pay_directly",
+                                "pay_from_savings",
+                                "spread_over_months",
+                                "transfer",
+                                "count_as_income"
+                            ]
+                        },
+                        "fund_id": {
+                            "type": "string",
+                            "description": "Exact fund id from FUNDS. Required for pay_from_savings (positive balance) or spread_over_months (buffer fund)."
+                        },
+                        "months": {
+                            "type": "integer",
+                            "description": "Installment count (2-12) when treatment is spread_over_months."
+                        },
+                        "comment": {
+                            "type": "string",
+                            "description": "Optional short human-readable note (empty or omitted if description is already clear)."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "One short sentence explaining the classification (especially why a large non-rent purchase is flagged to spread or pay from savings)."
+                        }
+                    },
+                    "required": ["transaction_id", "treatment"]
+                }
+            }
+        },
+        "required": ["suggestions"]
+    })
+}
+
+/// Render the grounding prompt for a batch of pending transactions.
+#[must_use]
+pub fn render_triage_prompt(
+    rows: &[TriagePromptRow],
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are a personal budget triage assistant. Classify each pending bank/card \
+         transaction into the user's exact category and treatment.\n\
+         Rules:\n\
+         1. Default treatment is `pay_directly` for ordinary expenses.\n\
+         2. Use `transfer` ONLY for credit-card payments, autopay payoffs, or internal \
+            transfers between the user's own accounts (leave category_id empty).\n\
+         3. Use `count_as_income` for cashback, credit-card rewards/points redemptions, \
+            interest, or unplanned positive inflows (leave category_id empty).\n\
+         4. For LARGE one-off non-rent expenses (typically >= $500 or well above the \
+            category's monthly budget), consider:\n\
+            - `pay_from_savings` if a matching non-buffer savings fund in FUNDS has \
+              balance > 0 that covers it; OR\n\
+            - `spread_over_months` (2-6 months, using a buffer fund with is_buffer=true) \
+              when it looks like a big discretionary/equipment/travel/furniture purchase.\n\
+         5. NEVER suggest `spread_over_months` or `pay_from_savings` for Rent, Mortgage, \
+            HOA, or regular fixed housing bills — those MUST be `pay_directly`.\n\
+         6. Only use exact IDs from CATEGORIES and FUNDS. Never invent IDs.\n\
+         7. Keep `reason` under 100 characters.\n\n",
+    );
+
+    out.push_str("=== CATEGORIES ===\n");
+    for cat in categories {
+        out.push_str(&format!(
+            "- id={} name=\"{}\" fixed={} rollover={} monthly_budget={}\n",
+            cat.id,
+            sanitize_prompt_field(&cat.name),
+            cat.is_fixed,
+            cat.is_rollover,
+            cat.monthly_budget.as_decimal()
+        ));
+    }
+
+    out.push_str("\n=== FUNDS ===\n");
+    if funds.is_empty() {
+        out.push_str("(none)\n");
+    } else {
+        for fund in funds {
+            out.push_str(&format!(
+                "- id={} name=\"{}\" is_buffer={} balance={}\n",
+                fund.id,
+                sanitize_prompt_field(&fund.name),
+                fund.is_buffer,
+                fund.balance.as_decimal()
+            ));
+        }
+    }
+
+    out.push_str("\n=== PENDING TRANSACTIONS ===\n");
+    for row in rows {
+        out.push_str(&format!(
+            "- transaction_id={} date={} amount={} description=\"{}\" hint_transfer={} hint_income={}\n",
+            row.id,
+            row.date,
+            row.amount.as_decimal(),
+            sanitize_prompt_field(&row.description),
+            row.suggested_transfer,
+            row.suggested_income
+        ));
+    }
+
+    out
+}
+
+fn sanitize_prompt_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Parse a raw Gemini `generateContent` JSON body into wire triage suggestions,
+/// skipping any `thought: true` reasoning parts.
+///
+/// # Errors
+/// Returns [`AdvisorError::Parse`] if the envelope or inner JSON is malformed.
+pub(crate) fn parse_triage_gemini_response(
+    raw_body: &str,
+) -> Result<Vec<WireTriageSuggestion>, AdvisorError> {
+    let envelope: GeminiResponse = serde_json::from_str(raw_body)
+        .map_err(|e| AdvisorError::Parse(format!("gemini triage envelope decode failed: {e}")))?;
+
+    let candidate = envelope.candidates.into_iter().next().ok_or_else(|| {
+        AdvisorError::Parse("gemini triage response had no candidates".to_owned())
+    })?;
+
+    let text: String = candidate
+        .content
+        .parts
+        .into_iter()
+        .filter(|part| !part.thought && !part.text.trim().is_empty())
+        .map(|part| part.text)
+        .collect::<Vec<_>>()
+        .join("");
+
+    if text.trim().is_empty() {
+        return Err(AdvisorError::Parse(
+            "gemini triage response contained no non-thought text part".to_owned(),
+        ));
+    }
+
+    let payload: WireTriageEnvelope = serde_json::from_str(&text)
+        .map_err(|e| AdvisorError::Parse(format!("gemini triage JSON decode failed: {e}")))?;
+    Ok(payload.suggestions)
+}
+
+/// Deterministic offline heuristic suggester used under `AI_MODE=mock` (and
+/// unit tests). Passes through the exact same guardrail validator as live Gemini.
+#[must_use]
+pub fn suggest_triage_heuristic(
+    rows: &[TriagePromptRow],
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+) -> Vec<TriageSuggestion> {
+    let wire: Vec<WireTriageSuggestion> = rows
+        .iter()
+        .map(|row| heuristic_for_row(row, categories, funds))
+        .collect();
+    validate_and_normalize_suggestions(wire, rows, categories, funds)
+}
+
+fn heuristic_for_row(
+    row: &TriagePromptRow,
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+) -> WireTriageSuggestion {
+    if row.suggested_transfer || looks_like_transfer(&row.description) {
+        return WireTriageSuggestion {
+            transaction_id: row.id.clone(),
+            category_id: None,
+            treatment: "transfer".to_owned(),
+            fund_id: None,
+            months: None,
+            comment: None,
+            reason: Some("Looks like a card payment or internal transfer".to_owned()),
+        };
+    }
+
+    if row.amount.is_positive() && (row.suggested_income || looks_like_income(&row.description)) {
+        return WireTriageSuggestion {
+            transaction_id: row.id.clone(),
+            category_id: None,
+            treatment: "count_as_income".to_owned(),
+            fund_id: None,
+            months: None,
+            comment: None,
+            reason: Some("Looks like cashback, rewards, or unplanned income".to_owned()),
+        };
+    }
+
+    let matched_cat = match_category_heuristic(&row.description, categories);
+    let cat_id = matched_cat.map(|c| c.id.clone());
+    let abs_amount = row.amount.as_decimal().abs();
+
+    // Large non-rent outflows can be proposed as PayFromSavings (if a funded
+    // savings pool exists) or SpreadOverMonths (if a buffer fund exists).
+    if row.amount.is_negative()
+        && !is_rent_or_housing(matched_cat, &row.description)
+        && is_large_expense(abs_amount, matched_cat)
+    {
+        if let Some(fund) = find_funded_savings(funds, abs_amount) {
+            return WireTriageSuggestion {
+                transaction_id: row.id.clone(),
+                category_id: cat_id,
+                treatment: "pay_from_savings".to_owned(),
+                fund_id: Some(fund.id.clone()),
+                months: None,
+                comment: None,
+                reason: Some(format!(
+                    "Large non-rent expense — funded savings '{}' can cover it",
+                    fund.name
+                )),
+            };
+        }
+        if let Some(buffer) = funds.iter().find(|f| f.is_buffer) {
+            let months = default_spread_months(abs_amount);
+            return WireTriageSuggestion {
+                transaction_id: row.id.clone(),
+                category_id: cat_id,
+                treatment: "spread_over_months".to_owned(),
+                fund_id: Some(buffer.id.clone()),
+                months: Some(months),
+                comment: None,
+                reason: Some(format!(
+                    "Large non-rent expense — consider spreading over {months} months"
+                )),
+            };
+        }
+    }
+
+    let reason = matched_cat.map_or_else(
+        || Some("Ordinary expense (default: pay directly)".to_owned()),
+        |c| Some(format!("Matched category '{}' (pay directly)", c.name)),
+    );
+    WireTriageSuggestion {
+        transaction_id: row.id.clone(),
+        category_id: cat_id,
+        treatment: "pay_directly".to_owned(),
+        fund_id: None,
+        months: None,
+        comment: None,
+        reason,
+    }
+}
+
+/// Deterministic Rust guardrails applied to BOTH live Gemini output and offline
+/// heuristics. Ensures every ID exists, enforces rent/large-expense policies,
+/// and never suggests drawing from an empty `$0` fund.
+#[must_use]
+pub(crate) fn validate_and_normalize_suggestions(
+    raw: Vec<WireTriageSuggestion>,
+    rows: &[TriagePromptRow],
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+) -> Vec<TriageSuggestion> {
+    let row_by_id: HashMap<&str, &TriagePromptRow> =
+        rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    let cat_by_id: HashMap<&str, &TriagePromptCategory> =
+        categories.iter().map(|c| (c.id.as_str(), c)).collect();
+    let fund_by_id: HashMap<&str, &TriagePromptFund> =
+        funds.iter().map(|f| (f.id.as_str(), f)).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+
+    for item in raw {
+        let Some(row) = row_by_id.get(item.transaction_id.as_str()).copied() else {
+            continue;
+        };
+        if !seen.insert(item.transaction_id.clone()) {
+            continue;
+        }
+
+        out.push(normalize_one(item, row, &cat_by_id, &fund_by_id, funds));
+    }
+
+    out
+}
+
+fn normalize_one(
+    item: WireTriageSuggestion,
+    row: &TriagePromptRow,
+    cat_by_id: &HashMap<&str, &TriagePromptCategory>,
+    fund_by_id: &HashMap<&str, &TriagePromptFund>,
+    funds: &[TriagePromptFund],
+) -> TriageSuggestion {
+    let mut treatment = parse_treatment(&item.treatment);
+    let category = item
+        .category_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| cat_by_id.get(id).copied());
+    let mut reason = item
+        .reason
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let comment = item
+        .comment
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    // `TriageService::triage_income` requires strictly positive inflows (> $0).
+    if treatment == SuggestedTreatment::CountAsIncome && !row.amount.is_positive() {
+        treatment = SuggestedTreatment::PayDirectly;
+        reason = Some("Non-positive row — defaulted to pay directly".to_owned());
+    }
+
+    // Transfers and income carry no category or fund.
+    if matches!(
+        treatment,
+        SuggestedTreatment::Transfer | SuggestedTreatment::CountAsIncome
+    ) {
+        return TriageSuggestion {
+            transaction_id: row.id.clone(),
+            category_id: None,
+            treatment,
+            fund_id: None,
+            months: None,
+            comment,
+            reason,
+        };
+    }
+
+    let abs_amount = row.amount.as_decimal().abs();
+
+    // Guard 1: Non-outflows cannot be spread or paid from savings.
+    if !row.amount.is_negative()
+        && matches!(
+            treatment,
+            SuggestedTreatment::PayFromSavings | SuggestedTreatment::SpreadOverMonths
+        )
+    {
+        treatment = SuggestedTreatment::PayDirectly;
+        reason = Some("Non-outflow transaction — paid directly".to_owned());
+    }
+
+    // Guard 2: Rent / mortgage / fixed housing bills NEVER spread or draw savings.
+    if matches!(
+        treatment,
+        SuggestedTreatment::PayFromSavings | SuggestedTreatment::SpreadOverMonths
+    ) && is_rent_or_housing(category, &row.description)
+    {
+        treatment = SuggestedTreatment::PayDirectly;
+        reason = Some("Regular housing/rent expense — paid directly".to_owned());
+    }
+
+    // Guard 3: Everyday small or regular fixed bills default back to PayDirectly.
+    if matches!(
+        treatment,
+        SuggestedTreatment::PayFromSavings | SuggestedTreatment::SpreadOverMonths
+    ) && !is_large_expense(abs_amount, category)
+    {
+        treatment = SuggestedTreatment::PayDirectly;
+        reason = Some("Everyday or budgeted fixed expense — paid directly".to_owned());
+    }
+
+    // Guard 4: Validate fund targets against real user funds & balances.
+    let (treatment, fund_id, months, reason) = normalize_fund_treatment(
+        treatment,
+        item.fund_id.as_deref(),
+        item.months,
+        abs_amount,
+        fund_by_id,
+        funds,
+        reason,
+    );
+
+    TriageSuggestion {
+        transaction_id: row.id.clone(),
+        category_id: category.map(|c| c.id.clone()),
+        treatment,
+        fund_id,
+        months,
+        comment,
+        reason,
+    }
+}
+
+/// Guard 4: validate `PayFromSavings` (non-buffer fund with balance >= expense)
+/// and `SpreadOverMonths` (buffer fund + clamped months).
+fn normalize_fund_treatment(
+    treatment: SuggestedTreatment,
+    raw_fund_id: Option<&str>,
+    raw_months: Option<i32>,
+    abs_amount: Decimal,
+    fund_by_id: &HashMap<&str, &TriagePromptFund>,
+    funds: &[TriagePromptFund],
+    reason: Option<String>,
+) -> (
+    SuggestedTreatment,
+    Option<String>,
+    Option<i32>,
+    Option<String>,
+) {
+    match treatment {
+        SuggestedTreatment::PayFromSavings => {
+            // Never draw a buffer fund as PayFromSavings (BUDGET-BUFFER-UNTRACKED-1)
+            // and require the savings pool to actually cover the purchase.
+            let valid_fund = raw_fund_id
+                .map(str::trim)
+                .and_then(|id| fund_by_id.get(id).copied())
+                .filter(|f| !f.is_buffer && f.balance.as_decimal() >= abs_amount)
+                .or_else(|| find_funded_savings(funds, abs_amount));
+
+            if let Some(f) = valid_fund {
+                (
+                    SuggestedTreatment::PayFromSavings,
+                    Some(f.id.clone()),
+                    None,
+                    reason,
+                )
+            } else if let Some(buf) = funds.iter().find(|f| f.is_buffer) {
+                let m = default_spread_months(abs_amount);
+                (
+                    SuggestedTreatment::SpreadOverMonths,
+                    Some(buf.id.clone()),
+                    Some(m),
+                    Some(format!(
+                        "Large non-rent expense (no sufficiently funded savings pool) — consider spreading over {m} months"
+                    )),
+                )
+            } else {
+                (
+                    SuggestedTreatment::PayDirectly,
+                    None,
+                    None,
+                    Some(
+                        "Large non-rent expense (no funded savings or buffer fund available)"
+                            .to_owned(),
+                    ),
+                )
+            }
+        }
+        SuggestedTreatment::SpreadOverMonths => {
+            let valid_buffer = raw_fund_id
+                .map(str::trim)
+                .and_then(|id| fund_by_id.get(id).copied())
+                .filter(|f| f.is_buffer)
+                .or_else(|| funds.iter().find(|f| f.is_buffer));
+
+            if let Some(buf) = valid_buffer {
+                let m = raw_months
+                    .unwrap_or_else(|| default_spread_months(abs_amount))
+                    .clamp(2, 12);
+                (
+                    SuggestedTreatment::SpreadOverMonths,
+                    Some(buf.id.clone()),
+                    Some(m),
+                    reason,
+                )
+            } else {
+                (
+                    SuggestedTreatment::PayDirectly,
+                    None,
+                    None,
+                    Some("Large non-rent expense (no buffer fund configured)".to_owned()),
+                )
+            }
+        }
+        other => (other, None, None, reason),
+    }
+}
+
+fn parse_treatment(raw: &str) -> SuggestedTreatment {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pay_from_savings" | "savings" => SuggestedTreatment::PayFromSavings,
+        "spread_over_months" | "spread" => SuggestedTreatment::SpreadOverMonths,
+        "transfer" => SuggestedTreatment::Transfer,
+        "count_as_income" | "income" => SuggestedTreatment::CountAsIncome,
+        _ => SuggestedTreatment::PayDirectly,
+    }
+}
+
+fn is_large_expense(abs_amount: Decimal, category: Option<&TriagePromptCategory>) -> bool {
+    // A regular fixed bill within its monthly budget (e.g. $700 car payment or
+    // insurance) is an expected bill, not an irregular large purchase to spread.
+    if let Some(cat) = category
+        && cat.is_fixed
+        && abs_amount <= cat.monthly_budget.as_decimal()
+    {
+        return false;
+    }
+    if abs_amount >= Decimal::from(LARGE_EXPENSE_ABSOLUTE_THRESHOLD) {
+        return true;
+    }
+    if abs_amount < Decimal::from(LARGE_EXPENSE_RELATIVE_FLOOR) {
+        return false;
+    }
+    if let Some(cat) = category
+        && !cat.is_fixed
+        && cat.monthly_budget.as_decimal() > Decimal::ZERO
+    {
+        let ratio_cutoff = cat.monthly_budget.as_decimal() * Decimal::new(15, 1);
+        return abs_amount > ratio_cutoff;
+    }
+    false
+}
+
+fn is_rent_or_housing(category: Option<&TriagePromptCategory>, description: &str) -> bool {
+    const HOUSING_WORDS: &[&str] = &[
+        "rent",
+        "mortgage",
+        "mtg",
+        "hoa",
+        "lease",
+        "landlord",
+        "apartment",
+        "apartments",
+        "housing",
+        "rentpayment",
+        "bilt",
+    ];
+    if let Some(cat) = category
+        && HOUSING_WORDS
+            .iter()
+            .any(|w| contains_whole_word(&cat.name, w))
+    {
+        return true;
+    }
+    HOUSING_WORDS
+        .iter()
+        .any(|w| contains_whole_word(description, w))
+}
+
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case(needle))
+}
+
+fn find_funded_savings(
+    funds: &[TriagePromptFund],
+    abs_amount: Decimal,
+) -> Option<&TriagePromptFund> {
+    funds
+        .iter()
+        .find(|f| !f.is_buffer && f.balance.as_decimal() >= abs_amount)
+}
+
+fn default_spread_months(abs_amount: Decimal) -> i32 {
+    if abs_amount >= Decimal::from(4000) {
+        6
+    } else if abs_amount >= Decimal::from(1500) {
+        4
+    } else {
+        3
+    }
+}
+
+fn looks_like_transfer(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("credit crd")
+        || lower.contains("credit card payment")
+        || lower.contains("card autopay")
+        || lower.contains("autopay payment")
+        || lower.contains("payment thank you")
+        || lower.contains("e-pay")
+        || contains_whole_word(description, "epay")
+        || (lower.contains("transfer") && !lower.contains("wire"))
+}
+
+fn looks_like_income(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("cashback")
+        || lower.contains("cash back")
+        || lower.contains("reward")
+        || lower.contains("points redemption")
+        || lower.contains("statement credit")
+}
+
+/// Offline merchant-hint -> category-hint table used under `AI_MODE=mock`.
+const KEYWORD_GROUPS: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "rent",
+            "mortgage",
+            "mtg",
+            "apartments",
+            "landlord",
+            "bilt",
+            "hoa",
+        ],
+        &["rent", "housing", "mortgage"],
+    ),
+    (
+        &[
+            "whole foods",
+            "trader joe",
+            "kroger",
+            "safeway",
+            "wegmans",
+            "aldi",
+            "costco",
+            "grocery",
+            "market",
+        ],
+        &["groceries", "grocery", "food"],
+    ),
+    (
+        &[
+            "starbucks",
+            "coffee",
+            "chipotle",
+            "sweetgreen",
+            "restaurant",
+            "cafe",
+            "doordash",
+            "uber eats",
+            "grubhub",
+            "pizza",
+            "sushi",
+            "bar",
+        ],
+        &["dining", "restaurants", "eating out", "food"],
+    ),
+    (
+        &[
+            "uber", "lyft", "mta", "transit", "subway", "shell", "exxon", "chevron", "parking",
+            "ezpass", "amtrak",
+        ],
+        &["transport", "transit", "commute", "auto", "gas", "travel"],
+    ),
+    (
+        &[
+            "coned",
+            "con edison",
+            "electric",
+            "gas bill",
+            "verizon",
+            "at&t",
+            "t-mobile",
+            "comcast",
+            "xfinity",
+            "internet",
+            "water",
+        ],
+        &["utilities", "phone", "internet", "bills"],
+    ),
+    (
+        &[
+            "spotify",
+            "netflix",
+            "hulu",
+            "apple.com/bill",
+            "icloud",
+            "nyt",
+            "gym",
+            "equinox",
+        ],
+        &["subscriptions", "entertainment", "fitness", "gym"],
+    ),
+    (
+        &[
+            "delta",
+            "united",
+            "american air",
+            "jetblue",
+            "airbnb",
+            "marriott",
+            "hilton",
+            "hotel",
+            "airline",
+        ],
+        &["travel", "vacation"],
+    ),
+];
+
+fn match_category_heuristic<'a>(
+    description: &str,
+    categories: &'a [TriagePromptCategory],
+) -> Option<&'a TriagePromptCategory> {
+    let lower = description.to_ascii_lowercase();
+
+    // 1. Direct match on any category name appearing as a word in description.
+    if let Some(cat) = categories
+        .iter()
+        .find(|c| !c.is_rollover && contains_whole_word(description, &c.name))
+    {
+        return Some(cat);
+    }
+
+    // 2. Common merchant -> category keyword mapping (whole-word for single tokens).
+    for (merchant_hints, cat_hints) in KEYWORD_GROUPS {
+        let matched = merchant_hints.iter().any(|m| {
+            if m.contains(' ') || m.contains('.') || m.contains('&') || m.contains('-') {
+                lower.contains(m)
+            } else {
+                contains_whole_word(description, m)
+            }
+        });
+        if matched
+            && let Some(cat) = categories.iter().find(|c| {
+                let cname = c.name.to_ascii_lowercase();
+                cat_hints.iter().any(|h| cname.contains(h))
+            })
+        {
+            return Some(cat);
+        }
+    }
+
+    // 3. Fallback to rollover ("Other") bucket if present.
+    categories.iter().find(|c| c.is_rollover)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use rust_decimal::Decimal;
+
+    use super::*;
+
+    fn money(cents_str: &str) -> Money {
+        Money::from_decimal(cents_str.parse::<Decimal>().expect("decimal"))
+    }
+
+    fn sample_categories() -> Vec<TriagePromptCategory> {
+        vec![
+            TriagePromptCategory {
+                id: "cat-rent".to_owned(),
+                name: "Rent".to_owned(),
+                is_fixed: true,
+                is_rollover: false,
+                monthly_budget: money("3000.00"),
+            },
+            TriagePromptCategory {
+                id: "cat-groceries".to_owned(),
+                name: "Groceries".to_owned(),
+                is_fixed: false,
+                is_rollover: false,
+                monthly_budget: money("600.00"),
+            },
+            TriagePromptCategory {
+                id: "cat-other".to_owned(),
+                name: "Other".to_owned(),
+                is_fixed: false,
+                is_rollover: true,
+                monthly_budget: money("400.00"),
+            },
+        ]
+    }
+
+    fn sample_funds(savings_balance: &str) -> Vec<TriagePromptFund> {
+        vec![
+            TriagePromptFund {
+                id: "fund-buffer".to_owned(),
+                name: "Emergency Buffer".to_owned(),
+                is_buffer: true,
+                balance: money("15000.00"),
+            },
+            TriagePromptFund {
+                id: "fund-piano".to_owned(),
+                name: "Big Purchases".to_owned(),
+                is_buffer: false,
+                balance: money(savings_balance),
+            },
+        ]
+    }
+
+    #[test]
+    fn large_rent_is_never_spread_or_paid_from_savings() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-rent".to_owned(),
+            date: "2026-12-01".to_owned(),
+            amount: money("-3000.00"),
+            description: "BILT RENT PAYMENT".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("5000.00");
+
+        // Even if Gemini erroneously proposes SpreadOverMonths for rent, guard
+        // clamps it back to PayDirectly.
+        let raw = vec![WireTriageSuggestion {
+            transaction_id: "tx-rent".to_owned(),
+            category_id: Some("cat-rent".to_owned()),
+            treatment: "spread_over_months".to_owned(),
+            fund_id: Some("fund-buffer".to_owned()),
+            months: Some(4),
+            comment: None,
+            reason: Some("Large expense".to_owned()),
+        }];
+
+        let out = validate_and_normalize_suggestions(raw, &rows, &cats, &funds);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].treatment, SuggestedTreatment::PayDirectly);
+        assert_eq!(out[0].category_id.as_deref(), Some("cat-rent"));
+        assert!(out[0].fund_id.is_none());
+        assert!(out[0].months.is_none());
+    }
+
+    #[test]
+    fn large_non_rent_piano_spreads_when_savings_is_zero() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-piano".to_owned(),
+            date: "2026-12-02".to_owned(),
+            amount: money("-3000.00"),
+            description: "SWEETWATER DIGITAL PIANO".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+
+        // Gemini suggests PayFromSavings against a $0 fund -> guard detects $0
+        // balance and falls back to SpreadOverMonths against the buffer fund.
+        let raw = vec![WireTriageSuggestion {
+            transaction_id: "tx-piano".to_owned(),
+            category_id: Some("cat-other".to_owned()),
+            treatment: "pay_from_savings".to_owned(),
+            fund_id: Some("fund-piano".to_owned()),
+            months: None,
+            comment: None,
+            reason: Some("Big purchase".to_owned()),
+        }];
+
+        let out = validate_and_normalize_suggestions(raw, &rows, &cats, &funds);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].treatment, SuggestedTreatment::SpreadOverMonths);
+        assert_eq!(out[0].fund_id.as_deref(), Some("fund-buffer"));
+        assert_eq!(out[0].months, Some(4));
+    }
+
+    #[test]
+    fn large_non_rent_piano_can_pay_from_funded_savings() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-piano".to_owned(),
+            date: "2026-12-02".to_owned(),
+            amount: money("-3000.00"),
+            description: "SWEETWATER DIGITAL PIANO".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("3500.00");
+
+        let out = suggest_triage_heuristic(&rows, &cats, &funds);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].treatment, SuggestedTreatment::PayFromSavings);
+        assert_eq!(out[0].fund_id.as_deref(), Some("fund-piano"));
+    }
+
+    #[test]
+    fn small_expense_clamps_back_to_pay_directly() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-coffee".to_owned(),
+            date: "2026-12-03".to_owned(),
+            amount: money("-42.50"),
+            description: "WHOLE FOODS MARKET".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("5000.00");
+
+        let raw = vec![WireTriageSuggestion {
+            transaction_id: "tx-coffee".to_owned(),
+            category_id: Some("cat-groceries".to_owned()),
+            treatment: "spread_over_months".to_owned(),
+            fund_id: Some("fund-buffer".to_owned()),
+            months: Some(3),
+            comment: None,
+            reason: None,
+        }];
+
+        let out = validate_and_normalize_suggestions(raw, &rows, &cats, &funds);
+        assert_eq!(out[0].treatment, SuggestedTreatment::PayDirectly);
+        assert!(out[0].fund_id.is_none());
+        assert!(out[0].months.is_none());
+    }
+
+    #[test]
+    fn hallucinated_ids_are_stripped_and_transfer_clears_category() {
+        let rows = vec![
+            TriagePromptRow {
+                id: "tx-1".to_owned(),
+                date: "2026-12-03".to_owned(),
+                amount: money("-18.00"),
+                description: "LOCAL SHOP".to_owned(),
+                suggested_transfer: false,
+                suggested_income: false,
+            },
+            TriagePromptRow {
+                id: "tx-2".to_owned(),
+                date: "2026-12-03".to_owned(),
+                amount: money("-1200.00"),
+                description: "CHASE CREDIT CRD AUTOPAY".to_owned(),
+                suggested_transfer: true,
+                suggested_income: false,
+            },
+        ];
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+
+        let raw = vec![
+            WireTriageSuggestion {
+                transaction_id: "tx-1".to_owned(),
+                category_id: Some("cat-does-not-exist".to_owned()),
+                treatment: "pay_directly".to_owned(),
+                fund_id: None,
+                months: None,
+                comment: None,
+                reason: None,
+            },
+            WireTriageSuggestion {
+                transaction_id: "tx-2".to_owned(),
+                category_id: Some("cat-other".to_owned()),
+                treatment: "transfer".to_owned(),
+                fund_id: None,
+                months: None,
+                comment: None,
+                reason: Some("Card autopay".to_owned()),
+            },
+            WireTriageSuggestion {
+                transaction_id: "tx-hallucinated".to_owned(),
+                category_id: Some("cat-other".to_owned()),
+                treatment: "pay_directly".to_owned(),
+                fund_id: None,
+                months: None,
+                comment: None,
+                reason: None,
+            },
+        ];
+
+        let out = validate_and_normalize_suggestions(raw, &rows, &cats, &funds);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].transaction_id, "tx-1");
+        assert!(out[0].category_id.is_none());
+        assert_eq!(out[1].transaction_id, "tx-2");
+        assert_eq!(out[1].treatment, SuggestedTreatment::Transfer);
+        assert!(out[1].category_id.is_none());
+    }
+
+    #[test]
+    fn car_rental_is_not_mistaken_for_housing_rent() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-car".to_owned(),
+            date: "2026-12-04".to_owned(),
+            amount: money("-850.00"),
+            description: "ENTERPRISE CAR RENTAL".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+
+        let out = suggest_triage_heuristic(&rows, &cats, &funds);
+        assert_eq!(out[0].treatment, SuggestedTreatment::SpreadOverMonths);
+    }
+
+    #[test]
+    fn parse_triage_gemini_response_skips_thought_parts() {
+        let raw = r#"{
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "Let me analyze these charges...", "thought": true },
+                        { "text": "{\"suggestions\":[{\"transaction_id\":\"tx-1\",\"category_id\":\"cat-groceries\",\"treatment\":\"pay_directly\",\"reason\":\"Groceries\"}]}" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        }"#;
+        let parsed = parse_triage_gemini_response(raw).expect("parses non-thought JSON");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].transaction_id, "tx-1");
+        assert_eq!(parsed[0].category_id.as_deref(), Some("cat-groceries"));
+        assert_eq!(parsed[0].treatment, "pay_directly");
+    }
+
+    #[test]
+    fn buffer_fund_is_never_accepted_for_pay_from_savings() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-piano".to_owned(),
+            date: "2026-12-02".to_owned(),
+            amount: money("-3000.00"),
+            description: "SWEETWATER DIGITAL PIANO".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+
+        // Gemini mistakenly points pay_from_savings at the buffer fund ID.
+        let raw = vec![WireTriageSuggestion {
+            transaction_id: "tx-piano".to_owned(),
+            category_id: Some("cat-other".to_owned()),
+            treatment: "pay_from_savings".to_owned(),
+            fund_id: Some("fund-buffer".to_owned()),
+            months: None,
+            comment: None,
+            reason: Some("Draw buffer".to_owned()),
+        }];
+
+        let out = validate_and_normalize_suggestions(raw, &rows, &cats, &funds);
+        assert_eq!(out[0].treatment, SuggestedTreatment::SpreadOverMonths);
+        assert_eq!(out[0].fund_id.as_deref(), Some("fund-buffer"));
+        assert_eq!(out[0].months, Some(4));
+    }
+
+    #[test]
+    fn zero_dollar_row_cannot_be_counted_as_income() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-zero".to_owned(),
+            date: "2026-12-02".to_owned(),
+            amount: money("0.00"),
+            description: "REWARD STATEMENT CREDIT".to_owned(),
+            suggested_transfer: false,
+            suggested_income: true,
+        }];
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+
+        let out = suggest_triage_heuristic(&rows, &cats, &funds);
+        assert_eq!(out[0].treatment, SuggestedTreatment::PayDirectly);
+    }
+
+    #[test]
+    fn sweetwater_is_not_utilities_and_prepay_is_not_transfer() {
+        let mut cats = sample_categories();
+        cats.push(TriagePromptCategory {
+            id: "cat-util".to_owned(),
+            name: "Utilities".to_owned(),
+            is_fixed: true,
+            is_rollover: false,
+            monthly_budget: money("200.00"),
+        });
+        cats.push(TriagePromptCategory {
+            id: "cat-car".to_owned(),
+            name: "Car Payment".to_owned(),
+            is_fixed: true,
+            is_rollover: false,
+            monthly_budget: money("700.00"),
+        });
+        let funds = sample_funds("0.00");
+
+        let rows = vec![
+            TriagePromptRow {
+                id: "tx-piano".to_owned(),
+                date: "2026-12-02".to_owned(),
+                amount: money("-3000.00"),
+                description: "SWEETWATER DIGITAL PIANO".to_owned(),
+                suggested_transfer: false,
+                suggested_income: false,
+            },
+            TriagePromptRow {
+                id: "tx-prepay".to_owned(),
+                date: "2026-12-02".to_owned(),
+                amount: money("-50.00"),
+                description: "PREPAY TOLL PASS".to_owned(),
+                suggested_transfer: false,
+                suggested_income: false,
+            },
+            TriagePromptRow {
+                id: "tx-car".to_owned(),
+                date: "2026-12-02".to_owned(),
+                amount: money("-650.00"),
+                description: "AUTO LOAN CAR PAYMENT".to_owned(),
+                suggested_transfer: false,
+                suggested_income: false,
+            },
+        ];
+
+        let out = suggest_triage_heuristic(&rows, &cats, &funds);
+        assert_eq!(out[0].category_id.as_deref(), Some("cat-other"));
+        assert_eq!(out[0].treatment, SuggestedTreatment::SpreadOverMonths);
+        assert_eq!(out[1].treatment, SuggestedTreatment::PayDirectly);
+
+        // Regular budgeted fixed bill ($650 <= $700) stays PayDirectly even if
+        // Gemini proposes spreading it.
+        let raw_car = vec![WireTriageSuggestion {
+            transaction_id: "tx-car".to_owned(),
+            category_id: Some("cat-car".to_owned()),
+            treatment: "spread_over_months".to_owned(),
+            fund_id: Some("fund-buffer".to_owned()),
+            months: Some(3),
+            comment: None,
+            reason: Some("Large bill".to_owned()),
+        }];
+        let norm_car = validate_and_normalize_suggestions(raw_car, &rows, &cats, &funds);
+        assert_eq!(norm_car[0].treatment, SuggestedTreatment::PayDirectly);
+    }
+}

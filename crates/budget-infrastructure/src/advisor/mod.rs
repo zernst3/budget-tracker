@@ -13,10 +13,17 @@
 //!   grounding prompt, calls Google's Generative Language `generateContent`
 //!   endpoint with the §0.5 `responseSchema`, hashes the prompt, and parses the
 //!   response through the SAME `parse_advisor_response` path the mock uses.
+//! - [`triage`] — [`GeminiTriageSuggester`] + deterministic offline heuristic
+//!   for pending-inbox auto-fill suggestions (never mutates DB state).
 
 pub mod gemini;
 pub mod mock;
+pub mod triage;
 pub(crate) mod wire;
 
 pub use gemini::{GEMINI_API_KEY_SECRET, GeminiAdvisor};
 pub use mock::{MOCK_MODEL_ID, MockInvestmentAdvisor, MockMode};
+pub use triage::{
+    GeminiTriageSuggester, SuggestedTreatment, TriagePromptCategory, TriagePromptFund,
+    TriagePromptRow, TriageSuggestion, suggest_triage_heuristic,
+};

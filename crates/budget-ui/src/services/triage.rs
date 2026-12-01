@@ -2,16 +2,21 @@
 //! side of transaction intake (`SPEC §7`, `§6`, `§4.4`, `§4.9`,
 //! `BUDGET-AUTH-GATE-1`, `RUST-DIOXUS-9`).
 //!
-//! Three gated server functions, each extracting the authenticated user FIRST
-//! (`BUDGET-AUTH-GATE-1`) and scoping every operation to that user (`SPEC §9.1`):
+//! Gated server functions for transaction intake & triage, each extracting the
+//! authenticated user FIRST (`BUDGET-AUTH-GATE-1`) and scoping every operation
+//! to that user (`SPEC §9.1`):
 //!
 //!   - [`pull`] — manually trigger the Plaid cursor sync (`SPEC §6`/§7's "Pull"
 //!     button). New SETTLED transactions become visible; Plaid `pending` charges
 //!     are excluded (`SPEC §4.4`) by the engine and so never reach the inbox.
+//!   - [`scan_bank_csv_folder`] — scan `./imports/bank/` for bank/card CSVs,
+//!     scrub sensitive account digits, deduplicate, and archive.
 //!   - [`get_pending_inbox`] — the triage inbox (`SPEC §7`): every settled,
 //!     not-yet-categorized transaction (`status = 'settled'` AND
 //!     `category_id IS NULL`). Plaid `pending` rows carry `status = 'pending'` and
 //!     are excluded by construction.
+//!   - [`suggest_pending_triage`] — ask Gemini (or offline heuristics under
+//!     `AI_MODE=mock`) for validated read-only triage suggestions.
 //!   - [`triage_transaction`] — apply, atomically, category + comment + exactly one
 //!     treatment (the three `SPEC §4.9` paths) to one pending transaction. After it
 //!     succeeds the row has a category and leaves the inbox.
@@ -175,6 +180,36 @@ pub struct TriageResultDto {
     /// The repayment obligation id created for a `SpreadOverMonths` treatment;
     /// `None` for the other treatments.
     pub obligation_id: Option<String>,
+}
+
+/// One AI-generated triage suggestion for a single pending row. Suggestion ONLY
+/// — applied to the local UI draft map so the user can review and confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriageSuggestionDto {
+    /// Target pending transaction id.
+    pub transaction_id: String,
+    /// Suggested category id (`None` for `Transfer` / `CountAsIncome` or when
+    /// no confident category matched).
+    pub category_id: Option<String>,
+    /// Suggested treatment (defaults to `PayDirectly`; flags large non-rent
+    /// expenses as `SpreadOverMonths` or `PayFromSavings` when appropriate).
+    pub treatment: TreatmentDto,
+    /// Optional short suggested comment.
+    pub comment: Option<String>,
+    /// Short rationale displayed beside the row to explain the suggestion.
+    pub reason: Option<String>,
+}
+
+/// The response of [`suggest_pending_triage`]: validated suggestions for the
+/// current pending inbox plus the model identifier that produced them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoFillTriageResultDto {
+    /// Validated per-row suggestions (never auto-persisted).
+    pub suggestions: Vec<TriageSuggestionDto>,
+    /// The Gemini model id (or `"mock-heuristic"` under `AI_MODE=mock`).
+    pub model_used: String,
+    /// Total pending rows currently in the inbox.
+    pub total_pending: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +634,98 @@ pub async fn triage_transaction(
     })
 }
 
+/// Ask Gemini (or the offline deterministic heuristic under `AI_MODE=mock`) to
+/// pre-fill category, treatment, and rationale suggestions for the current
+/// pending triage inbox (`BUDGET-AUTH-GATE-1`, `ORCH-MODEL-TIERING-1`).
+///
+/// **Never mutates any transaction.** Returns validated suggestions only so the
+/// user can review and click Triage on each row to confirm.
+///
+/// # Errors
+/// `ServerFnError` (HTTP 401) without a valid session; HTTP 429 when Gemini is
+/// rate-limited; HTTP 503 when Gemini / AI state is unavailable or unconfigured;
+/// HTTP 500 on persistence or decode failures.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn suggest_pending_triage()
+-> Result<AutoFillTriageResultDto, dioxus::prelude::ServerFnError> {
+    use crate::server_state::{MonthViewState, PortfolioState, TriageState};
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let triage = TriageState::extract().await?;
+    let month_view = MonthViewState::extract().await?;
+    let portfolio = PortfolioState::extract().await.map_err(|_| {
+        dioxus::prelude::ServerFnError::ServerError {
+            message:
+                "AI auto-fill is not configured on this server (check AI_MODE and GEMINI_API_KEY)"
+                    .to_owned(),
+            code: 503,
+            details: None,
+        }
+    })?;
+
+    // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+    let (inbox, funds, current_budget) = tokio::try_join!(
+        async {
+            triage
+                .triage
+                .pending_inbox(user.id())
+                .await
+                .map_err(|e| domain_error(&e))
+        },
+        async {
+            triage
+                .triage
+                .list_funds(user.id())
+                .await
+                .map_err(|e| domain_error(&e))
+        },
+        async {
+            month_view
+                .budgets
+                .find_current(user.id())
+                .await
+                .map_err(|e| dioxus::prelude::ServerFnError::ServerError {
+                    message: e.to_string(),
+                    code: 500,
+                    details: None,
+                })
+        },
+    )?;
+
+    let total_pending = u32::try_from(inbox.len()).unwrap_or(u32::MAX);
+    if inbox.is_empty() {
+        return Ok(AutoFillTriageResultDto {
+            suggestions: Vec::new(),
+            model_used: "none".to_owned(),
+            total_pending: 0,
+        });
+    }
+
+    let categories = match current_budget {
+        Some(budget) => month_view
+            .budgets
+            .list_categories(budget.id)
+            .await
+            .map_err(|e| dioxus::prelude::ServerFnError::ServerError {
+                message: e.to_string(),
+                code: 500,
+                details: None,
+            })?,
+        None => Vec::new(),
+    };
+
+    let (suggestions, model_used) =
+        run_triage_suggester(&portfolio.advisor_mode, inbox, categories, funds).await?;
+
+    Ok(AutoFillTriageResultDto {
+        suggestions: suggestions.into_iter().map(suggestion_to_dto).collect(),
+        model_used,
+        total_pending,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Helpers (server-only)
 // ---------------------------------------------------------------------------
@@ -649,5 +776,218 @@ fn plaid_error(e: &budget_domain::plaid_api::PlaidError) -> dioxus::prelude::Ser
         message: e.to_string(),
         code: 500,
         details: None,
+    }
+}
+
+/// Scrub pending descriptions and run either the offline heuristic or live
+/// Gemini triage suggester, returning validated suggestions + model id.
+#[cfg(feature = "server")]
+async fn run_triage_suggester(
+    advisor_mode: &crate::server_state::PortfolioAdvisorMode,
+    inbox: Vec<budget_app_services::PendingTransaction>,
+    categories: Vec<budget_domain::Category>,
+    funds: Vec<budget_domain::Fund>,
+) -> Result<(Vec<budget_infrastructure::TriageSuggestion>, String), dioxus::prelude::ServerFnError>
+{
+    use std::sync::Arc;
+
+    use budget_domain::FundKind;
+    use budget_domain::enums::CategoryGrp;
+    use budget_infrastructure::{
+        GeminiTriageSuggester, TriagePromptCategory, TriagePromptFund, TriagePromptRow,
+        suggest_triage_heuristic,
+    };
+
+    use crate::server_state::PortfolioAdvisorMode;
+    use crate::services::portfolio_review::allowed_model_ids;
+
+    // Defense-in-depth: re-scrub descriptions before any outbound AI call so no
+    // account/card digits ever leave the local host.
+    let prompt_rows: Vec<TriagePromptRow> = inbox
+        .into_iter()
+        .map(|p| TriagePromptRow {
+            id: p.id.to_string(),
+            date: p.date.to_string(),
+            amount: p.amount,
+            description: budget_app_services::strip_sensitive_account_info(&p.description),
+            suggested_transfer: p.suggested_transfer,
+            suggested_income: p.suggested_income,
+        })
+        .collect();
+
+    let prompt_cats: Vec<TriagePromptCategory> = categories
+        .into_iter()
+        .map(|c| TriagePromptCategory {
+            id: c.id.to_string(),
+            name: c.name,
+            is_fixed: matches!(c.grp, CategoryGrp::Fixed),
+            is_rollover: c.is_rollover_bucket,
+            monthly_budget: c.amount,
+        })
+        .collect();
+
+    let prompt_funds: Vec<TriagePromptFund> = funds
+        .into_iter()
+        .map(|f| TriagePromptFund {
+            id: f.id.to_string(),
+            name: f.name,
+            is_buffer: matches!(f.kind, FundKind::Buffer),
+            balance: f.balance,
+        })
+        .collect();
+
+    match advisor_mode {
+        PortfolioAdvisorMode::Mock => Ok((
+            suggest_triage_heuristic(&prompt_rows, &prompt_cats, &prompt_funds),
+            "mock-heuristic".to_owned(),
+        )),
+        PortfolioAdvisorMode::Real { vault } => {
+            let allowed = allowed_model_ids();
+            let override_env = std::env::var("GEMINI_TRIAGE_MODEL_ID").ok();
+            let Some(model_id) = resolve_triage_model_id(&allowed, override_env.as_deref()) else {
+                return Err(dioxus::prelude::ServerFnError::ServerError {
+                    message: "no Gemini model configured in GEMINI_MODEL_IDS".to_owned(),
+                    code: 503,
+                    details: None,
+                });
+            };
+            let suggester = GeminiTriageSuggester::new(Arc::clone(vault), model_id.clone());
+            let out = suggester
+                .suggest(&prompt_rows, &prompt_cats, &prompt_funds)
+                .await
+                .map_err(|e| {
+                    let code = match e {
+                        budget_domain::portfolio::AdvisorError::RateLimited(_) => 429,
+                        budget_domain::portfolio::AdvisorError::Unavailable(_) => 503,
+                        _ => 500,
+                    };
+                    dioxus::prelude::ServerFnError::ServerError {
+                        message: e.to_string(),
+                        code,
+                        details: None,
+                    }
+                })?;
+            Ok((out, model_id))
+        }
+    }
+}
+
+/// Resolve the Gemini model id for pending-triage auto-fill
+/// (`ORCH-MODEL-TIERING-1`, `ORCH-TRAINING-CUTOFF-1`).
+///
+/// Uses an explicit `GEMINI_TRIAGE_MODEL_ID` override when non-empty (and
+/// present in `allowed`, or if `allowed` is empty); otherwise prefers a high-
+/// quota `lite` model from `allowed` (e.g. `gemini-3.5-flash-lite`) before
+/// falling back to the last/first configured model.
+#[cfg(feature = "server")]
+fn resolve_triage_model_id(allowed: &[String], override_env: Option<&str>) -> Option<String> {
+    if let Some(raw) = override_env.map(str::trim).filter(|s| !s.is_empty())
+        && (allowed.is_empty() || allowed.iter().any(|m| m == raw))
+    {
+        return Some(raw.to_owned());
+    }
+    allowed
+        .iter()
+        .find(|m| m.to_ascii_lowercase().contains("lite"))
+        .or_else(|| allowed.last())
+        .cloned()
+}
+
+/// Map a validated infrastructure [`budget_infrastructure::TriageSuggestion`] to
+/// the WASM-clean wire [`TriageSuggestionDto`].
+#[cfg(feature = "server")]
+fn suggestion_to_dto(s: budget_infrastructure::TriageSuggestion) -> TriageSuggestionDto {
+    use budget_infrastructure::SuggestedTreatment;
+
+    let treatment = match s.treatment {
+        SuggestedTreatment::PayDirectly => TreatmentDto::PayDirectly,
+        SuggestedTreatment::PayFromSavings => match s.fund_id {
+            Some(fund_id) => TreatmentDto::PayFromSavings { fund_id },
+            None => TreatmentDto::PayDirectly,
+        },
+        SuggestedTreatment::SpreadOverMonths => match (s.fund_id, s.months) {
+            (Some(fund_id), Some(months)) if months >= 1 => {
+                TreatmentDto::SpreadOverMonths { fund_id, months }
+            }
+            _ => TreatmentDto::PayDirectly,
+        },
+        SuggestedTreatment::Transfer => TreatmentDto::Transfer,
+        SuggestedTreatment::CountAsIncome => TreatmentDto::CountAsIncome,
+    };
+
+    TriageSuggestionDto {
+        transaction_id: s.transaction_id,
+        category_id: s.category_id,
+        treatment,
+        comment: s.comment,
+        reason: s.reason,
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_triage_model_id_prefers_lite_tier_from_allow_list() {
+        let allowed = vec![
+            "gemini-4-hydrogen".to_owned(),
+            "gemini-3.8-flash".to_owned(),
+            "gemini-3.5-flash-lite".to_owned(),
+        ];
+        assert_eq!(
+            resolve_triage_model_id(&allowed, None).as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+    }
+
+    #[test]
+    fn resolve_triage_model_id_honors_allow_listed_override_only() {
+        let allowed = vec![
+            "gemini-4-hydrogen".to_owned(),
+            "gemini-3.5-flash-lite".to_owned(),
+        ];
+        assert_eq!(
+            resolve_triage_model_id(&allowed, Some("gemini-4-hydrogen")).as_deref(),
+            Some("gemini-4-hydrogen")
+        );
+        // Unlisted override falls back to the preferred lite model in allow-list.
+        assert_eq!(
+            resolve_triage_model_id(&allowed, Some("unlisted-model")).as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+    }
+
+    #[test]
+    fn suggestion_to_dto_maps_spread_and_downgrades_incomplete_variants() {
+        use budget_infrastructure::{SuggestedTreatment, TriageSuggestion};
+
+        let spread = suggestion_to_dto(TriageSuggestion {
+            transaction_id: "tx-1".to_owned(),
+            category_id: Some("cat-1".to_owned()),
+            treatment: SuggestedTreatment::SpreadOverMonths,
+            fund_id: Some("buf-1".to_owned()),
+            months: Some(4),
+            comment: None,
+            reason: Some("Big purchase".to_owned()),
+        });
+        assert_eq!(
+            spread.treatment,
+            TreatmentDto::SpreadOverMonths {
+                fund_id: "buf-1".to_owned(),
+                months: 4,
+            }
+        );
+
+        let incomplete = suggestion_to_dto(TriageSuggestion {
+            transaction_id: "tx-2".to_owned(),
+            category_id: Some("cat-1".to_owned()),
+            treatment: SuggestedTreatment::PayFromSavings,
+            fund_id: None,
+            months: None,
+            comment: None,
+            reason: None,
+        });
+        assert_eq!(incomplete.treatment, TreatmentDto::PayDirectly);
     }
 }
