@@ -215,6 +215,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.envelope-table-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .envelope-table {
   width: 100%;
   border-collapse: collapse;
@@ -249,12 +254,99 @@ body {
   font-weight: 600;
 }
 
+.envelope-row--total td {
+  font-weight: 700;
+  background: #f8fafc;
+  border-top: 2px solid #cbd5e1;
+  border-bottom: none;
+  padding-top: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
 /* ----- Month navigation ----- */
 .month-nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   margin-bottom: 1.25rem;
+}
+
+.month-nav__total {
+  margin-left: auto;
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+
+.month-nav__total-val {
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ----- Natural-language Budget Assistant ----- */
+.assistant-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.assistant-card__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+.assistant-card__input {
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 0.875rem;
+  background: #ffffff;
+}
+
+.assistant-proposal {
+  margin-top: 0.75rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  background: #eff6ff;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.assistant-proposal__body {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.assistant-proposal__summary {
+  margin: 0 0 0.2rem;
+  font-weight: 600;
+  color: #1e3a8a;
+  overflow-wrap: anywhere;
+}
+
+.assistant-proposal__meta {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+
+.assistant-proposal__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
 }
 
 .month-nav__btn {

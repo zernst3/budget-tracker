@@ -81,9 +81,10 @@ pub use dividend_sources::{
 // the vault secret name the real adapter reads the API key under
 // (`BUDGET-PLAID-TOKEN-VAULT-1`).
 pub use advisor::{
-    GEMINI_API_KEY_SECRET, GeminiAdvisor, GeminiTriageSuggester, MOCK_MODEL_ID,
+    AssistantAction, AssistantContext, AssistantProposal, AssistantTxnRef, GEMINI_API_KEY_SECRET,
+    GeminiAdvisor, GeminiBudgetAssistant, GeminiTriageSuggester, MOCK_MODEL_ID,
     MockInvestmentAdvisor, MockMode, SuggestedTreatment, TriagePromptCategory, TriagePromptFund,
-    TriagePromptRow, TriageSuggestion, suggest_triage_heuristic,
+    TriagePromptRow, TriageSuggestion, propose_budget_action_heuristic, suggest_triage_heuristic,
 };
 
 // Plaid integration (build step 8, SPEC §6): the reqwest HTTP client + the

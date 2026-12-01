@@ -15,6 +15,7 @@
 //! Phase B4 adds the `ensure_month` lazy-init server function.
 
 pub mod account;
+pub mod assistant;
 pub mod auth;
 mod health;
 pub mod ledger;
@@ -32,6 +33,10 @@ pub mod triage;
 pub mod gate;
 
 pub use account::{TotpEnrollmentDto, totp_enrollment};
+pub use assistant::{
+    AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, confirm_budget_action,
+    propose_budget_action,
+};
 pub use auth::{LoginRequest, current_user, login, logout};
 pub use health::health;
 pub use ledger::{

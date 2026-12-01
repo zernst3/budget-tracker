@@ -57,6 +57,7 @@ use crate::services::{
     MonthLedgerDto, ensure_month, get_envelope_summary, get_month_ledger, logout,
     update_transaction_inline,
 };
+use crate::views::BudgetAssistantPanel;
 
 // ---------------------------------------------------------------------------
 // Row types for the chorale tables
@@ -385,6 +386,7 @@ pub fn LedgerView() -> Element {
     let mut nav_year = use_signal(|| init_year);
     let mut nav_month = use_signal(|| init_month);
     let mut summary_open = use_signal(|| true);
+    let mut refresh = use_signal(|| 0_u32);
 
     // Lazy-init the month (idempotent). Re-runs when (year, month) changes so an
     // un-initialised month also triggers a set-up attempt.
@@ -395,11 +397,11 @@ pub fn LedgerView() -> Element {
 
     // Reactive fetches: envelope summary + daily ledger for the selected month.
     let summary = use_resource(move || {
-        let (y, m) = (nav_year(), nav_month());
+        let (y, m, _) = (nav_year(), nav_month(), refresh());
         async move { get_envelope_summary(y, m).await }
     });
     let ledger = use_resource(move || {
-        let (y, m) = (nav_year(), nav_month());
+        let (y, m, _) = (nav_year(), nav_month(), refresh());
         async move { get_month_ledger(y, m).await }
     });
 
@@ -415,37 +417,38 @@ pub fn LedgerView() -> Element {
     let (py, pm) = prev_month(year, month);
     let (ny, nm) = next_month(year, month);
     let label = month_label(year, month);
+    let month_total = match &*ledger.read() {
+        Some(Ok(dto)) if dto.month_exists => Some(dto.month_total_expense),
+        _ => None,
+    };
+    let refresh_val = refresh();
 
     rsx! {
         div { class: "app-shell",
-            // Shared nav bar (RUST-DIOXUS-14 — NavBar is the canonical primitive)
             NavBar { on_signout }
 
             main { class: "page-content",
                 h1 { class: "page-title", "Ledger" }
 
-                // -- Month navigation --
-                div { class: "month-nav",
-                    button {
-                        class: "month-nav__btn",
-                        onclick: move |_| { nav_year.set(py); nav_month.set(pm); },
-                        "< Prev"
-                    }
-                    span { class: "month-nav__label", "{label}" }
-                    button {
-                        class: "month-nav__btn",
-                        onclick: move |_| { nav_year.set(ny); nav_month.set(nm); },
-                        "Next >"
-                    }
+                MonthNavBar {
+                    label,
+                    month_total,
+                    on_prev: move |()| { nav_year.set(py); nav_month.set(pm); },
+                    on_next: move |()| { nav_year.set(ny); nav_month.set(nm); },
                 }
 
-                // -- ensure_month error (silent on success) --
+                BudgetAssistantPanel {
+                    on_applied: move |()| {
+                        let next = refresh().wrapping_add(1);
+                        refresh.set(next);
+                    },
+                }
+
                 if let Some(Err(e)) = &*ensure.read() {
                     p { class: "text-error", role: "alert",
                         "Warning: could not initialise month ({e})" }
                 }
 
-                // -- Envelope summary header (collapsible) --
                 {
                     match &*summary.read() {
                         None => rsx! { p { class: "loading-text", "Loading summary…" } },
@@ -461,7 +464,6 @@ pub fn LedgerView() -> Element {
                     }
                 }
 
-                // -- Daily ledger --
                 {
                     match &*ledger.read() {
                         None => rsx! { p { class: "loading-text", "Loading ledger…" } },
@@ -470,8 +472,51 @@ pub fn LedgerView() -> Element {
                             Link { to: Route::Login {}, "Return to login" }
                         },
                         Some(Ok(dto)) => rsx! {
-                            LedgerTable { dto: dto.clone(), summary: summary.read().clone() }
+                            // Keyed on (year, month, refresh) so `use_table` remounts
+                            // with fresh rows after Budget Assistant confirmations.
+                            LedgerTable {
+                                key: "{dto.year}-{dto.month}-{refresh_val}",
+                                dto: dto.clone(),
+                                summary: summary.read().clone(),
+                            }
                         },
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MonthNavBar(
+    label: String,
+    month_total: Option<budget_domain::Money>,
+    on_prev: EventHandler<()>,
+    on_next: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "month-nav",
+            button {
+                class: "month-nav__btn",
+                onclick: move |_| on_prev.call(()),
+                "< Prev"
+            }
+            span { class: "month-nav__label", "{label}" }
+            button {
+                class: "month-nav__btn",
+                onclick: move |_| on_next.call(()),
+                "Next >"
+            }
+            if let Some(total) = month_total {
+                span { class: "month-nav__total",
+                    span { class: "envelope-rolling-label", "Month expenses:" }
+                    span {
+                        class: if total.is_negative() {
+                            "month-nav__total-val amount--negative"
+                        } else {
+                            "month-nav__total-val amount--positive"
+                        },
+                        "{fmt_currency(total)}"
                     }
                 }
             }
@@ -528,18 +573,39 @@ fn EnvelopeSummary(
                         "No categories for this month."
                     }
                 } else {
-                    table { class: "envelope-table",
-                        thead {
-                            tr {
-                                th { "Category" }
-                                th { "Budgeted" }
-                                th { "Spent" }
-                                th { "Remaining" }
+                    div { class: "envelope-table-wrap",
+                        table { class: "envelope-table",
+                            thead {
+                                tr {
+                                    th { "Category" }
+                                    th { "Budgeted" }
+                                    th { "Spent" }
+                                    th { "Remaining" }
+                                }
                             }
-                        }
-                        tbody {
-                            for cat in dto.categories.iter() {
-                                EnvelopeRow { cat: cat.clone() }
+                            tbody {
+                                for cat in dto.categories.iter() {
+                                    EnvelopeRow { cat: cat.clone() }
+                                }
+                            }
+                            {
+                                let (tot_budgeted, tot_spent, tot_remaining) =
+                                    compute_envelope_totals(&dto.categories);
+                                let rem_class = if tot_remaining.is_negative() {
+                                    "amount amount--negative"
+                                } else {
+                                    "amount amount--positive"
+                                };
+                                rsx! {
+                                    tfoot {
+                                        tr { class: "envelope-row--total",
+                                            td { "Month total (excl. Other)" }
+                                            td { class: "amount", "{fmt_currency(tot_budgeted)}" }
+                                            td { class: "amount", "{fmt_currency(tot_spent)}" }
+                                            td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -790,6 +856,33 @@ fn plan_inline_edit(
     Some((next_row, req))
 }
 
+/// Sum exact `Decimal` budgeted / spent / remaining totals across the month's
+/// non-rollover categories (`BUDGET-MONEY-1`, `BUDGET-ROLLOVER-INTEGRITY-1`).
+///
+/// The rollover ("Other") bucket's `spent` carries cumulative prior-month
+/// carryover and is already displayed separately as "Rolling Other", so it is
+/// excluded here to avoid distorting single-month totals.
+fn compute_envelope_totals(
+    categories: &[EnvelopeCategoryDto],
+) -> (
+    budget_domain::Money,
+    budget_domain::Money,
+    budget_domain::Money,
+) {
+    let mut budgeted = budget_domain::Money::ZERO;
+    let mut spent = budget_domain::Money::ZERO;
+    let mut remaining = budget_domain::Money::ZERO;
+    for cat in categories {
+        if cat.is_rollover {
+            continue;
+        }
+        budgeted += cat.budgeted;
+        spent += cat.spent;
+        remaining += cat.remaining;
+    }
+    (budgeted, spent, remaining)
+}
+
 #[cfg(test)]
 mod inline_edit_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -843,5 +936,45 @@ mod inline_edit_tests {
         assert_eq!(next_c.comment, "lunch");
         assert_eq!(req_c.comment.as_deref(), Some("lunch"));
         assert!(req_c.category_id.is_none());
+    }
+
+    #[test]
+    fn compute_envelope_totals_sums_exact_decimals() {
+        use budget_domain::Money;
+        use rust_decimal::Decimal;
+
+        let m = |s: &str| Money::from_decimal(s.parse::<Decimal>().unwrap());
+        let rows = vec![
+            EnvelopeCategoryDto {
+                id: "1".to_owned(),
+                name: "Rent".to_owned(),
+                budgeted: m("3000.00"),
+                spent: m("-3000.00"),
+                remaining: m("0.00"),
+                is_rollover: false,
+            },
+            EnvelopeCategoryDto {
+                id: "2".to_owned(),
+                name: "Groceries".to_owned(),
+                budgeted: m("500.00"),
+                spent: m("-412.35"),
+                remaining: m("87.65"),
+                is_rollover: false,
+            },
+            // Rollover bucket carries cumulative prior-month carryover (+$500)
+            // and must be excluded from single-month totals.
+            EnvelopeCategoryDto {
+                id: "3".to_owned(),
+                name: "Other".to_owned(),
+                budgeted: m("400.00"),
+                spent: m("500.00"),
+                remaining: m("900.00"),
+                is_rollover: true,
+            },
+        ];
+        let (budgeted, spent, remaining) = compute_envelope_totals(&rows);
+        assert_eq!(budgeted, m("3500.00"));
+        assert_eq!(spent, m("-3412.35"));
+        assert_eq!(remaining, m("87.65"));
     }
 }

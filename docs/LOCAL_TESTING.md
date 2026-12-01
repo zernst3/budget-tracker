@@ -505,6 +505,13 @@ names (`BUDGET-PLAID-TOKEN-VAULT-1`), so Plaid stays on `PLAID_MODE=mock` locall
   **Pay from savings** (when a funded savings pool exists) or **Spread over
   months**. Rent/mortgage payments are always kept on **Pay directly**. Nothing
   is auto-submitted — review each row and click **Triage** to confirm.
+- **Natural-language Budget Assistant (on `/budget`):** Type plain-English
+  requests such as *"I'm buying a $3,000 piano keyboard, spread over 4 months"*,
+  *"Add a $450 placeholder on 2026-12-15"*, *"Create a Piano savings fund"*,
+  *"Put $400 into Piano fund"*, or *"Match placeholder to Sweetwater"*. Click
+  **Ask Assistant** to preview the exact validated proposal, then click
+  **Confirm & Apply** to execute through `FundService` / `ExpectedExpenseService`
+  and refresh the Ledger & Envelope Summary immediately.
 - **Brokerage positions (3+ accounts):** Drop raw Fidelity/Vanguard/Schwab CSVs
   into `./imports/portfolio/` (configurable via `PORTFOLIO_CSV_DIR`) and click
   **Scan Portfolio CSV Folder** on `/portfolio`. Multi-account CSVs split by

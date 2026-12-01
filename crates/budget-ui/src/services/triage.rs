@@ -880,7 +880,10 @@ async fn run_triage_suggester(
 /// quota `lite` model from `allowed` (e.g. `gemini-3.5-flash-lite`) before
 /// falling back to the last/first configured model.
 #[cfg(feature = "server")]
-fn resolve_triage_model_id(allowed: &[String], override_env: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_triage_model_id(
+    allowed: &[String],
+    override_env: Option<&str>,
+) -> Option<String> {
     if let Some(raw) = override_env.map(str::trim).filter(|s| !s.is_empty())
         && (allowed.is_empty() || allowed.iter().any(|m| m == raw))
     {
