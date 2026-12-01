@@ -66,7 +66,8 @@ use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
     EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
-    get_envelope_summary, get_pending_inbox, list_funds, logout, pull, triage_transaction,
+    get_envelope_summary, get_pending_inbox, list_funds, logout, pull, scan_bank_csv_folder,
+    triage_transaction,
 };
 use crate::views::ledger::fmt_currency;
 
@@ -231,6 +232,42 @@ pub fn PendingView() -> Element {
         });
     };
 
+    let mut scanning_csv = use_signal(|| false);
+    let mut csv_status_w = pull_status;
+    let on_scan_csv = move |_| {
+        if *scanning_csv.read() {
+            return;
+        }
+        scanning_csv.set(true);
+        spawn(async move {
+            csv_status_w.set(Some(Ok("Scanning bank CSV folder…".to_owned())));
+            match scan_bank_csv_folder().await {
+                Ok(r) => {
+                    let mut msg = format!(
+                        "Scanned {}: {} file(s) -> {} imported, {} duplicate(s) skipped, {} pre-cutover skipped. {} awaiting triage.",
+                        r.folder,
+                        r.files_processed,
+                        r.imported,
+                        r.skipped_duplicates,
+                        r.skipped_before_cutover,
+                        r.pending_inbox_size
+                    );
+                    if !r.errors.is_empty() {
+                        msg.push_str(&format!(" Errors: {}", r.errors.join(" | ")));
+                        csv_status_w.set(Some(Err(msg)));
+                    } else {
+                        csv_status_w.set(Some(Ok(msg)));
+                    }
+                    refresh.set(refresh() + 1);
+                }
+                Err(e) => {
+                    csv_status_w.set(Some(Err(format!("CSV scan failed: {e}"))));
+                }
+            }
+            scanning_csv.set(false);
+        });
+    };
+
     // Derive the category + fund option lists once per render.
     let category_opts: Vec<EnvelopeCategoryDto> = match &*categories.read() {
         Some(Ok(s)) => s.categories.clone(),
@@ -249,18 +286,24 @@ pub fn PendingView() -> Element {
             main { class: "page-content",
                 h1 { class: "page-title", "Pending triage" }
 
-                // -- Pull button + status --
+                // -- CSV folder scan + Plaid Pull bar --
                 div { class: "pull-bar",
                     button {
                         class: "pull-btn",
+                        disabled: *scanning_csv.read(),
+                        onclick: on_scan_csv,
+                        if *scanning_csv.read() { "Scanning…" } else { "Scan Bank CSV Folder" }
+                    }
+                    button {
+                        class: "btn--ghost",
                         onclick: on_pull,
-                        "Pull from bank"
+                        "Pull from bank (Plaid)"
                     }
                     {
                         match &*pull_status.read() {
                             None => rsx! {
                                 span { class: "pull-status",
-                                    "Pull ingests new settled transactions into the inbox." }
+                                    "Drop bank/card CSVs into ./imports/bank/ and click Scan (auto-deduplicated)." }
                             },
                             Some(Ok(msg)) => rsx! {
                                 span { class: "pull-status pull-status--ok", role: "status", "{msg}" }

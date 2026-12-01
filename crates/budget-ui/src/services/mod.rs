@@ -21,6 +21,7 @@ pub mod ledger;
 pub mod ledger_edit;
 pub mod month_view;
 pub mod passkey;
+pub mod portfolio_csv;
 pub mod portfolio_review;
 pub mod triage;
 
@@ -45,11 +46,12 @@ pub use passkey::{
 };
 pub use portfolio_review::{
     AddPositionDto, CashBalanceDto, ClaimDto, NetWorthDto, PORTFOLIO_REVIEW_DISCLAIMER,
-    PortfolioSnapshotDto, PositionDto, PricedPositionDto, RecommendationDto, ReviewResultDto,
-    ReviewTerminalStateDto, ValidationBadgeDto, add_position, delete_position, edit_position,
-    list_cash_balances, list_positions, portfolio_snapshot, run_review, upsert_cash_balance,
+    PortfolioCsvScanDto, PortfolioSnapshotDto, PositionDto, PricedPositionDto, RecommendationDto,
+    ReviewResultDto, ReviewTerminalStateDto, ValidationBadgeDto, add_position, delete_position,
+    edit_position, list_cash_balances, list_positions, portfolio_snapshot, run_review,
+    scan_portfolio_csv_folder, set_account_drip_enabled, upsert_cash_balance,
 };
 pub use triage::{
-    FundDto, PendingRowDto, PullResultDto, TreatmentDto, TriageRequestDto, TriageResultDto,
-    get_pending_inbox, list_funds, pull, triage_transaction,
+    CsvScanResultDto, FundDto, PendingRowDto, PullResultDto, TreatmentDto, TriageRequestDto,
+    TriageResultDto, get_pending_inbox, list_funds, pull, scan_bank_csv_folder, triage_transaction,
 };

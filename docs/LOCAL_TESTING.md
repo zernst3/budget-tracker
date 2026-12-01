@@ -488,6 +488,18 @@ optional `FINNHUB_API_KEY` / `TIINGO_API_KEY` in `.env`).
 `EnvSecretVault` is read-only and mechanically rejects any `plaid-*` secret
 names (`BUDGET-PLAID-TOKEN-VAULT-1`), so Plaid stays on `PLAID_MODE=mock` locally.
 
+### Local CSV Drop-Folders (no Plaid required)
+- **Bank & credit-card statements:** Drop `.csv` exports into `./imports/bank/`
+  (configurable via `CSV_IMPORT_DIR`) and click **Scan Bank CSV Folder** on
+  `/pending`. Rows are auto-deduplicated (`csv:<uuid-v5>`), clamped to
+  `tracking_start_date`, pending rows skipped, and processed files archived to
+  `./imports/bank/processed/`.
+- **Brokerage positions (3+ accounts):** Drop raw Fidelity/Vanguard/Schwab CSVs
+  into `./imports/portfolio/` (configurable via `PORTFOLIO_CSV_DIR`) and click
+  **Scan Portfolio CSV Folder** on `/portfolio`. Multi-account CSVs split by
+  `Account Name` automatically (or use the filename stem as account label), and
+  each account header includes an **Account DRIP** toggle.
+
 ### Automatic Google Drive backups (local Postgres)
 Set `BACKUP_DIR` in `.env` to your macOS Google Drive sync folder (e.g.
 `~/Library/CloudStorage/GoogleDrive-<email>/My Drive/Backups/budget-tracker`)

@@ -1001,11 +1001,21 @@ pub async fn upload_account_positions(
             details: None,
         })?;
 
+    let clean_account_label =
+        crate::services::portfolio_csv::sanitize_account_label(&input.account_label);
+    if clean_account_label.is_empty() {
+        return Err(ServerFnError::ServerError {
+            message: "account_label must not be empty".to_owned(),
+            code: 400,
+            details: None,
+        });
+    }
+
     state
         .position_source
         .upsert_account(
             user.id(),
-            &input.account_label,
+            &clean_account_label,
             account_type,
             &uploaded,
             chrono::Utc::now(),
@@ -1021,6 +1031,213 @@ pub async fn upload_account_positions(
         .await
         .map_err(|e| internal_error(e.to_string()))?;
     Ok(positions.iter().map(position_to_dto).collect())
+}
+
+/// Outcome of scanning the local portfolio brokerage CSV drop-folder
+/// (`PORTFOLIO_CSV_DIR`, default `./imports/portfolio/`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortfolioCsvScanDto {
+    /// Directory scanned for brokerage CSVs.
+    pub folder: String,
+    /// Number of CSV files successfully parsed, upserted, and archived.
+    pub files_processed: u32,
+    /// Distinct account labels reconciled during the scan.
+    pub accounts_updated: Vec<String>,
+    /// Total holdings currently persisted across the user's portfolio.
+    pub total_positions: u32,
+    /// Any per-file or per-row errors encountered.
+    pub errors: Vec<String>,
+}
+
+/// Toggle DRIP for ALL holdings in one account (`BUDGET-AUTH-GATE-1`).
+///
+/// Updates every position in `(user.id(), account_label)` in place; returns the
+/// number of positions updated.
+///
+/// # Errors
+/// `ServerFnError` (401) without a valid session; 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn set_account_drip_enabled(
+    account_label: String,
+    enabled: bool,
+) -> Result<u32, ServerFnError> {
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+
+    let target = account_label.trim();
+    if target.is_empty() {
+        return Err(internal_error("account_label must not be empty"));
+    }
+
+    let positions = state
+        .position_source
+        .positions_for_user(user.id())
+        .await
+        .map_err(|e| internal_error(e.to_string()))?;
+
+    let targets: Vec<_> = positions
+        .into_iter()
+        .filter(|p| p.account_label == target)
+        .collect();
+    let updated = targets.len();
+    let futs = targets.into_iter().map(|pos| {
+        state
+            .position_source
+            .set_drip_enabled(user.id(), pos.id, enabled)
+    });
+    futures::future::try_join_all(futs)
+        .await
+        .map_err(|e| internal_error(e.to_string()))?;
+
+    Ok(u32::try_from(updated).unwrap_or(u32::MAX))
+}
+
+/// Scan the local portfolio brokerage CSV drop-folder (`PORTFOLIO_CSV_DIR`,
+/// default `./imports/portfolio/`), parse Fidelity/Vanguard/Schwab/simple CSVs
+/// (automatically splitting multi-account exports by `Account Name` or using
+/// the filename stem as account label), upsert each account independently while
+/// preserving existing DRIP flags, and archive processed files to
+/// `<folder>/processed/` (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// `ServerFnError` (401) without a valid session; 500 on I/O or persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn scan_portfolio_csv_folder() -> Result<PortfolioCsvScanDto, ServerFnError> {
+    use std::path::PathBuf;
+
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+    use crate::services::portfolio_csv::parse_brokerage_csv;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+
+    let folder_str =
+        std::env::var("PORTFOLIO_CSV_DIR").unwrap_or_else(|_| "./imports/portfolio".to_owned());
+    let dir = PathBuf::from(&folder_str);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| internal_error(format!("could not create '{folder_str}': {e}")))?;
+
+    let mut csv_files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| internal_error(format!("could not read '{folder_str}': {e}")))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+        })
+        .collect();
+    csv_files.sort();
+
+    let processed_dir = dir.join("processed");
+    let mut files_processed: usize = 0;
+    let mut accounts_updated: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for (file_idx, path) in csv_files.into_iter().enumerate() {
+        let fallback_label = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Brokerage")
+            .replace(['_', '-'], " ");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: read error ({e})", path.display()));
+                continue;
+            }
+        };
+
+        let groups = parse_brokerage_csv(&text, &fallback_label, "investment");
+        if groups.is_empty() {
+            errors.push(format!("{}: no equity holdings recognized", path.display()));
+            continue;
+        }
+
+        let mut file_ok = true;
+        for group in groups {
+            let account_type = account_type_from_string(&group.account_type)
+                .unwrap_or(budget_domain::enums::AccountType::Investment);
+            let mut domain_positions = Vec::with_capacity(group.positions.len());
+            let mut group_valid = true;
+            for row in &group.positions {
+                match uploaded_dto_to_domain(row) {
+                    Ok(p) => domain_positions.push(p),
+                    Err(e) => {
+                        errors.push(format!("{} ({}): {e}", group.account_label, row.ticker));
+                        group_valid = false;
+                        file_ok = false;
+                    }
+                }
+            }
+            // Never run upsert_account (which sweeps absent tickers) on a
+            // partially-failed group, so a malformed row can never delete a holding.
+            if !group_valid || domain_positions.is_empty() {
+                continue;
+            }
+            match state
+                .position_source
+                .upsert_account(
+                    user.id(),
+                    &group.account_label,
+                    account_type,
+                    &domain_positions,
+                    chrono::Utc::now(),
+                )
+                .await
+            {
+                Ok(()) => {
+                    if !accounts_updated.contains(&group.account_label) {
+                        accounts_updated.push(group.account_label);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("{}: upsert failed ({e})", group.account_label));
+                    file_ok = false;
+                }
+            }
+        }
+
+        if file_ok {
+            if let Err(e) = std::fs::create_dir_all(&processed_dir) {
+                errors.push(format!("create processed dir failed: {e}"));
+                continue;
+            }
+            // Archive with a sanitized filename + scrubbed CSV body.
+            let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            let dest = processed_dir.join(format!("{ts}_portfolio_{file_idx}.csv"));
+            let scrubbed = budget_app_services::sanitize_csv_for_archive(&text);
+            if let Err(e) =
+                std::fs::write(&dest, scrubbed).and_then(|()| std::fs::remove_file(&path))
+            {
+                errors.push(format!("{}: archive failed ({e})", path.display()));
+            } else {
+                files_processed += 1;
+            }
+        }
+    }
+
+    let total = state
+        .position_source
+        .positions_for_user(user.id())
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    Ok(PortfolioCsvScanDto {
+        folder: folder_str,
+        files_processed: u32::try_from(files_processed).unwrap_or(u32::MAX),
+        accounts_updated,
+        total_positions: u32::try_from(total).unwrap_or(u32::MAX),
+        errors,
+    })
 }
 
 /// Toggle a position's DRIP flag inline (`§2.7`, `BUDGET-AUTH-GATE-1`). A targeted

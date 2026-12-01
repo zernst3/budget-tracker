@@ -37,11 +37,13 @@ use chorale_dioxus::{Table, UseTableHandle, use_table};
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
+use crate::services::portfolio_csv::parse_brokerage_csv;
 use crate::services::portfolio_review::{
     AccountUploadDto, CashBalanceDto, PositionDto, PricedPositionDto, RecommendationDto,
     ReviewResultDto, ReviewTerminalStateDto, UploadedPositionDto, ValidationBadgeDto,
     list_cash_balances, list_models, list_positions, portfolio_snapshot, run_review,
-    set_drip_enabled, upload_account_positions,
+    scan_portfolio_csv_folder, set_account_drip_enabled, set_drip_enabled,
+    upload_account_positions,
 };
 
 /// The Portfolio Insights page (Phase 2 holdings/cash + Phase 6 AI review).
@@ -457,24 +459,62 @@ fn PositionsByAccount(
         return rsx! { p { class: "empty-text", "No holdings entered yet." } };
     }
     let grouped = group_by_account(&rows);
+    let mut saving_acct = use_signal(|| false);
+    let mut drip_error = use_signal(|| None::<String>);
     rsx! {
         div { class: "positions-by-account",
+            if let Some(err) = drip_error.read().clone() {
+                p { class: "error-text", role: "alert", "{err}" }
+            }
             for (account , account_rows) in grouped {
-                section { key: "{account}", class: "account-group",
-                    h3 { class: "account-group-header", "{account}" }
-                    table { class: "positions-table",
-                        thead {
-                            tr {
-                                th { "Ticker" }
-                                th { "Type" }
-                                th { "Shares" }
-                                th { "Cost basis" }
-                                th { "DRIP" }
+                {
+                    let all_drip = !account_rows.is_empty() && account_rows.iter().all(|p| p.drip_enabled);
+                    let account_for_toggle = account.clone();
+                    rsx! {
+                        section { key: "{account}", class: "account-group",
+                            div { class: "account-group-header",
+                                h3 { "{account}" }
+                                label { class: "account-drip-toggle",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: all_drip,
+                                        disabled: *saving_acct.read(),
+                                        onchange: move |evt: Event<FormData>| {
+                                            if *saving_acct.read() {
+                                                return;
+                                            }
+                                            let enabled = evt.checked();
+                                            let acct = account_for_toggle.clone();
+                                            let mut pos_res = positions;
+                                            saving_acct.set(true);
+                                            drip_error.set(None);
+                                            spawn(async move {
+                                                if let Err(e) = set_account_drip_enabled(acct, enabled).await {
+                                                    drip_error.set(Some(format!("Could not update account DRIP: {e}")));
+                                                }
+                                                pos_res.restart();
+                                                saving_acct.set(false);
+                                            });
+                                        },
+                                    }
+                                    " Account DRIP (all holdings)"
+                                }
                             }
-                        }
-                        tbody {
-                            for p in account_rows {
-                                PositionRow { key: "{p.id}", position: p.clone(), positions }
+                            table { class: "positions-table",
+                                thead {
+                                    tr {
+                                        th { "Ticker" }
+                                        th { "Type" }
+                                        th { "Shares" }
+                                        th { "Cost basis" }
+                                        th { "DRIP" }
+                                    }
+                                }
+                                tbody {
+                                    for p in account_rows {
+                                        PositionRow { key: "{p.id}", position: p.clone(), positions }
+                                    }
+                                }
                             }
                         }
                     }
@@ -564,42 +604,137 @@ fn UploadAccountForm(positions: Resource<Result<Vec<PositionDto>, ServerFnError>
     let mut submitting = use_signal(|| false);
     let mut message = use_signal(|| None::<Result<String, String>>);
 
+    let on_scan_folder = move |_| {
+        if *submitting.read() {
+            return;
+        }
+        submitting.set(true);
+        message.set(Some(Ok("Scanning portfolio CSV folder…".to_owned())));
+        let mut pos_res = positions;
+        spawn(async move {
+            match scan_portfolio_csv_folder().await {
+                Ok(r) => {
+                    let accts = if r.accounts_updated.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        r.accounts_updated.join(", ")
+                    };
+                    let mut msg = format!(
+                        "Scanned {}: {} file(s), updated accounts [{}] ({} total holdings).",
+                        r.folder, r.files_processed, accts, r.total_positions
+                    );
+                    if !r.errors.is_empty() {
+                        msg.push_str(&format!(" Errors: {}", r.errors.join(" | ")));
+                        message.set(Some(Err(msg)));
+                    } else {
+                        message.set(Some(Ok(msg)));
+                    }
+                    pos_res.restart();
+                }
+                Err(e) => message.set(Some(Err(format!("Folder scan failed: {e}")))),
+            }
+            submitting.set(false);
+        });
+    };
+
     let on_submit = move |_| {
         if *submitting.read() {
             return;
         }
         let label = account_label.read().trim().to_owned();
-        if label.is_empty() {
+        let acct_ty = account_type.read().clone();
+        let raw_paste = paste.read().clone();
+        let groups = parse_brokerage_csv(&raw_paste, &label, &acct_ty);
+        if groups.is_empty() {
+            let parsed = parse_upload_text(&raw_paste);
+            if parsed.is_empty() {
+                message.set(Some(Err(
+                    "No valid holdings found. Paste a brokerage CSV or `TICKER, SHARES[, COST_BASIS]` lines."
+                        .to_owned(),
+                )));
+                return;
+            }
+            if label.is_empty() {
+                message.set(Some(Err(
+                    "Enter an account label (or paste a brokerage CSV with an Account Name column)."
+                        .to_owned(),
+                )));
+                return;
+            }
+            let payload = AccountUploadDto {
+                account_label: label,
+                account_type: acct_ty,
+                positions: parsed,
+            };
+            submitting.set(true);
+            let mut pos_res = positions;
+            spawn(async move {
+                match upload_account_positions(payload).await {
+                    Ok(rows) => {
+                        message.set(Some(Ok(format!(
+                            "Uploaded — {} holding(s) now in the portfolio.",
+                            rows.len()
+                        ))));
+                        pos_res.restart();
+                    }
+                    Err(e) => message.set(Some(Err(e.to_string()))),
+                }
+                submitting.set(false);
+            });
+            return;
+        }
+        if groups.iter().any(|g| g.account_label.trim().is_empty()) {
             message.set(Some(Err("Enter an account label first.".to_owned())));
             return;
         }
-        let parsed = parse_upload_text(&paste.read());
-        let payload = AccountUploadDto {
-            account_label: label,
-            account_type: account_type.read().clone(),
-            positions: parsed,
-        };
         submitting.set(true);
+        let mut pos_res = positions;
         spawn(async move {
-            match upload_account_positions(payload).await {
-                Ok(rows) => {
-                    message.set(Some(Ok(format!(
-                        "Uploaded — {} holding(s) now in the portfolio.",
-                        rows.len()
-                    ))));
-                    positions.restart();
+            let mut updated_accounts = Vec::new();
+            let mut last_total = 0usize;
+            for g in groups {
+                let payload = AccountUploadDto {
+                    account_label: g.account_label.clone(),
+                    account_type: g.account_type,
+                    positions: g.positions,
+                };
+                match upload_account_positions(payload).await {
+                    Ok(rows) => {
+                        last_total = rows.len();
+                        updated_accounts.push(g.account_label);
+                    }
+                    Err(e) => {
+                        message.set(Some(Err(format!("{}: {e}", g.account_label))));
+                        submitting.set(false);
+                        return;
+                    }
                 }
-                Err(e) => message.set(Some(Err(e.to_string()))),
             }
+            message.set(Some(Ok(format!(
+                "Uploaded [{}] — {last_total} holding(s) now in the portfolio.",
+                updated_accounts.join(", ")
+            ))));
+            pos_res.restart();
             submitting.set(false);
         });
     };
 
     rsx! {
         div { class: "upload-account-form",
+            div { class: "pull-bar",
+                button {
+                    class: "pull-btn",
+                    disabled: *submitting.read(),
+                    onclick: on_scan_folder,
+                    "Scan Portfolio CSV Folder"
+                }
+                span { class: "pull-status",
+                    "Drop brokerage CSVs (Fidelity/Vanguard/Schwab) into ./imports/portfolio/ and click Scan."
+                }
+            }
             p { class: "upload-help",
-                "Paste one holding per line as " code { "TICKER, SHARES" }
-                " (optional third column for cost basis). The upload replaces the chosen account's holdings only; DRIP toggles on surviving positions are kept."
+                "Or paste a raw brokerage CSV (or simple " code { "TICKER, SHARES[, COST_BASIS]" }
+                " lines). Each account reconciles independently; existing DRIP toggles are preserved."
             }
             div { class: "upload-controls",
                 label { r#for: "upload-account-label", "Account: " }

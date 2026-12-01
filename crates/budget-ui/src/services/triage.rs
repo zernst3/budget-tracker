@@ -30,6 +30,28 @@ use budget_domain::Money;
 // DTOs (WASM-clean — compile on both targets)
 // ---------------------------------------------------------------------------
 
+/// The outcome of scanning the local bank/card CSV drop-folder
+/// (`CSV_IMPORT_DIR`, default `./imports/bank/`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvScanResultDto {
+    /// Directory scanned for bank/credit-card CSV files.
+    pub folder: String,
+    /// Number of CSV files successfully imported and archived (scrubbed).
+    pub files_processed: u32,
+    /// New settled transactions written into the triage inbox.
+    pub imported: u32,
+    /// Rows skipped because an identical CSV dedup key already existed.
+    pub skipped_duplicates: u32,
+    /// Rows skipped because their date preceded `tracking_start_date`.
+    pub skipped_before_cutover: u32,
+    /// Rows skipped because their status column marked them `Pending`.
+    pub skipped_pending: u32,
+    /// Total rows now awaiting triage in `/pending`.
+    pub pending_inbox_size: u32,
+    /// Any per-file errors encountered during the scan.
+    pub errors: Vec<String>,
+}
+
 /// The outcome of a manual Pull (`SPEC §6`/§7): how many rows the cursor sync
 /// added / modified / removed, plus the resulting inbox size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +234,150 @@ pub async fn pull() -> Result<PullResultDto, dioxus::prelude::ServerFnError> {
         modified: u32::try_from(summary.modified).unwrap_or(u32::MAX),
         removed: u32::try_from(summary.removed).unwrap_or(u32::MAX),
         pending_inbox_size: u32::try_from(inbox.len()).unwrap_or(u32::MAX),
+    })
+}
+
+/// Scan the local bank/credit-card CSV drop-folder (`CSV_IMPORT_DIR`, default
+/// `./imports/bank/`), deduplicate against existing transactions, skip rows
+/// before `tracking_start_date` (`BUDGET-CUTOVER-1`) or marked `Pending`
+/// (`BUDGET-STATUS-DRIVES-INCLUSION-1`), archive processed files into
+/// `<folder>/processed/`, and return the summary (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// `ServerFnError` (HTTP 401) without a valid session; HTTP 500 on I/O or
+/// persistence failures.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn scan_bank_csv_folder() -> Result<CsvScanResultDto, dioxus::prelude::ServerFnError> {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use budget_app_services::CsvImportService;
+
+    use crate::server_state::{AppState, MonthViewState, TriageState};
+    use crate::services::gate::require_authed_user;
+
+    use dioxus::fullstack::FullstackContext;
+    use dioxus::fullstack::axum::Extension;
+
+    let user = require_authed_user().await?;
+    let Extension(app) = FullstackContext::extract::<Extension<AppState>, _>()
+        .await
+        .map_err(|_| dioxus::prelude::ServerFnError::ServerError {
+            message: "app state unavailable (wiring fault)".to_owned(),
+            code: 500,
+            details: None,
+        })?;
+    let month_view = MonthViewState::extract().await?;
+    let triage = TriageState::extract().await?;
+
+    let folder_str =
+        std::env::var("CSV_IMPORT_DIR").unwrap_or_else(|_| "./imports/bank".to_owned());
+    let dir = PathBuf::from(&folder_str);
+    std::fs::create_dir_all(&dir).map_err(|e| dioxus::prelude::ServerFnError::ServerError {
+        message: format!("could not create CSV import folder '{folder_str}': {e}"),
+        code: 500,
+        details: None,
+    })?;
+
+    let mut csv_files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| dioxus::prelude::ServerFnError::ServerError {
+            message: format!("could not read CSV import folder '{folder_str}': {e}"),
+            code: 500,
+            details: None,
+        })?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+        })
+        .collect();
+    csv_files.sort();
+
+    let importer = CsvImportService::new(
+        Arc::clone(&app.users),
+        Arc::clone(&month_view.months),
+        Arc::clone(&month_view.transactions),
+        Arc::clone(&month_view.lifecycle),
+    );
+
+    let processed_dir = dir.join("processed");
+    let mut files_processed: usize = 0;
+    let mut imported: usize = 0;
+    let mut skipped_duplicates: usize = 0;
+    let mut skipped_before_cutover: usize = 0;
+    let mut skipped_pending: usize = 0;
+    let mut errors = Vec::new();
+
+    for (file_idx, path) in csv_files.into_iter().enumerate() {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: read error ({e})", path.display()));
+                continue;
+            }
+        };
+
+        // Use a stable tag ("bank") rather than raw date-stamped filenames so
+        // overlapping exports (`Chase_Jan15.csv`, `Chase_Jan22.csv`) deduplicate
+        // reliably and raw filenames never affect hashing.
+        match importer.import_csv_text(user.id(), "bank", &text).await {
+            Ok(summary) => {
+                let total_seen = summary.imported
+                    + summary.skipped_duplicates
+                    + summary.skipped_before_cutover
+                    + summary.skipped_pending;
+                if total_seen == 0 {
+                    errors.push(format!(
+                        "{}: no recognizable bank CSV rows found (file left in folder)",
+                        path.display()
+                    ));
+                    continue;
+                }
+                imported += summary.imported;
+                skipped_duplicates += summary.skipped_duplicates;
+                skipped_before_cutover += summary.skipped_before_cutover;
+                skipped_pending += summary.skipped_pending;
+
+                if let Err(e) = std::fs::create_dir_all(&processed_dir) {
+                    errors.push(format!("create processed dir failed: {e}"));
+                    continue;
+                }
+                // Archive with a sanitized filename (never carry bank filenames
+                // containing card/account digits into processed/).
+                let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+                let dest = processed_dir.join(format!("{ts}_bank_{file_idx}.csv"));
+                let scrubbed = budget_app_services::sanitize_csv_for_archive(&text);
+                if let Err(e) =
+                    std::fs::write(&dest, scrubbed).and_then(|()| std::fs::remove_file(&path))
+                {
+                    errors.push(format!("{}: archive failed ({e})", path.display()));
+                } else {
+                    files_processed += 1;
+                }
+            }
+            Err(e) => errors.push(format!("{}: import error ({e})", path.display())),
+        }
+    }
+
+    let inbox = triage
+        .triage
+        .pending_inbox(user.id())
+        .await
+        .map_err(|e| domain_error(&e))?;
+
+    Ok(CsvScanResultDto {
+        folder: folder_str,
+        files_processed: u32::try_from(files_processed).unwrap_or(u32::MAX),
+        imported: u32::try_from(imported).unwrap_or(u32::MAX),
+        skipped_duplicates: u32::try_from(skipped_duplicates).unwrap_or(u32::MAX),
+        skipped_before_cutover: u32::try_from(skipped_before_cutover).unwrap_or(u32::MAX),
+        skipped_pending: u32::try_from(skipped_pending).unwrap_or(u32::MAX),
+        pending_inbox_size: u32::try_from(inbox.len()).unwrap_or(u32::MAX),
+        errors,
     })
 }
 
