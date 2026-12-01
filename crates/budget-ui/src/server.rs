@@ -46,11 +46,7 @@ use crate::server_state::{AppState, MonthViewState, PortfolioState, TriageState}
 /// Build an `image/png` response from compiled-in icon bytes (the PWA icons /
 /// favicon / install screenshot, served as static routes).
 fn png(bytes: &'static [u8]) -> axum::response::Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "image/png")],
-        bytes,
-    )
-        .into_response()
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes).into_response()
 }
 
 /// Build the fully wired Axum router for the budget fullstack app.
@@ -107,6 +103,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let uow_db = connect()
         .await
         .context("connecting to the database (uow)")?;
+    let paycheck_config_db = connect()
+        .await
+        .context("connecting to the database (paycheck config)")?;
 
     // Connections for the BACKEND-3 Pull / Pending / triage server functions. Each
     // repository + unit-of-work gets its own pool handle (the SeaORM `mock`-feature
@@ -200,9 +199,54 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let state = AppState::from_connections(db, credentials_db)
         .map_err(|e| anyhow::anyhow!("building the webauthn engine: {e}"))?;
 
+    // Resolve the single provisioned user once from `BUDGET_USER_EMAIL` (SPEC §9)
+    // so both `MonthViewState` (real `ConfigDrivenIncomeExpectation`, DRIFT
+    // MUST-FIX #1) and `PortfolioState` bind cleanly to it.
+    let single_user = match std::env::var("BUDGET_USER_EMAIL") {
+        Ok(email) if !email.trim().is_empty() => {
+            match state.users.find_by_email(email.trim()).await {
+                Ok(Some(user)) => Some(user),
+                Ok(None) => {
+                    tracing::warn!(
+                        "BUDGET_USER_EMAIL set but no matching user found (provision the user first)"
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("BUDGET_USER_EMAIL user lookup failed: {e}");
+                    None
+                }
+            }
+        }
+        _ => {
+            tracing::info!(
+                "BUDGET_USER_EMAIL not set: portfolio routes stay unmounted and month income \
+                 expectation falls back to UnwiredIncomeStub"
+            );
+            None
+        }
+    };
+
+    // Load the user's real `ConfigDrivenIncomeExpectation` from `paycheck_config`
+    // (DRIFT_REPORT MUST-FIX #1), falling back safely to `UnwiredIncomeStub` if
+    // no user or paycheck_config exists yet.
+    let paycheck_repo =
+        budget_infrastructure::PostgresPaycheckConfigRepository::new(paycheck_config_db);
+    let income_expectation = crate::server_state::resolve_income_expectation(
+        single_user.as_ref().map(|u| u.id),
+        &paycheck_repo,
+    )
+    .await;
+
     // Month-view state: repos + lifecycle service for the B4 server functions.
-    let month_view_state =
-        MonthViewState::from_connections(months_db, budgets_db, txns_db, funds_db, uow_db);
+    let month_view_state = MonthViewState::from_connections_with_income(
+        months_db,
+        budgets_db,
+        txns_db,
+        funds_db,
+        uow_db,
+        income_expectation,
+    );
 
     // Triage state: the Pull (Plaid sync) + Pending-inbox + atomic-triage services
     // for the BACKEND-3 server functions. Plaid is wired only when the credentials +
@@ -222,56 +266,26 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     )
     .map_err(|e| anyhow::anyhow!("building the triage/plaid state: {e}"))?;
 
-    // AI Portfolio Insights state (positions / cash / review). The cash-balance
-    // adapter is bound to the single app user (SPEC §9); the user is provisioned
-    // out-of-band, so resolve its id at startup from the `BUDGET_USER_EMAIL`
-    // config. If that is unset or the user does not exist yet, the portfolio
-    // Extension is NOT mounted (the portfolio routes then return the standard
-    // "state unavailable" 500, mirroring the Plaid-optional posture) — no other
-    // route is affected. The advisor / market / vault selection inside
-    // `from_connections` is driven by `AI_MODE` (mock vs real Gemini), mirroring
-    // `PLAID_MODE`.
-    let portfolio_state = match std::env::var("BUDGET_USER_EMAIL") {
-        Ok(email) if !email.trim().is_empty() => {
-            match state.users.find_by_email(email.trim()).await {
-                Ok(Some(user)) => match PortfolioState::from_connections(
-                    portfolio_positions_db,
-                    portfolio_balances_db,
-                    portfolio_review_runs_db,
-                    portfolio_review_uow_db,
-                    portfolio_dividend_cache_db,
-                    portfolio_drip_applications_db,
-                    user.id,
-                ) {
-                    Ok(ps) => Some(ps),
-                    Err(e) => {
-                        tracing::warn!(
-                            "AI Portfolio Insights not wired (AI real-path \
-                             prerequisites missing): {e}"
-                        );
-                        None
-                    }
-                },
-                Ok(None) => {
-                    tracing::warn!(
-                        "AI Portfolio Insights not wired: BUDGET_USER_EMAIL set but no \
-                         matching user (provision the user first)"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!("AI Portfolio Insights not wired (user lookup failed): {e}");
-                    None
-                }
+    // AI Portfolio Insights state (positions / cash / review). The advisor /
+    // market / vault selection inside `from_connections` is driven by `AI_MODE`
+    // (`mock` | `local` | default Azure Key Vault).
+    let portfolio_state = match single_user {
+        Some(user) => match PortfolioState::from_connections(
+            portfolio_positions_db,
+            portfolio_balances_db,
+            portfolio_review_runs_db,
+            portfolio_review_uow_db,
+            portfolio_dividend_cache_db,
+            portfolio_drip_applications_db,
+            user.id,
+        ) {
+            Ok(ps) => Some(ps),
+            Err(e) => {
+                tracing::warn!("AI Portfolio Insights not wired (AI prerequisites missing): {e}");
+                None
             }
-        }
-        _ => {
-            tracing::info!(
-                "AI Portfolio Insights not wired: set BUDGET_USER_EMAIL to the \
-                 provisioned single-user email to enable the portfolio routes"
-            );
-            None
-        }
+        },
+        None => None,
     };
 
     // Build the Axum router: SSR + static client bundle + server-function

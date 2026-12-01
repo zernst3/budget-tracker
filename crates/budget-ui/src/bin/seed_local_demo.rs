@@ -499,6 +499,7 @@ async fn persist_all(database_url: &str, data: &DemoData) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
     let database_url = env::var("DATABASE_URL")
         .context("DATABASE_URL must be set (the local Postgres connection string)")?;
     let email =

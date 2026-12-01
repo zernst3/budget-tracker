@@ -10,12 +10,12 @@
         "role": "model"
       },
       "finishReason": "STOP",
-      "index": 0,
-      "usageMetadata": {
-        "promptTokenCount": 742,
-        "candidatesTokenCount": 118,
-        "totalTokenCount": 860
-      }
+      "index": 0
     }
-  ]
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 742,
+    "candidatesTokenCount": 118,
+    "totalTokenCount": 860
+  }
 }

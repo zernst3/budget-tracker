@@ -9,9 +9,12 @@
 *.tfvars
 crash.log
 
-# Env / secrets
+# Env / secrets / local backups
 .env
 .env.*
+!.env.example
+/backups/
+*.dump
 
 # OS
 .DS_Store

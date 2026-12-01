@@ -672,10 +672,15 @@ fn DayDetail(
     let id_map = use_signal(|| id_map);
     // Category NAME -> id, for resolving the Select editor's committed name.
     let name_to_id = use_signal(|| name_to_id);
+    // Surfaced inline when a server edit fails and the optimistic update reverts
+    // (DRIFT_REPORT SHOULD-FIX #3, ARCH-STRUCTURED-ERRORS-1).
+    let mut edit_error: Signal<Option<String>> = use_signal(|| None);
 
     let on_commit: EventHandler<CommittedEdit<TxnRow>> =
         EventHandler::new(move |edit: CommittedEdit<TxnRow>| {
-            // Resolve the current row + the server id.
+            // Resolve the current row + the server id. Missing row or missing
+            // id_map entry returns early instead of sending an empty UUID
+            // (DRIFT_REPORT SHOULD-FIX #4).
             let current = table
                 .signal()
                 .read()
@@ -683,50 +688,160 @@ fn DayDetail(
                 .iter()
                 .find(|(id, _)| *id == edit.row_id)
                 .map(|(_, r)| r.clone());
-            let Some(mut row) = current else {
+            let Some(prev_row) = current else {
                 return;
             };
-            let txn_id = id_map.read().get(&edit.row_id).cloned().unwrap_or_default();
-
-            // Apply the edit locally (optimistic) per column, then persist.
-            // (cheat-sheet §3: match edit.column_id, mutate, update_row.)
-            let mut req = InlineEditRequest {
-                transaction_id: txn_id,
-                category_id: None,
-                comment: None,
+            let Some(txn_id) = id_map.read().get(&edit.row_id).cloned() else {
+                return;
             };
-            match edit.column_id {
-                ColumnId("category") => {
-                    // The Select editor commits a category NAME; resolve it to the
-                    // category id the server fn expects. An unknown name (should
-                    // not happen — options come from the same summary) is dropped
-                    // rather than sent as a non-id.
-                    let Some(cat_id) = name_to_id.read().get(&edit.value).cloned() else {
-                        return;
-                    };
-                    row.category.clone_from(&edit.value);
-                    req.category_id = Some(cat_id);
-                }
-                ColumnId("comment") => {
-                    row.comment.clone_from(&edit.value);
-                    req.comment = Some(edit.value.clone());
-                }
-                _ => return,
-            }
-            table.update_row(edit.row_id, row);
+            let Some((next_row, req)) = plan_inline_edit(
+                &prev_row,
+                &txn_id,
+                edit.column_id.0,
+                &edit.value,
+                &name_to_id.read(),
+            ) else {
+                return;
+            };
 
+            edit_error.set(None);
+            table.update_row(edit.row_id, next_row);
+
+            let row_id = edit.row_id;
+            let edited_col = edit.column_id.0;
             spawn(async move {
-                let _ = update_transaction_inline(req).await;
+                if let Err(err) = update_transaction_inline(req).await {
+                    // Revert ONLY the column that failed on the current row so
+                    // an in-flight edit to another column is not clobbered.
+                    let latest = table
+                        .signal()
+                        .read()
+                        .rows
+                        .iter()
+                        .find(|(id, _)| *id == row_id)
+                        .map(|(_, r)| r.clone());
+                    if let Some(mut reverted) = latest {
+                        match edited_col {
+                            "category" => reverted.category = prev_row.category,
+                            "comment" => reverted.comment = prev_row.comment,
+                            _ => {}
+                        }
+                        table.update_row(row_id, reverted);
+                    }
+                    edit_error.set(Some(format!("Could not save edit: {err}")));
+                }
             });
         });
 
     rsx! {
         div { class: "day-detail",
+            if let Some(msg) = edit_error.read().clone() {
+                div { class: "banner--warn inline-error", role: "alert",
+                    span { "{msg}" }
+                    button {
+                        class: "btn--ghost",
+                        onclick: move |_| edit_error.set(None),
+                        "Dismiss"
+                    }
+                }
+            }
             Table {
                 handle: table,
                 inline: true,
                 on_commit_edit: on_commit,
             }
         }
+    }
+}
+
+/// Pure inline-edit planner extracted for regression testing
+/// (`DRIFT_REPORT` SHOULD-FIX #3/#4, `PROC-REGRESSION-TEST-1`).
+///
+/// Rejects an empty `txn_id`, an unknown column, or an unknown category name
+/// so malformed requests never leave the client.
+fn plan_inline_edit(
+    prev_row: &TxnRow,
+    txn_id: &str,
+    column_id: &str,
+    new_value: &str,
+    name_to_id: &HashMap<String, String>,
+) -> Option<(TxnRow, InlineEditRequest)> {
+    if txn_id.trim().is_empty() {
+        return None;
+    }
+    let mut next_row = prev_row.clone();
+    let mut req = InlineEditRequest {
+        transaction_id: txn_id.to_owned(),
+        category_id: None,
+        comment: None,
+    };
+    match column_id {
+        "category" => {
+            let cat_id = name_to_id.get(new_value)?.clone();
+            next_row.category = new_value.to_owned();
+            req.category_id = Some(cat_id);
+        }
+        "comment" => {
+            next_row.comment = new_value.to_owned();
+            req.comment = Some(new_value.to_owned());
+        }
+        _ => return None,
+    }
+    Some((next_row, req))
+}
+
+#[cfg(test)]
+mod inline_edit_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn sample_row() -> TxnRow {
+        TxnRow {
+            txn_id: "txn-1".to_owned(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+            description: "Trader Joe's".to_owned(),
+            category: "Groceries".to_owned(),
+            comment: "weekly run".to_owned(),
+            amount_f64: -45.50,
+            is_transfer: false,
+        }
+    }
+
+    #[test]
+    fn rejects_empty_transaction_id() {
+        let mut cats = HashMap::new();
+        cats.insert("Dining".to_owned(), "cat-2".to_owned());
+        assert!(plan_inline_edit(&sample_row(), "", "category", "Dining", &cats).is_none());
+        assert!(plan_inline_edit(&sample_row(), "   ", "comment", "updated", &cats).is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_category_and_unknown_column() {
+        let mut cats = HashMap::new();
+        cats.insert("Dining".to_owned(), "cat-2".to_owned());
+        assert!(
+            plan_inline_edit(&sample_row(), "txn-1", "category", "Nonexistent", &cats).is_none()
+        );
+        assert!(plan_inline_edit(&sample_row(), "txn-1", "amount", "0", &cats).is_none());
+    }
+
+    #[test]
+    fn plans_valid_category_and_comment_edits_preserving_prev_for_rollback() {
+        let mut cats = HashMap::new();
+        cats.insert("Dining".to_owned(), "cat-2".to_owned());
+        let prev = sample_row();
+
+        let (next, req) = plan_inline_edit(&prev, "txn-1", "category", "Dining", &cats).unwrap();
+        assert_eq!(prev.category, "Groceries");
+        assert_eq!(next.category, "Dining");
+        assert_eq!(req.transaction_id, "txn-1");
+        assert_eq!(req.category_id.as_deref(), Some("cat-2"));
+        assert!(req.comment.is_none());
+
+        let (next_c, req_c) = plan_inline_edit(&prev, "txn-1", "comment", "lunch", &cats).unwrap();
+        assert_eq!(next_c.comment, "lunch");
+        assert_eq!(req_c.comment.as_deref(), Some("lunch"));
+        assert!(req_c.category_id.is_none());
     }
 }

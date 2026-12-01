@@ -190,18 +190,15 @@ impl MonthViewState {
     /// dedicated connection (required to open write transactions for
     /// `ensure_current_month`).
     ///
-    /// The `income` expectation is the UNWIRED placeholder
-    /// (`UnwiredIncomeStub`) until real income wiring (B4) lands. This seam is
-    /// **UNSAFE once an actual income row exists**: the `D5` rollover formula
-    /// `net = (actual_income - expected_income) + expense_remaining` would, with a
-    /// zero expectation, roll a month forward inflated by the full income amount
-    /// (`BUDGET-ROLLOVER-INTEGRITY-1`). It is correct *today* only because no
-    /// production path writes an income row yet; `UnwiredIncomeStub` reports
-    /// itself untrustworthy so `MonthLifecycleService::prior_month_net` FAILS LOUD
-    /// (`DomainError::UntrustworthyIncomeRollover`, `SPIRIT-ROBUSTNESS-1`) rather
-    /// than commit a wrong rollover if that assumption is ever violated. The
-    /// prerequisite before income rows are trustworthy is wiring real
-    /// `ConfigDrivenIncomeExpectation` (B4) from the persisted `paycheck_config`.
+    /// Build `MonthViewState` from already-assembled domain ports.
+    ///
+    /// At startup `server.rs` resolves the single user's `paycheck_config` via
+    /// [`resolve_income_expectation`] into a real
+    /// [`ConfigDrivenIncomeExpectation`](budget_app_services::ConfigDrivenIncomeExpectation)
+    /// (`DRIFT_REPORT` MUST-FIX #1), falling back to
+    /// [`UnwiredIncomeStub`](budget_app_services::UnwiredIncomeStub) only when
+    /// no user or `paycheck_config` exists yet (so any unexpected budgeted-income
+    /// rollover fails loud rather than silently inflating).
     pub fn new(
         months: Arc<dyn MonthRepository>,
         budgets: Arc<dyn BudgetRepository>,
@@ -218,9 +215,12 @@ impl MonthViewState {
         }
     }
 
-    /// Wire from five independent `DatabaseConnection` handles.
+    /// Wire from five independent `DatabaseConnection` handles with the
+    /// fail-loud [`UnwiredIncomeStub`].
     ///
-    /// Called from `budget-server/main.rs` after `run_pending_migrations`.
+    /// Prefer [`Self::from_connections_with_income`] whenever a real
+    /// [`ConfigDrivenIncomeExpectation`](budget_app_services::ConfigDrivenIncomeExpectation)
+    /// can be loaded at startup.
     #[must_use]
     pub fn from_connections(
         months_db: DatabaseConnection,
@@ -229,7 +229,33 @@ impl MonthViewState {
         funds_db: DatabaseConnection,
         uow_db: DatabaseConnection,
     ) -> Self {
-        use budget_app_services::{IncomeExpectation, MonthLifecycleService, UnwiredIncomeStub};
+        use budget_app_services::{IncomeExpectation, UnwiredIncomeStub};
+
+        let income: Arc<dyn IncomeExpectation> = Arc::new(UnwiredIncomeStub::new());
+        Self::from_connections_with_income(
+            months_db,
+            budgets_db,
+            transactions_db,
+            funds_db,
+            uow_db,
+            income,
+        )
+    }
+
+    /// Wire from five independent `DatabaseConnection` handles plus an explicit
+    /// [`IncomeExpectation`](budget_app_services::IncomeExpectation) (typically
+    /// [`ConfigDrivenIncomeExpectation`](budget_app_services::ConfigDrivenIncomeExpectation)
+    /// loaded from `paycheck_config`, resolving `DRIFT_REPORT` MUST-FIX #1).
+    #[must_use]
+    pub fn from_connections_with_income(
+        months_db: DatabaseConnection,
+        budgets_db: DatabaseConnection,
+        transactions_db: DatabaseConnection,
+        funds_db: DatabaseConnection,
+        uow_db: DatabaseConnection,
+        income: Arc<dyn budget_app_services::IncomeExpectation>,
+    ) -> Self {
+        use budget_app_services::MonthLifecycleService;
         use budget_domain::repositories::FundRepository;
         use budget_domain::uow::UowProvider;
         use budget_infrastructure::{PostgresFundRepository, SeaOrmUowProvider};
@@ -240,11 +266,6 @@ impl MonthViewState {
         let transactions: Arc<dyn TransactionRepository> =
             Arc::new(PostgresTransactionRepository::new(transactions_db));
         let funds: Arc<dyn FundRepository> = Arc::new(PostgresFundRepository::new(funds_db));
-
-        // Unwired income seam for B4/ledger (read-only view, see doc above). This
-        // placeholder reports itself untrustworthy so a committed rollover can
-        // never silently inflate by an un-subtracted income amount.
-        let income: Arc<dyn IncomeExpectation> = Arc::new(UnwiredIncomeStub::new());
 
         let uow: Arc<dyn UowProvider> = Arc::new(SeaOrmUowProvider::new(uow_db));
 
@@ -697,8 +718,8 @@ impl PortfolioState {
         };
         use budget_domain::uow::UowProvider;
         use budget_infrastructure::{
-            AzureKeyVault, ChainDividendSource, ChainMarketDataProvider, FinnhubMarketData,
-            InMemorySecretVault, ManualCashBalanceSource, ManualDividendSource,
+            AzureKeyVault, ChainDividendSource, ChainMarketDataProvider, EnvSecretVault,
+            FinnhubMarketData, InMemorySecretVault, ManualCashBalanceSource, ManualDividendSource,
             ManualPositionSource, ManualPriceSource, MockDividendSource, MockMarketDataProvider,
             PostgresDividendEventCache, PostgresDripApplicationRepository,
             PostgresReviewRunRepository, SeaOrmUowProvider, StooqMarketData, TiingoDividendSource,
@@ -713,63 +734,91 @@ impl PortfolioState {
             Arc::new(PostgresReviewRunRepository::new(review_runs_db));
         let uow: Arc<dyn UowProvider> = Arc::new(SeaOrmUowProvider::new(review_uow_db));
 
-        // Select market provider + advisor mode + dividend source by AI_MODE (the
-        // mock is reached ONLY by the exact `AI_MODE=mock` opt-in).
-        let mock_mode = std::env::var("AI_MODE").as_deref() == Ok("mock");
+        // Select market provider + advisor mode + dividend source by AI_MODE:
+        // - `mock`  -> offline mock advisor/market/dividends (no network, no keys).
+        // - `local` -> real Gemini + market/dividend chains backed by `EnvSecretVault`
+        //              (`.env` / process env, zero Azure cost; local dev only,
+        //              never production; Plaid secrets mechanically forbidden).
+        // - unset   -> production path backed by `AzureKeyVault` (`KEY_VAULT_URL`).
+        let mode = parse_ai_mode(std::env::var("AI_MODE").ok().as_deref())?;
         let (market, advisor_mode, dividends): (
             Arc<dyn MarketDataProvider>,
             PortfolioAdvisorMode,
             Arc<dyn DividendSource>,
-        ) = if mock_mode {
-            tracing::warn!(
-                "AI_MODE=mock — using the LOCAL MockInvestmentAdvisor + \
-                 MockMarketDataProvider + MockDividendSource + in-memory secret store \
-                 (NO real Gemini / market feed / dividend feed / Key Vault). This is a \
-                 local-testing path; it must NEVER be set in production."
-            );
-            let _mock_vault: Arc<dyn SecretVault> = Arc::new(InMemorySecretVault::new());
-            (
-                Arc::new(MockMarketDataProvider::new()),
-                PortfolioAdvisorMode::Mock,
-                Arc::new(MockDividendSource::new()),
-            )
-        } else {
-            // Real path. Require KEY_VAULT_URL (the Gemini + Finnhub keys live
-            // there) AND a non-empty model allow-list, else Err -> 503.
-            let vault_url = std::env::var("KEY_VAULT_URL").map_err(|_| {
-                "AI real path: KEY_VAULT_URL is required (the Gemini/Finnhub API \
-                 keys are vault secrets); refusing to fall back to the mock"
-                    .to_owned()
-            })?;
-            if crate::services::portfolio_review::allowed_model_ids().is_empty() {
-                return Err("AI real path: GEMINI_MODEL_IDS resolved to an empty \
-                            allow-list"
-                    .to_owned());
+        ) = match mode {
+            SelectedAiMode::Mock => {
+                tracing::warn!(
+                    "AI_MODE=mock — using the LOCAL MockInvestmentAdvisor + \
+                     MockMarketDataProvider + MockDividendSource + in-memory secret store \
+                     (NO real Gemini / market feed / dividend feed / Key Vault). This is a \
+                     local-testing path; it must NEVER be set in production."
+                );
+                let _mock_vault: Arc<dyn SecretVault> = Arc::new(InMemorySecretVault::new());
+                (
+                    Arc::new(MockMarketDataProvider::new()),
+                    PortfolioAdvisorMode::Mock,
+                    Arc::new(MockDividendSource::new()),
+                )
             }
-            let vault: Arc<dyn SecretVault> =
-                Arc::new(AzureKeyVault::new(&vault_url).map_err(|e| e.to_string())?);
+            SelectedAiMode::LocalEnv | SelectedAiMode::AzureVault => {
+                if crate::services::portfolio_review::allowed_model_ids().is_empty() {
+                    return Err("AI real path: GEMINI_MODEL_IDS resolved to an empty \
+                                allow-list"
+                        .to_owned());
+                }
+                let vault: Arc<dyn SecretVault> = match mode {
+                    SelectedAiMode::LocalEnv => {
+                        let has_key = std::env::var("GEMINI_API_KEY")
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false);
+                        if !has_key {
+                            return Err(
+                                "AI_MODE=local requires GEMINI_API_KEY to be set in .env or \
+                                 the shell environment"
+                                    .to_owned(),
+                            );
+                        }
+                        tracing::warn!(
+                            "AI_MODE=local — reading Gemini/market API keys from local env \
+                             vars (EnvSecretVault, read-only, Plaid forbidden). This is a \
+                             local-only path; use Azure Key Vault in production."
+                        );
+                        Arc::new(EnvSecretVault::from_env())
+                    }
+                    SelectedAiMode::AzureVault => {
+                        let vault_url = std::env::var("KEY_VAULT_URL").map_err(|_| {
+                            "AI real path: KEY_VAULT_URL is required (the Gemini/Finnhub API \
+                             keys are vault secrets); set AI_MODE=local for local .env or \
+                             AI_MODE=mock for offline testing"
+                                .to_owned()
+                        })?;
+                        Arc::new(AzureKeyVault::new(&vault_url).map_err(|e| e.to_string())?)
+                    }
+                    SelectedAiMode::Mock => unreachable!(),
+                };
 
-            // The market-data fallback chain: Finnhub (key from vault) -> Stooq
-            // (keyless) -> manual -> None. Runs with NO key (Stooq + manual);
-            // the Finnhub key only upgrades to real-time quotes.
-            let finnhub: Arc<dyn MarketDataProvider> =
-                Arc::new(FinnhubMarketData::new(Arc::clone(&vault)));
-            let stooq: Arc<dyn MarketDataProvider> = Arc::new(StooqMarketData::new());
-            let manual: Arc<dyn MarketDataProvider> = Arc::new(ManualPriceSource::new());
-            let chain: Arc<dyn MarketDataProvider> =
-                Arc::new(ChainMarketDataProvider::new(vec![finnhub, stooq, manual]));
+                // The market-data fallback chain: Finnhub (key from vault) -> Stooq
+                // (keyless) -> manual -> None. Runs with NO key (Stooq + manual);
+                // the Finnhub key only upgrades to real-time quotes.
+                let finnhub: Arc<dyn MarketDataProvider> =
+                    Arc::new(FinnhubMarketData::new(Arc::clone(&vault)));
+                let stooq: Arc<dyn MarketDataProvider> = Arc::new(StooqMarketData::new());
+                let manual: Arc<dyn MarketDataProvider> = Arc::new(ManualPriceSource::new());
+                let chain: Arc<dyn MarketDataProvider> =
+                    Arc::new(ChainMarketDataProvider::new(vec![finnhub, stooq, manual]));
 
-            // The dividend fallback chain (§6/§7): Tiingo (key from the same vault)
-            // -> Yahoo (keyless) -> manual entry. Same resilience shape as the
-            // market chain; cached in `dividend_events`.
-            let tiingo: Arc<dyn DividendSource> =
-                Arc::new(TiingoDividendSource::new(Arc::clone(&vault)));
-            let yahoo: Arc<dyn DividendSource> = Arc::new(YahooDividendSource::new());
-            let manual_div: Arc<dyn DividendSource> = Arc::new(ManualDividendSource::new());
-            let div_chain: Arc<dyn DividendSource> =
-                Arc::new(ChainDividendSource::new(vec![tiingo, yahoo, manual_div]));
+                // The dividend fallback chain (§6/§7): Tiingo (key from the same vault)
+                // -> Yahoo (keyless) -> manual entry. Same resilience shape as the
+                // market chain; cached in `dividend_events`.
+                let tiingo: Arc<dyn DividendSource> =
+                    Arc::new(TiingoDividendSource::new(Arc::clone(&vault)));
+                let yahoo: Arc<dyn DividendSource> = Arc::new(YahooDividendSource::new());
+                let manual_div: Arc<dyn DividendSource> = Arc::new(ManualDividendSource::new());
+                let div_chain: Arc<dyn DividendSource> =
+                    Arc::new(ChainDividendSource::new(vec![tiingo, yahoo, manual_div]));
 
-            (chain, PortfolioAdvisorMode::Real { vault }, div_chain)
+                (chain, PortfolioAdvisorMode::Real { vault }, div_chain)
+            }
         };
 
         // The DRIP catch-up engine (P7.4): the dividend source + a cache repo + a
@@ -871,5 +920,134 @@ impl budget_app_services::PayDatePriceSource for MarketQuotePayDatePriceSource {
             budget_app_services::error::ServiceError::AdvisorTransport(e.to_string())
         })?;
         Ok(quote.map(|q| q.price))
+    }
+}
+
+/// Resolve the startup [`IncomeExpectation`](budget_app_services::IncomeExpectation)
+/// for the single provisioned user (`DRIFT_REPORT` MUST-FIX #1).
+///
+/// Loads [`ConfigDrivenIncomeExpectation`](budget_app_services::ConfigDrivenIncomeExpectation)
+/// from `paycheck_repo` when `user_id` is `Some` and a supported
+/// `paycheck_config` exists; otherwise logs a warning and falls back safely to
+/// [`UnwiredIncomeStub`](budget_app_services::UnwiredIncomeStub) (which fails
+/// loud on budgeted-income rollovers).
+pub async fn resolve_income_expectation(
+    user_id: Option<budget_domain::ids::UserId>,
+    paycheck_repo: &dyn budget_domain::repositories::PaycheckConfigRepository,
+) -> Arc<dyn budget_app_services::IncomeExpectation> {
+    let Some(uid) = user_id else {
+        return Arc::new(budget_app_services::UnwiredIncomeStub::new());
+    };
+    match budget_app_services::ConfigDrivenIncomeExpectation::load(paycheck_repo, uid).await {
+        Ok(exp) => Arc::new(exp),
+        Err(e) => {
+            tracing::warn!(
+                "ConfigDrivenIncomeExpectation not loaded ({e}); falling back to \
+                 UnwiredIncomeStub (budgeted-income rollovers will fail loud until \
+                 paycheck_config is seeded)"
+            );
+            Arc::new(budget_app_services::UnwiredIncomeStub::new())
+        }
+    }
+}
+
+/// Pure `AI_MODE` parser so local/mock/production routing is unit-tested
+/// without mutating process env (`ORCH-NEW-PATH-TESTS-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedAiMode {
+    Mock,
+    LocalEnv,
+    AzureVault,
+}
+
+fn parse_ai_mode(raw: Option<&str>) -> Result<SelectedAiMode, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("azure") => Ok(SelectedAiMode::AzureVault),
+        Some("mock") => Ok(SelectedAiMode::Mock),
+        Some("local") => Ok(SelectedAiMode::LocalEnv),
+        Some(other) => Err(format!(
+            "unsupported AI_MODE '{other}' (expected 'mock', 'local', or unset/azure)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use budget_domain::enums::{IncomeMode, PaycheckType, SurplusRouting};
+    use budget_domain::error::RepositoryError;
+    use budget_domain::ids::{PaycheckConfigId, UserId};
+    use budget_domain::money::Money;
+    use budget_domain::paycheck_config::PaycheckConfig;
+    use budget_domain::repositories::PaycheckConfigRepository;
+    use budget_domain::uow::UnitOfWork;
+
+    struct FakePaycheckRepo(Option<PaycheckConfig>);
+
+    #[async_trait::async_trait]
+    impl PaycheckConfigRepository for FakePaycheckRepo {
+        async fn find_for_user(
+            &self,
+            user_id: UserId,
+        ) -> Result<Option<PaycheckConfig>, RepositoryError> {
+            Ok(self.0.clone().filter(|c| c.user_id == user_id))
+        }
+
+        async fn save(
+            &self,
+            _config: &PaycheckConfig,
+            _uow: Option<&dyn UnitOfWork>,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_ai_mode_selects_mock_local_and_azure_strictly() {
+        assert_eq!(parse_ai_mode(None).unwrap(), SelectedAiMode::AzureVault);
+        assert_eq!(parse_ai_mode(Some("")).unwrap(), SelectedAiMode::AzureVault);
+        assert_eq!(
+            parse_ai_mode(Some("azure")).unwrap(),
+            SelectedAiMode::AzureVault
+        );
+        assert_eq!(parse_ai_mode(Some("mock")).unwrap(), SelectedAiMode::Mock);
+        assert_eq!(
+            parse_ai_mode(Some(" local ")).unwrap(),
+            SelectedAiMode::LocalEnv
+        );
+        assert!(parse_ai_mode(Some("unknown")).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_income_expectation_loads_config_or_falls_back_safely() {
+        let uid = UserId::generate();
+        let cfg = PaycheckConfig {
+            id: PaycheckConfigId::generate(),
+            user_id: uid,
+            paycheck_type: PaycheckType::Semimonthly,
+            income_mode: IncomeMode::PerPaycheck,
+            amount: Some(Money::from_minor(250_000)),
+            anchor_date: chrono::NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+            surplus_routing: SurplusRouting::ThisMonth,
+            smoothing_buffer: Money::ZERO,
+        };
+
+        // Present config -> trustworthy ConfigDrivenIncomeExpectation (2 x $2,500 = $5,000).
+        let loaded = resolve_income_expectation(Some(uid), &FakePaycheckRepo(Some(cfg))).await;
+        assert!(loaded.is_trustworthy());
+        assert_eq!(
+            loaded.expected_income(uid, 2026, 7),
+            Money::from_minor(500_000)
+        );
+
+        // Missing config -> safe fallback to untrustworthy UnwiredIncomeStub.
+        let missing = resolve_income_expectation(Some(uid), &FakePaycheckRepo(None)).await;
+        assert!(!missing.is_trustworthy());
+
+        // Missing user -> safe fallback to untrustworthy UnwiredIncomeStub.
+        let no_user = resolve_income_expectation(None, &FakePaycheckRepo(None)).await;
+        assert!(!no_user.is_trustworthy());
     }
 }

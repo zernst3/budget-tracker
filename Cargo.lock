@@ -641,6 +641,7 @@ dependencies = [
  "dioxus",
  "dioxus-cli-config",
  "dioxus-server",
+ "dotenvy",
  "getrandom 0.2.17",
  "http",
  "qrcode",

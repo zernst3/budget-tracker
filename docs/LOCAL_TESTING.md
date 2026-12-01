@@ -476,13 +476,31 @@ log in (Stage-1 Step 7), and open `http://localhost:8080/portfolio`.
     hallucinated path is covered by the `advisor_mock` integration test; the
     default local mock shows the happy path.)
 
-## Stage 3 — Live smoke test (your keys, real network) — when ready
+## Stage 2.5 — Local real Gemini Free Tier (`.env`, zero Azure cost)
 
-Unset `AI_MODE=mock` and provide, in the vault / config: `KEY_VAULT_URL`,
-secrets `gemini-api-key` (+ optional `finnhub-api-key`, `tiingo` key), and
-`GEMINI_MODEL_IDS` (defaults to `gemini-2.5-pro,gemini-2.5-flash`). Then a real
-Run Review calls Gemini, and prices/dividends resolve through Finnhub→Stooq /
-Tiingo→Yahoo. **Heads-up:** the first live call is where the Gemini wire shape
-(JSON-in-text and `usageMetadata` placement) gets confirmed — if it mis-parses,
-it surfaces safely as `MalformedOutput` (audited, never a crash) and is a ~1-line
-`wire.rs` fix. Flag it and it gets patched.
+Copy `.env.example` to `.env` (gitignored), set `AI_MODE=local`, and paste your
+free-tier `GEMINI_API_KEY` from https://aistudio.google.com/apikey. The binary
+loads `.env` automatically at startup and defaults `GEMINI_MODEL_IDS` to the
+verified free-tier models (`gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite`).
+Prices and dividends automatically fall back to keyless Stooq + Yahoo (or add
+optional `FINNHUB_API_KEY` / `TIINGO_API_KEY` in `.env`).
+
+`EnvSecretVault` is read-only and mechanically rejects any `plaid-*` secret
+names (`BUDGET-PLAID-TOKEN-VAULT-1`), so Plaid stays on `PLAID_MODE=mock` locally.
+
+### Automatic Google Drive backups (local Postgres)
+Set `BACKUP_DIR` in `.env` to your macOS Google Drive sync folder (e.g.
+`~/Library/CloudStorage/GoogleDrive-<email>/My Drive/Backups/budget-tracker`)
+and run `./scripts/backup.sh` (or schedule it daily via `launchd`). It writes
+a compressed `pg_dump --format=custom` file and retains the latest 30 backups.
+
+---
+
+## Stage 3 — Production Azure Key Vault smoke test — when ready
+
+Unset `AI_MODE` (defaults to `AzureKeyVault`) and provide, in the vault / config:
+`KEY_VAULT_URL`, secrets `gemini-api-key` (+ optional `finnhub-api-key`,
+`tiingo-api-key`), and `GEMINI_MODEL_IDS` (defaults to
+`gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite`). Then a real Run
+Review calls Gemini through Azure Key Vault, and prices/dividends resolve
+through Finnhub→Stooq / Tiingo→Yahoo.

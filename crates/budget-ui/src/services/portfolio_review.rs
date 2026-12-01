@@ -808,7 +808,7 @@ pub fn review_run_to_dto(run: &budget_domain::portfolio::ReviewRun) -> ReviewRes
 /// (Zach's locked decision #1). This is the ONLY place a model id appears as a
 /// literal, and only as the seeded-default config string (`ORCH-TRAINING-CUTOFF-1`).
 #[cfg(feature = "server")]
-const DEFAULT_GEMINI_MODEL_IDS: &str = "gemini-2.5-pro,gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL_IDS: &str = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite";
 
 /// Parse a comma-separated model-id list: trims blanks, drops empties, dedups
 /// while keeping first occurrence + order. Pure (no env) so it is unit-tested
@@ -1736,13 +1736,16 @@ mod tests {
 
     #[test]
     fn parse_model_ids_seeded_default() {
-        // The seeded-default string parses to the two locked default models
-        // (decision #1). Tests the pure parser (env mutation is forbidden here —
-        // `unsafe-code` is denied — so allowed_model_ids()'s env read is exercised
-        // only at runtime).
+        // The seeded-default string parses to the free-tier-verified Gemini
+        // models (ORCH-TRAINING-CUTOFF-1: confirmed against Zach's AI Studio
+        // rate-limits table; gemini-2.5-pro is deprecated and 0/0/0 on free).
         assert_eq!(
             parse_model_ids(DEFAULT_GEMINI_MODEL_IDS),
-            vec!["gemini-2.5-pro", "gemini-2.5-flash"]
+            vec![
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite"
+            ]
         );
     }
 

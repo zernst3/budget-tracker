@@ -319,7 +319,7 @@ resource "azurerm_container_app" "main" {
       }
 
       env {
-        name  = "KEY_VAULT_URI"
+        name  = "KEY_VAULT_URL"
         value = azurerm_key_vault.main.vault_uri
       }
     }

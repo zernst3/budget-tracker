@@ -211,6 +211,9 @@ chrono-tz = { version = "0.10" }
 # CLI edges (RUST-DOMAIN-4 reserves anyhow for application edges / binaries):
 # the native entry binary + the admin CLIs.
 anyhow = { workspace = true }
+# Local `.env` auto-loading for zero-cloud-cost local development (no-op when no
+# `.env` file is present, so production container env vars are unaffected).
+dotenvy = "0.15"
 
 # QR rendering for the TOTP-enrollment screen: the `otpauth://` provisioning URI
 # is rendered to an inline SVG server-side (the `svg` feature only — NOT the

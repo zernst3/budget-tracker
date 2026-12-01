@@ -187,8 +187,7 @@ pub trait TotpService: Send + Sync {
     ///
     /// # Errors
     /// [`AuthError::Totp`] if `secret` cannot be decoded into a TOTP instance.
-    fn provisioning_uri(&self, secret: &str, account_label: &str)
-    -> Result<String, AuthError>;
+    fn provisioning_uri(&self, secret: &str, account_label: &str) -> Result<String, AuthError>;
 }
 
 /// Port: a secret vault (Azure Key Vault, `BUDGET-PLAID-TOKEN-VAULT-1`).

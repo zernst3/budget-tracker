@@ -192,7 +192,7 @@ CREATE INDEX IF NOT EXISTS ix_review_runs_user_occurred
 ";
 
 /// The contract DDL: reverse dependency order — each table's indexes → its FK
-/// constraint → the table itself (review_runs, then cash_balances, then
+/// constraint → the table itself (`review_runs`, then `cash_balances`, then
 /// positions), then `DROP TYPE review_terminal_state` last. Every drop is
 /// `IF EXISTS` (`PROC-CI-MIGRATION-HYGIENE-1`).
 const PORTFOLIO_INSIGHTS_DOWN_DDL: &str = r"

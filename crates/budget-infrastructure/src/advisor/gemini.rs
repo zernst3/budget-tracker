@@ -320,12 +320,20 @@ impl InvestmentAdvisor for GeminiAdvisor {
             .await
             .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), &api_key)))?;
 
-        // 5. Map HTTP status to a typed error (no key, no raw Gemini error body).
+        // 5. Map HTTP status to a typed error (no key, no raw Gemini error body
+        // in the returned error). Log a sanitized snippet from Gemini's error
+        // message so local smoke tests reveal bad model IDs or quota blocks.
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let err_body = response.text().await.unwrap_or_default();
+            let detail = summarize_gemini_error(&err_body, &api_key);
+            tracing::warn!(%status, model = %self.model_id, %detail, "gemini rate limited");
             return Err(AdvisorError::RateLimited(format!("gemini http {status}")));
         }
         if !status.is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            let detail = summarize_gemini_error(&err_body, &api_key);
+            tracing::warn!(%status, model = %self.model_id, %detail, "gemini api error");
             return Err(AdvisorError::Api(format!("gemini http {status}")));
         }
 
@@ -370,6 +378,22 @@ fn redact(message: &str, secret: &str) -> String {
         return message.to_owned();
     }
     message.replace(secret, "***")
+}
+
+/// Extract a short, redacted diagnostic message from a non-2xx Gemini JSON
+/// error payload (`{"error": {"message": "..."}}`) for server-side logs only.
+#[must_use]
+fn summarize_gemini_error(raw_body: &str, secret: &str) -> String {
+    let extracted = serde_json::from_str::<serde_json::Value>(raw_body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| raw_body.chars().take(200).collect());
+    redact(&extracted, secret)
 }
 
 #[cfg(test)]
@@ -521,5 +545,21 @@ mod tests {
         assert_eq!(redact(msg, "SECRET123"), "request to ...?key=*** failed");
         // An empty secret is a no-op (the vault could not be reached at all).
         assert_eq!(redact(msg, ""), msg);
+    }
+
+    #[test]
+    fn summarize_gemini_error_extracts_json_truncates_raw_and_redacts_secret() {
+        let json_body = r#"{"error":{"code":404,"message":"Model not found for key SECRET999"}}"#;
+        assert_eq!(
+            summarize_gemini_error(json_body, "SECRET999"),
+            "Model not found for key ***"
+        );
+
+        // Non-JSON body truncates to 200 chars and still redacts secret.
+        let long_raw = format!("HTML error SECRET999 {}", "x".repeat(250));
+        let summary = summarize_gemini_error(&long_raw, "SECRET999");
+        assert!(!summary.contains("SECRET999"));
+        assert!(summary.contains("***"));
+        assert!(summary.chars().count() <= 200);
     }
 }

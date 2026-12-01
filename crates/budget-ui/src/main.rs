@@ -20,6 +20,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Load local `.env` if present (no-op in production where env vars come
+    // from the container runtime). Existing shell env vars take precedence.
+    let _ = dotenvy::dotenv();
+
     // Non-verbose logging (SPEC §8: stay under the Log Analytics free tier). The
     // RUST_LOG env var still overrides this default at runtime.
     tracing_subscriber::fmt()

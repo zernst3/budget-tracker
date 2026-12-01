@@ -11,6 +11,7 @@
 //! tests the gate + the auth primitives in-crate (a minimal Axum test harness),
 //! not a new server crate.
 
+pub mod env_vault;
 pub mod extractor;
 pub mod key_vault;
 pub mod password;
@@ -18,6 +19,7 @@ pub mod session;
 pub mod totp;
 pub mod webauthn;
 
+pub use env_vault::EnvSecretVault;
 pub use extractor::{AuthState, AuthedUser};
 pub use key_vault::AzureKeyVault;
 pub use password::Argon2idHasher;

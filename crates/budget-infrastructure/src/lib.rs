@@ -99,8 +99,8 @@ pub use plaid::{InMemorySecretVault, MOCK_ACCESS_TOKEN, MockPlaidApi};
 // gate. The HTTP host that mounts the gate is the frontend phase.
 pub use auth::webauthn::{AuthenticationOutcome, RegisteredPasskey};
 pub use auth::{
-    Argon2idHasher, AuthState, AuthedUser, AzureKeyVault, Rfc6238TotpService, SessionLayerConfig,
-    WebauthnService, build_session_layer,
+    Argon2idHasher, AuthState, AuthedUser, AzureKeyVault, EnvSecretVault, Rfc6238TotpService,
+    SessionLayerConfig, WebauthnService, build_session_layer,
 };
 
 use sea_orm_migration::MigratorTrait;

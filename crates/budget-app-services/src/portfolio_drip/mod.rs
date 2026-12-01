@@ -333,7 +333,7 @@ impl DripCatchUpService {
         Ok(())
     }
 
-    /// Current shares = baseline + Σ shares_added over the persisted chain for
+    /// Current shares = baseline + Σ `shares_added` over the persisted chain for
     /// applications with `pay_date > baseline_as_of` (`BUDGET-ROLLOVER-INTEGRITY-1`).
     async fn current_shares(&self, position: &Position) -> Result<Decimal, ServiceError> {
         let since = position.baseline_as_of.date_naive();

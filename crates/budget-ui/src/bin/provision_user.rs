@@ -46,6 +46,7 @@ use budget_infrastructure::{PostgresUserRepository, run_pending_migrations};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
     let database_url = env::var("DATABASE_URL")
         .context("DATABASE_URL must be set (the Neon connection string)")?;
     let email_raw = env::var("PROVISION_EMAIL").context("PROVISION_EMAIL must be set")?;

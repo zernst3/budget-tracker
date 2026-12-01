@@ -47,6 +47,10 @@ use budget_domain::portfolio::{
 pub(crate) struct GeminiResponse {
     #[serde(default)]
     pub(crate) candidates: Vec<WireCandidate>,
+    /// Top-level token-usage metadata (Google's live `GenerateContentResponse`
+    /// places `usageMetadata` at the top level alongside `candidates`).
+    #[serde(rename = "usageMetadata", default)]
+    pub(crate) usage_metadata: Option<WireUsageMetadata>,
 }
 
 /// One Gemini candidate.
@@ -57,6 +61,8 @@ pub(crate) struct WireCandidate {
     /// carried through to [`AdvisorOutput::finish_reason`] for audit.
     #[serde(rename = "finishReason", default)]
     pub(crate) finish_reason: Option<String>,
+    /// Legacy/fixture fallback if a fixture nests `usageMetadata` inside the
+    /// candidate; top-level [`GeminiResponse::usage_metadata`] takes precedence.
     #[serde(rename = "usageMetadata", default)]
     pub(crate) usage_metadata: Option<WireUsageMetadata>,
 }
@@ -69,10 +75,14 @@ pub(crate) struct WireContent {
 }
 
 /// One content part. The structured output rides in `text` as a JSON string.
+/// Thinking-capable Gemini models (2.5/3.x/4.x) may emit preceding parts with
+/// `"thought": true`; those are skipped when locating the structured output.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct WirePart {
     #[serde(default)]
     pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) thought: bool,
 }
 
 /// Token-usage metadata (optional; absent on some responses / the mock).
@@ -144,6 +154,7 @@ pub(crate) struct WireClaimSubject {
 /// part, malformed inner JSON, unknown subject kind, a `position`/`cost_basis_gain`
 /// without a ticker, or an unparseable money/percentage value).
 pub(crate) fn parse_advisor_response(wire: GeminiResponse) -> Result<AdvisorOutput, AdvisorError> {
+    let top_usage = wire.usage_metadata;
     let candidate = wire
         .candidates
         .into_iter()
@@ -151,16 +162,18 @@ pub(crate) fn parse_advisor_response(wire: GeminiResponse) -> Result<AdvisorOutp
         .ok_or_else(|| AdvisorError::Parse("gemini response had no candidates".to_owned()))?;
 
     let finish_reason = candidate.finish_reason.clone();
-    let (prompt_tokens, completion_tokens) =
-        candidate.usage_metadata.as_ref().map_or((None, None), |u| {
-            (u.prompt_token_count, u.candidates_token_count)
-        });
+    let usage = top_usage.as_ref().or(candidate.usage_metadata.as_ref());
+    let (prompt_tokens, completion_tokens) = usage.map_or((None, None), |u| {
+        (u.prompt_token_count, u.candidates_token_count)
+    });
 
+    // Prefer the first non-thought part with non-empty text (Gemini thinking
+    // models may prepend `{"thought": true, "text": "..."}` reasoning parts).
     let raw_output = candidate
         .content
         .parts
         .into_iter()
-        .next()
+        .find(|p| !p.thought && !p.text.trim().is_empty())
         .map(|p| p.text)
         .ok_or_else(|| AdvisorError::Parse("gemini candidate had no content parts".to_owned()))?;
 
@@ -372,5 +385,45 @@ mod tests {
     fn empty_recommendations_round_trip_succeeds() {
         let out = parse_advisor_response(envelope(r#"{"recommendations":[]}"#, "STOP")).unwrap();
         assert!(out.recommendations.is_empty());
+    }
+
+    /// Regression (`PROC-REGRESSION-TEST-1`): Google's live `generateContent`
+    /// REST response places `usageMetadata` at the TOP LEVEL of
+    /// `GenerateContentResponse`, NOT inside `candidates[0]`.
+    #[test]
+    fn parses_top_level_usage_metadata() {
+        let inner = r#"{"recommendations":[]}"#;
+        let escaped = serde_json::to_string(inner).unwrap();
+        let full = format!(
+            r#"{{"candidates":[{{"content":{{"parts":[{{"text":{escaped}}}]}},"finishReason":"STOP"}}],
+                "usageMetadata":{{"promptTokenCount":742,"candidatesTokenCount":118,"totalTokenCount":860}}}}"#
+        );
+        let resp: GeminiResponse = serde_json::from_str(&full).unwrap();
+        let out = parse_advisor_response(resp).unwrap();
+        assert_eq!(out.prompt_tokens, Some(742));
+        assert_eq!(out.completion_tokens, Some(118));
+    }
+
+    /// Regression (`PROC-REGRESSION-TEST-1`): Gemini thinking models (2.5/3.x)
+    /// may emit a `{"text": "...", "thought": true}` part before the structured
+    /// JSON output part. The parser must skip thought parts and decode the
+    /// actual structured output part.
+    #[test]
+    fn skips_thought_parts_to_extract_structured_json() {
+        let inner = r#"{"recommendations":[{"title":"Rebalance","rationale":"ok","confidence":"high","claims":[]}]}"#;
+        let escaped = serde_json::to_string(inner).unwrap();
+        let full = format!(
+            r#"{{"candidates":[{{"content":{{"parts":[
+                    {{"text":"Let me think about this portfolio...","thought":true}},
+                    {{"text":{escaped}}}
+                ]}},"finishReason":"STOP"}}],
+                "usageMetadata":{{"promptTokenCount":50,"candidatesTokenCount":25}}}}"#
+        );
+        let resp: GeminiResponse = serde_json::from_str(&full).unwrap();
+        let out = parse_advisor_response(resp).unwrap();
+        assert_eq!(out.recommendations.len(), 1);
+        assert_eq!(out.recommendations[0].title, "Rebalance");
+        assert_eq!(out.prompt_tokens, Some(50));
+        assert_eq!(out.completion_tokens, Some(25));
     }
 }
