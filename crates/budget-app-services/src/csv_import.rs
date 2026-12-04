@@ -328,8 +328,10 @@ fn scrub_token_numbers(tok: &str) -> String {
 
     let digits_only: usize = stripped.chars().filter(char::is_ascii_digit).count();
 
-    // Pure digit/dash/mask sequences (card numbers, dashed routing/account numbers like 1234-5678, 021-000-021)
+    // Pure digit/dash/mask sequences (card numbers, dashed routing/account numbers like 1234-5678, 021-000-021).
+    // Valid ISO calendar dates (YYYY-MM-DD, e.g. 2026-12-15) have 8 dashed digits and must NOT be redacted.
     if digits_only >= 8
+        && !is_iso_date(stripped)
         && stripped
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '-' | '*' | 'x' | 'X'))
@@ -374,6 +376,26 @@ fn scrub_token_numbers(tok: &str) -> String {
     } else {
         tok.to_owned()
     }
+}
+
+/// Return `true` only for exact `YYYY-MM-DD` valid calendar dates in `1900..=2199`
+/// so natural-language prompts and CSV descriptions keep ISO dates while dashed
+/// account/routing/card numbers (`021-000-021`, `1234-5678`, `2026-99-99`) are still scrubbed.
+fn is_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+    (1900..=2199).contains(&year) && NaiveDate::from_ymd_opt(year, month, day).is_some()
 }
 
 /// Return true if a CSV column header represents sensitive bank/card account
@@ -886,5 +908,24 @@ Account Number,Date,Description,Amount
         assert!(!archived.contains("021-000-021"));
         assert!(!archived.contains("4532-1234-5678-9012"));
         assert!(archived.contains("Amex"));
+    }
+
+    #[test]
+    fn preserves_iso_dates_while_scrubbing_dashed_account_numbers() {
+        let prompt = "Add a $450 placeholder on 2026-12-15 ACCT#99887766 routing 021-000-021 card 4532-1234-5678-9012 id 1234-5678";
+        let scrubbed = strip_sensitive_account_info(prompt);
+        assert!(
+            scrubbed.contains("2026-12-15"),
+            "ISO date must not be redacted: {scrubbed}"
+        );
+        assert!(!scrubbed.contains("99887766"));
+        assert!(!scrubbed.contains("021-000-021"));
+        assert!(!scrubbed.contains("4532-1234-5678-9012"));
+        assert!(!scrubbed.contains("1234-5678"));
+
+        // Invalid month/day 8-digit dashed strings that are NOT valid calendar dates
+        // must still be redacted as potential account numbers.
+        let fake_date = strip_sensitive_account_info("ref 2026-99-99");
+        assert!(!fake_date.contains("2026-99-99"));
     }
 }

@@ -425,7 +425,6 @@ pub fn LedgerView() -> Element {
         Some(Ok(dto)) if dto.month_exists => Some(dto.income_minus_expenses),
         _ => None,
     };
-    let refresh_val = refresh();
 
     rsx! {
         div { class: "app-shell",
@@ -476,15 +475,19 @@ pub fn LedgerView() -> Element {
                             p { class: "text-error", role: "alert", "Error loading ledger: {e}" }
                             Link { to: Route::Login {}, "Return to login" }
                         },
-                        Some(Ok(dto)) => rsx! {
-                            // Keyed on (year, month, refresh) so `use_table` remounts
-                            // with fresh rows after Budget Assistant confirmations.
-                            LedgerTable {
-                                key: "{dto.year}-{dto.month}-{refresh_val}",
-                                dto: dto.clone(),
-                                summary: summary.read().clone(),
+                        Some(Ok(dto)) => {
+                            // Keyed on a deterministic fingerprint of `dto` so `use_table`
+                            // remounts when fresh server data actually arrives (not before
+                            // the async refetch completes) and stays SSR/WASM hydration-safe.
+                            let table_key = ledger_table_key(dto);
+                            rsx! {
+                                LedgerTable {
+                                    key: "{table_key}",
+                                    dto: dto.clone(),
+                                    summary: summary.read().clone(),
+                                }
                             }
-                        },
+                        }
                     }
                 }
             }
@@ -932,6 +935,44 @@ fn compute_envelope_totals(
     (budgeted, spent, remaining)
 }
 
+/// Deterministic FNV-1a fingerprint for `LedgerTable`'s Dioxus `key`.
+///
+/// Keying `LedgerTable` on the actual data in `MonthLedgerDto` guarantees that
+/// `chorale_dioxus::use_table` remounts once the updated server response arrives
+/// (e.g. after confirming a Budget Assistant placeholder) rather than remounting
+/// prematurely on a signal bump while the old DTO is still displayed.
+fn ledger_table_key(dto: &MonthLedgerDto) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    };
+
+    feed(&dto.year.to_le_bytes());
+    feed(&dto.month.to_le_bytes());
+    feed(&[u8::from(dto.month_exists)]);
+    feed(dto.month_total_expense.as_decimal().to_string().as_bytes());
+    feed(&(dto.days.len() as u64).to_le_bytes());
+    for day in &dto.days {
+        feed(day.date.as_bytes());
+        feed(day.total_expense.as_decimal().to_string().as_bytes());
+        feed(&(day.transactions.len() as u64).to_le_bytes());
+        for txn in &day.transactions {
+            feed(txn.id.as_bytes());
+            feed(txn.amount.as_decimal().to_string().as_bytes());
+            feed(txn.category_name.as_deref().unwrap_or("").as_bytes());
+            feed(txn.comment.as_deref().unwrap_or("").as_bytes());
+        }
+    }
+    format!("{}-{}-{hash:016x}", dto.year, dto.month)
+}
+
 #[cfg(test)]
 mod inline_edit_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1028,5 +1069,35 @@ mod inline_edit_tests {
         assert_eq!(budgeted, m("3500.00"));
         assert_eq!(spent, m("-3412.35"));
         assert_eq!(remaining, m("87.65"));
+    }
+
+    #[test]
+    fn ledger_table_key_changes_when_new_day_or_placeholder_arrives() {
+        use budget_domain::Money;
+        use rust_decimal::Decimal;
+
+        let m = |s: &str| Money::from_decimal(s.parse::<Decimal>().unwrap());
+        let base = MonthLedgerDto {
+            year: 2026,
+            month: 12,
+            month_exists: true,
+            days: vec![DayLedgerDto {
+                date: "2026-12-01".to_owned(),
+                total_expense: m("-2584.30"),
+                transactions: vec![],
+            }],
+            month_total_expense: m("-2584.30"),
+        };
+
+        let mut updated = base.clone();
+        updated.days.push(DayLedgerDto {
+            date: "2026-12-15".to_owned(),
+            total_expense: m("-450.00"),
+            transactions: vec![],
+        });
+        updated.month_total_expense = m("-3034.30");
+
+        assert_eq!(ledger_table_key(&base), ledger_table_key(&base));
+        assert_ne!(ledger_table_key(&base), ledger_table_key(&updated));
     }
 }

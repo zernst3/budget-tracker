@@ -469,6 +469,28 @@ body {
   cursor: not-allowed;
 }
 
+.btn--ghost {
+  cursor: pointer;
+  padding: 0.4rem 0.9rem;
+  font-weight: 500;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 0.875rem;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.btn--ghost:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+.btn--ghost:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .pull-status {
   font-size: 0.875rem;
   color: #64748b;
@@ -505,6 +527,7 @@ body {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: #1a202c;
+  white-space: nowrap;
 }
 
 .inbox-card__amount {
