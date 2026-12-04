@@ -520,6 +520,7 @@ fn annual_fund_category(
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     }
 }
 
@@ -906,6 +907,7 @@ async fn existing_buffer_financed_purchase_is_not_recharged_against_its_category
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 2,
+            effective_until: None,
         });
     }
 
@@ -1153,6 +1155,7 @@ async fn accrue_rejects_non_sinking_category() {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 5,
+            effective_until: None,
         });
     }
     let err = h

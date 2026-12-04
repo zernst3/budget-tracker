@@ -108,6 +108,7 @@ fn sample_category_model(id: Uuid, budget_id: Uuid, is_rollover_bucket: bool) ->
         fund_balance: Decimal::ZERO,
         next_due_date: None,
         sort_order: 0,
+        effective_until: None,
     }
 }
 

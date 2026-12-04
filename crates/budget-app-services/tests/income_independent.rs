@@ -726,6 +726,7 @@ fn seed_budget(budgets: &MemBudgetRepo, user_id: UserId) -> (BudgetId, CategoryI
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         });
     }
     (budget_id, rollover_bucket_id)

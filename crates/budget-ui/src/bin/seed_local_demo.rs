@@ -165,6 +165,7 @@ fn build_categories(
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order,
+            effective_until: None,
         }
     };
 

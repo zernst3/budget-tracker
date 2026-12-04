@@ -106,6 +106,12 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let paycheck_config_db = connect()
         .await
         .context("connecting to the database (paycheck config)")?;
+    let settings_uow_db = connect()
+        .await
+        .context("connecting to the database (settings uow)")?;
+    let backup_db = connect()
+        .await
+        .context("connecting to the database (backup fingerprint)")?;
 
     // Connections for the BACKEND-3 Pull / Pending / triage server functions. Each
     // repository + unit-of-work gets its own pool handle (the SeaORM `mock`-feature
@@ -247,7 +253,18 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let income_expectation: std::sync::Arc<dyn budget_app_services::IncomeExpectation> =
         std::sync::Arc::clone(&live_income)
             as std::sync::Arc<dyn budget_app_services::IncomeExpectation>;
-    let settings_state = crate::server_state::SettingsState::new(paycheck_repo, live_income);
+    let settings_uow: std::sync::Arc<dyn budget_domain::uow::UowProvider> = std::sync::Arc::new(
+        budget_infrastructure::SeaOrmUowProvider::new(settings_uow_db),
+    );
+    let settings_state =
+        crate::server_state::SettingsState::new(paycheck_repo, live_income, settings_uow);
+
+    // Automated change-detected + manual dated Postgres backups (Google Drive folder).
+    let backup_state = crate::backup::BackupState::new(
+        backup_db,
+        crate::backup::BackupConfig::from_env(database_url.clone()),
+    );
+    std::sync::Arc::clone(&backup_state.manager).spawn_background_loop();
 
     // Month-view state: repos + lifecycle service for the B4 server functions.
     let month_view_state = MonthViewState::from_connections_with_income(
@@ -377,6 +394,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         // Layer order: session layer first (populates `Session` extension),
         // then state extensions. All three extensions are visible to server-
         // function handlers downstream.
+        .layer(Extension(backup_state))
         .layer(Extension(settings_state))
         .layer(Extension(triage_state))
         .layer(Extension(month_view_state))

@@ -656,6 +656,7 @@ fn harness_with_income(income: Arc<dyn crate::income::IncomeExpectation>) -> Har
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         });
     }
 
@@ -699,6 +700,7 @@ fn add_expense_category(h: &Harness, name: &str) -> CategoryId {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     });
     id
 }
@@ -722,6 +724,7 @@ fn add_fund_category(h: &Harness, name: &str) -> CategoryId {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 2,
+        effective_until: None,
     });
     id
 }

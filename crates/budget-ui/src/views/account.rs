@@ -17,7 +17,7 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::{logout, totp_enrollment};
-use crate::views::BudgetSettingsPanel;
+use crate::views::{BackupCard, BudgetSettingsPanel};
 
 /// Budget settings + account security page (`/account`): configure expected
 /// monthly income, per-category budgets & assumed-expense flags, and view the
@@ -45,6 +45,8 @@ pub fn AccountView() -> Element {
                 h1 { class: "page-title", "Budget & account settings" }
 
                 BudgetSettingsPanel {}
+
+                BackupCard {}
 
                 section { class: "account-card",
                     h2 { class: "account-card__title", "Authenticator app" }

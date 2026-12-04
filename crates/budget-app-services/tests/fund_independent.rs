@@ -636,6 +636,7 @@ fn harness_with_expected(expected: Money) -> Harness {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 0,
+        effective_until: None,
     });
 
     let income: Arc<dyn IncomeExpectation> = Arc::new(FixedExpectation::new(expected));
@@ -690,6 +691,7 @@ impl Harness {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 1,
+            effective_until: None,
         });
         id
     }
@@ -714,6 +716,7 @@ impl Harness {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 2,
+            effective_until: None,
         });
         id
     }

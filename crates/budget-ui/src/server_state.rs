@@ -1013,18 +1013,23 @@ pub struct SettingsState {
     pub paychecks: Arc<dyn budget_domain::repositories::PaycheckConfigRepository>,
     /// Shared hot-swappable income expectation wired into `MonthLifecycleService`.
     pub live_income: Arc<LiveIncomeExpectation>,
+    /// Unit-of-work provider for atomic multi-row budget version transitions
+    /// (closing previous budget + creating new version + cloning categories).
+    pub uow: Arc<dyn budget_domain::uow::UowProvider>,
 }
 
 impl SettingsState {
-    /// Assemble from repository and shared live income expectation.
+    /// Assemble from repository, shared live income expectation, and UoW provider.
     #[must_use]
     pub fn new(
         paychecks: Arc<dyn budget_domain::repositories::PaycheckConfigRepository>,
         live_income: Arc<LiveIncomeExpectation>,
+        uow: Arc<dyn budget_domain::uow::UowProvider>,
     ) -> Self {
         Self {
             paychecks,
             live_income,
+            uow,
         }
     }
 

@@ -12,9 +12,11 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
 use crate::services::{
-    BudgetCategorySettingDto, UpdateCategorySettingRequest, get_budget_settings,
-    save_category_setting, save_monthly_income,
+    AddCategoryRequest, BudgetCategorySettingDto, UpdateCategorySettingRequest, add_category,
+    get_budget_settings, restore_category, retire_category, save_category_setting,
+    save_monthly_income,
 };
+use crate::views::BudgetVersionCard;
 use crate::views::ledger::fmt_currency;
 
 #[derive(Clone, Default)]
@@ -31,9 +33,11 @@ struct CategoryDraft {
 #[must_use]
 pub fn BudgetSettingsPanel() -> Element {
     let mut refresh = use_signal(|| 0_u32);
+    let mut selected_budget_id: Signal<Option<String>> = use_signal(|| None);
     let settings = use_resource(move || {
         let _ = refresh();
-        async move { get_budget_settings().await }
+        let target_id = selected_budget_id();
+        async move { get_budget_settings(target_id).await }
     });
 
     match &*settings.read() {
@@ -57,7 +61,19 @@ pub fn BudgetSettingsPanel() -> Element {
                     configured: data.income.configured,
                     on_saved: move |()| refresh.set(refresh().wrapping_add(1)),
                 }
+                BudgetVersionCard {
+                    selected_budget_id: data.budget_id.clone(),
+                    versions: data.versions.clone(),
+                    on_select_version: move |id: String| {
+                        selected_budget_id.set(Some(id));
+                    },
+                    on_created: move |new_id: String| {
+                        selected_budget_id.set(Some(new_id));
+                        refresh.set(refresh().wrapping_add(1));
+                    },
+                }
                 CategoriesSettingsCard {
+                    budget_id: data.budget_id,
                     budget_name: data.budget_name,
                     categories: data.categories,
                     on_saved: move |()| refresh.set(refresh().wrapping_add(1)),
@@ -190,6 +206,7 @@ fn IncomeSettingsCard(
 
 #[component]
 fn CategoriesSettingsCard(
+    budget_id: String,
     budget_name: String,
     categories: Vec<BudgetCategorySettingDto>,
     on_saved: EventHandler<()>,
@@ -208,7 +225,8 @@ fn CategoriesSettingsCard(
             p { class: "account-card__lead",
                 "Set each category's monthly budget and choose whether it uses the "
                 "\"Assumed expense\" placeholder structure (counts as budgeted intra-month; "
-                "exact surplus or deficit reconciles automatically at month-end rollover)."
+                "exact surplus or deficit reconciles automatically at month-end rollover). "
+                "Retiring a category is a soft delete that keeps this month's expenses intact and takes effect next month."
             }
             if categories.is_empty() {
                 p { class: "text-muted", "No active budget categories found yet." }
@@ -236,6 +254,10 @@ fn CategoriesSettingsCard(
                         }
                     }
                 }
+            }
+
+            if !budget_id.is_empty() {
+                AddCategoryForm { budget_id, on_saved }
             }
         }
     }
@@ -287,8 +309,8 @@ fn CategorySettingRow(
         entry.status = None;
     };
 
-    let id_save = cat_id;
-    let def_save = default_draft;
+    let id_save = cat_id.clone();
+    let def_save = default_draft.clone();
     let on_save = move |_| {
         let id = id_save.clone();
         let fallback = def_save.clone();
@@ -297,12 +319,27 @@ fn CategorySettingRow(
         });
     };
 
+    let is_retired = cat.effective_until.is_some();
+    let id_retire = cat_id;
+    let def_retire = default_draft;
+    let on_toggle_retire = move |_| {
+        let id = id_retire.clone();
+        let fallback = def_retire.clone();
+        let restore = is_retired;
+        spawn(async move {
+            run_category_retire_or_restore(id, restore, fallback, drafts_w, on_saved).await;
+        });
+    };
+
     rsx! {
-        tr {
+        tr { class: if is_retired { "settings-row--retired" } else { "" },
             td {
                 "{cat.name}"
                 if cat.is_rollover {
                     span { class: "settings-badge", "Rollover" }
+                }
+                if let Some(until) = &cat.effective_until {
+                    span { class: "settings-badge settings-badge--warn", "Retires after {until}" }
                 }
             }
             td {
@@ -352,6 +389,15 @@ fn CategorySettingRow(
                         onclick: on_save,
                         if draft.saving { "…" } else { "Save" }
                     }
+                    if !cat.is_rollover {
+                        button {
+                            class: "btn--ghost btn--sm",
+                            r#type: "button",
+                            disabled: draft.saving,
+                            onclick: on_toggle_retire,
+                            if is_retired { "Restore" } else { "Retire next mo." }
+                        }
+                    }
                     if let Some(res) = &draft.status {
                         match res {
                             Ok(msg) => rsx! { span { class: "pull-status pull-status--ok", "{msg}" } },
@@ -360,6 +406,140 @@ fn CategorySettingRow(
                     }
                 }
             }
+        }
+    }
+}
+
+#[component]
+fn AddCategoryForm(budget_id: String, on_saved: EventHandler<()>) -> Element {
+    let mut name = use_signal(String::new);
+    let mut amount_str = use_signal(|| "0.00".to_owned());
+    let mut is_assumed = use_signal(|| false);
+    let mut bills_str = use_signal(String::new);
+    let mut adding = use_signal(|| false);
+    let mut status: Signal<Option<Result<String, String>>> = use_signal(|| None);
+
+    let on_add = move |_| {
+        if adding() {
+            return;
+        }
+        let trimmed_name = name().trim().to_owned();
+        if trimmed_name.is_empty() {
+            status.set(Some(Err("Enter a category name.".to_owned())));
+            return;
+        }
+        let amount = match parse_money_input(&amount_str()) {
+            Ok(m) => m,
+            Err(msg) => {
+                status.set(Some(Err(msg)));
+                return;
+            }
+        };
+        let expected_bills = if is_assumed() && !bills_str().trim().is_empty() {
+            match bills_str().trim().parse::<i32>() {
+                Ok(n) if (1..=31).contains(&n) => Some(n),
+                _ => {
+                    status.set(Some(Err("Expected bills must be 1–31.".to_owned())));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let target_budget = budget_id.clone();
+        adding.set(true);
+        status.set(None);
+        spawn(async move {
+            match add_category(AddCategoryRequest {
+                budget_id: Some(target_budget),
+                name: trimmed_name,
+                amount,
+                is_assumed_expense: is_assumed(),
+                expected_bills,
+            })
+            .await
+            {
+                Ok(created) => {
+                    name.set(String::new());
+                    amount_str.set("0.00".to_owned());
+                    is_assumed.set(false);
+                    bills_str.set(String::new());
+                    status.set(Some(Ok(format!("Added '{}'.", created.name))));
+                    on_saved.call(());
+                }
+                Err(e) => status.set(Some(Err(format!("Could not add category: {e}")))),
+            }
+            adding.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: "settings-add-form",
+            h3 { class: "settings-add-form__title", "Add a category" }
+            div { class: "settings-income-row",
+                label { class: "field-label",
+                    "Category name"
+                    input {
+                        class: "settings-money-input",
+                        style: "width: 190px;",
+                        r#type: "text",
+                        placeholder: "e.g. Planet Fitness",
+                        value: "{name}",
+                        disabled: adding(),
+                        oninput: move |e| {
+                            name.set(e.value());
+                            status.set(None);
+                        },
+                    }
+                }
+                label { class: "field-label",
+                    "Monthly budget ($)"
+                    input {
+                        class: "settings-money-input settings-money-input--sm",
+                        r#type: "text",
+                        inputmode: "decimal",
+                        value: "{amount_str}",
+                        disabled: adding(),
+                        oninput: move |e| {
+                            amount_str.set(e.value());
+                            status.set(None);
+                        },
+                    }
+                }
+                label { class: "field-label", style: "flex-direction: row; align-items: center; gap: 0.4rem; padding-bottom: 0.45rem;",
+                    input {
+                        r#type: "checkbox",
+                        checked: is_assumed(),
+                        disabled: adding(),
+                        onchange: move |e| is_assumed.set(e.checked()),
+                    }
+                    "Assumed expense"
+                }
+                if is_assumed() {
+                    label { class: "field-label",
+                        "Bills"
+                        input {
+                            class: "settings-bills-input",
+                            r#type: "number",
+                            min: "1",
+                            max: "31",
+                            placeholder: "1",
+                            value: "{bills_str}",
+                            disabled: adding(),
+                            oninput: move |e| bills_str.set(e.value()),
+                        }
+                    }
+                }
+                button {
+                    class: "pull-btn",
+                    r#type: "button",
+                    disabled: adding(),
+                    onclick: on_add,
+                    if adding() { "Adding…" } else { "+ Add category" }
+                }
+            }
+            SettingsStatus { status: status.read().clone() }
         }
     }
 }
@@ -433,6 +613,52 @@ async fn run_category_save(
                     .map_or_else(String::new, |n| n.to_string());
                 d.saving = false;
                 d.status = Some(Ok("Saved".to_owned()));
+            }
+            on_saved.call(());
+        }
+        Err(e) => {
+            let mut map = drafts.write();
+            let d = map.entry(id).or_insert(fallback);
+            d.saving = false;
+            d.status = Some(Err(format!("{e}")));
+        }
+    }
+}
+
+async fn run_category_retire_or_restore(
+    id: String,
+    restore: bool,
+    fallback: CategoryDraft,
+    mut drafts: Signal<HashMap<String, CategoryDraft>>,
+    on_saved: EventHandler<()>,
+) {
+    {
+        let mut map = drafts.write();
+        let d = map.entry(id.clone()).or_insert_with(|| fallback.clone());
+        if d.saving {
+            return;
+        }
+        d.saving = true;
+        d.status = None;
+    }
+
+    let result = if restore {
+        restore_category(id.clone()).await
+    } else {
+        retire_category(id.clone()).await
+    };
+
+    match result {
+        Ok(_) => {
+            {
+                let mut map = drafts.write();
+                let d = map.entry(id).or_insert(fallback);
+                d.saving = false;
+                d.status = Some(Ok(if restore {
+                    "Restored".to_owned()
+                } else {
+                    "Retires next mo.".to_owned()
+                }));
             }
             on_saved.call(());
         }

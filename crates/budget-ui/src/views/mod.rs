@@ -3,7 +3,9 @@
 
 mod account;
 mod assistant_panel;
+mod backup_card;
 mod budget_settings_panel;
+mod budget_version_card;
 mod ledger;
 mod login;
 mod pending;
@@ -11,7 +13,9 @@ mod portfolio_review;
 
 pub use account::AccountView;
 pub use assistant_panel::BudgetAssistantPanel;
+pub use backup_card::BackupCard;
 pub use budget_settings_panel::BudgetSettingsPanel;
+pub use budget_version_card::BudgetVersionCard;
 pub use ledger::LedgerView;
 pub use login::Login;
 pub use pending::PendingView;

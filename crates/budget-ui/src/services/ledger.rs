@@ -489,8 +489,19 @@ pub async fn get_envelope_summary(
         .map(|cs| (cs.category_id, cs.spent))
         .collect();
 
+    // Respect soft-delete `effective_until`: categories retired in a prior month
+    // drop out of subsequent months unless they already carry non-zero spend in
+    // this month (defensive: never hide recorded spend).
+    let active_categories: Vec<budget_domain::Category> = categories
+        .into_iter()
+        .filter(|c| {
+            c.is_active_in_month(year, month)
+                || spent_map.get(&c.id).is_some_and(|s| *s != Money::ZERO)
+        })
+        .collect();
+
     let is_open = db_month.status == MonthStatus::Open;
-    let (rows, rolling_other) = build_envelope_rows(&categories, &spent_map);
+    let (rows, rolling_other) = build_envelope_rows(&active_categories, &spent_map);
     let flow = compute_month_income_and_expenses(
         &month_txns,
         &buffer_financed_ids,
@@ -725,6 +736,7 @@ mod tests {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         }
     }
 

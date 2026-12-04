@@ -212,11 +212,20 @@ async fn load_assistant_context(
                 .map_err(|e| internal_error(&e.to_string()))
         },
         async {
-            month_view
+            let active = month_view
                 .budgets
-                .find_current(user_id)
+                .find_active_for_date(user_id, today)
                 .await
-                .map_err(|e| internal_error(&e.to_string()))
+                .map_err(|e| internal_error(&e.to_string()))?;
+            if active.is_some() {
+                Ok(active)
+            } else {
+                month_view
+                    .budgets
+                    .find_current(user_id)
+                    .await
+                    .map_err(|e| internal_error(&e.to_string()))
+            }
         },
         async {
             month_view
@@ -231,7 +240,7 @@ async fn load_assistant_context(
         },
     )?;
 
-    let categories = match current_budget {
+    let all_categories = match current_budget {
         Some(b) => month_view
             .budgets
             .list_categories(b.id)
@@ -239,8 +248,14 @@ async fn load_assistant_context(
             .map_err(|e| internal_error(&e.to_string()))?,
         None => Vec::new(),
     };
-    let cat_names: HashMap<budget_domain::ids::CategoryId, String> =
-        categories.iter().map(|c| (c.id, c.name.clone())).collect();
+    let cat_names: HashMap<budget_domain::ids::CategoryId, String> = all_categories
+        .iter()
+        .map(|c| (c.id, c.name.clone()))
+        .collect();
+    let categories: Vec<budget_domain::Category> = all_categories
+        .into_iter()
+        .filter(|c| c.is_active_on(today))
+        .collect();
 
     let (open_placeholders, recent_settled) = if let Some(m) = current_month {
         let txns = month_view

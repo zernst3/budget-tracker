@@ -738,6 +738,7 @@ fn harness(genesis: NaiveDate) -> Harness {
                 fund_balance: Money::ZERO,
                 next_due_date: None,
                 sort_order: sort,
+                effective_until: None,
             }
         };
     {

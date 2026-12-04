@@ -730,6 +730,7 @@ fn category(
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     }
 }
 

@@ -694,15 +694,29 @@ pub async fn suggest_pending_triage()
                 .map_err(|e| domain_error(&e))
         },
         async {
-            month_view
+            let today = home_today();
+            let active = month_view
                 .budgets
-                .find_current(user.id())
+                .find_active_for_date(user.id(), today)
                 .await
                 .map_err(|e| dioxus::prelude::ServerFnError::ServerError {
                     message: e.to_string(),
                     code: 500,
                     details: None,
-                })
+                })?;
+            if active.is_some() {
+                Ok(active)
+            } else {
+                month_view
+                    .budgets
+                    .find_current(user.id())
+                    .await
+                    .map_err(|e| dioxus::prelude::ServerFnError::ServerError {
+                        message: e.to_string(),
+                        code: 500,
+                        details: None,
+                    })
+            }
         },
     )?;
 
@@ -715,6 +729,7 @@ pub async fn suggest_pending_triage()
         });
     }
 
+    let today = home_today();
     let categories = match current_budget {
         Some(budget) => month_view
             .budgets
@@ -724,7 +739,10 @@ pub async fn suggest_pending_triage()
                 message: e.to_string(),
                 code: 500,
                 details: None,
-            })?,
+            })?
+            .into_iter()
+            .filter(|c| c.is_active_on(today))
+            .collect(),
         None => Vec::new(),
     };
 

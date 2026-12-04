@@ -47,6 +47,9 @@ pub mod views;
 // clean regardless; the feature gate just strips the server bodies on the client.
 // The `budget-server` host builds it and mounts it as an Axum `Extension` layer.
 #[cfg(feature = "server")]
+pub mod backup;
+
+#[cfg(feature = "server")]
 pub mod server_state;
 
 // The native Axum host wiring (connections -> migrations -> state -> router).

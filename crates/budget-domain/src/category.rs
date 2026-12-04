@@ -49,9 +49,35 @@ pub struct Category {
     pub next_due_date: Option<NaiveDate>,
     /// Display ordering within the budget version.
     pub sort_order: i32,
+    /// Optional soft-delete cutoff date (inclusive). When `Some(last_day)`, the
+    /// category remains active through `last_day` (e.g. end of the current
+    /// month) so historical and current-month transactions remain intact, and
+    /// is excluded from following months.
+    pub effective_until: Option<NaiveDate>,
 }
 
 impl Category {
+    /// `true` when this category is active on `date` (not yet retired).
+    #[must_use]
+    pub fn is_active_on(&self, date: NaiveDate) -> bool {
+        self.effective_until.is_none_or(|until| date <= until)
+    }
+
+    /// `true` when this category is active during `(year, month)` — i.e., its
+    /// optional `effective_until` cutoff has not passed before the 1st of that
+    /// month. Soft-deleting a category in December sets `effective_until` to
+    /// `Dec 31`, so it stays active in December and drops out starting January.
+    #[must_use]
+    pub fn is_active_in_month(&self, year: i32, month: i32) -> bool {
+        let Ok(m) = u32::try_from(month) else {
+            return true;
+        };
+        let Some(first_day) = NaiveDate::from_ymd_opt(year, m, 1) else {
+            return true;
+        };
+        self.is_active_on(first_day)
+    }
+
     /// `true` when this category is a sinking fund (cadence longer than monthly).
     #[must_use]
     pub fn is_sinking_fund(&self) -> bool {
@@ -155,6 +181,7 @@ mod tests {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         }
     }
 
@@ -302,5 +329,21 @@ mod tests {
         let accrual = cat.accrual_per_month();
         // $100 / 3 = $33.333... → rounds to $33.33 (banker's rounding, round_dp(2))
         assert_eq!(accrual, Money::from_decimal(Decimal::new(3333, 2))); // $33.33
+    }
+
+    #[test]
+    fn effective_until_retires_category_starting_following_month() {
+        let mut cat = make_category(Cadence::Monthly, None, Decimal::new(2000, 2));
+        assert!(cat.is_active_in_month(2026, 12));
+        assert!(cat.is_active_in_month(2027, 1));
+
+        // Soft-deleted during December 2026 -> effective_until = 2026-12-31.
+        cat.effective_until = NaiveDate::from_ymd_opt(2026, 12, 31);
+        assert!(cat.is_active_in_month(2026, 11));
+        assert!(cat.is_active_in_month(2026, 12));
+        assert!(!cat.is_active_in_month(2027, 1));
+        assert!(!cat.is_active_in_month(2027, 2));
+        assert!(NaiveDate::from_ymd_opt(2026, 12, 31).is_some_and(|d| cat.is_active_on(d)));
+        assert!(NaiveDate::from_ymd_opt(2027, 1, 1).is_some_and(|d| !cat.is_active_on(d)));
     }
 }
