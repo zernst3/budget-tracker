@@ -104,8 +104,10 @@ pub enum SuggestedTreatment {
     SpreadOverMonths,
     /// Credit card payment or internal account transfer (not an expense).
     Transfer,
-    /// Cashback / points / unplanned income inflow.
+    /// Cashback / points / unplanned income inflow (`IncomeKind::New`).
     CountAsIncome,
+    /// Regular paycheck / budgeted payroll deposit (`IncomeKind::Budgeted`).
+    BudgetedIncome,
 }
 
 /// One validated triage suggestion for a single pending transaction.
@@ -274,7 +276,7 @@ fn triage_response_schema() -> serde_json::Value {
                         "transaction_id": { "type": "string" },
                         "category_id": {
                             "type": "string",
-                            "description": "Exact category id from the CATEGORIES list. Omit for transfer or count_as_income."
+                            "description": "Exact category id from the CATEGORIES list. Omit for transfer, count_as_income, or budgeted_income."
                         },
                         "treatment": {
                             "type": "string",
@@ -283,7 +285,8 @@ fn triage_response_schema() -> serde_json::Value {
                                 "pay_from_savings",
                                 "spread_over_months",
                                 "transfer",
-                                "count_as_income"
+                                "count_as_income",
+                                "budgeted_income"
                             ]
                         },
                         "fund_id": {
@@ -326,18 +329,21 @@ pub fn render_triage_prompt(
          1. Default treatment is `pay_directly` for ordinary expenses.\n\
          2. Use `transfer` ONLY for credit-card payments, autopay payoffs, or internal \
             transfers between the user's own accounts (leave category_id empty).\n\
-         3. Use `count_as_income` for cashback, credit-card rewards/points redemptions, \
+         3. Use `budgeted_income` ONLY for regular employer paychecks / payroll direct \
+            deposits (positive inflows; leave category_id empty) so they reconcile \
+            against expected income without double-counting.\n\
+         4. Use `count_as_income` for cashback, credit-card rewards/points redemptions, \
             interest, or unplanned positive inflows (leave category_id empty).\n\
-         4. For LARGE one-off non-rent expenses (typically >= $500 or well above the \
+         5. For LARGE one-off non-rent expenses (typically >= $500 or well above the \
             category's monthly budget), consider:\n\
             - `pay_from_savings` if a matching non-buffer savings fund in FUNDS has \
               balance > 0 that covers it; OR\n\
             - `spread_over_months` (2-6 months, using a buffer fund with is_buffer=true) \
               when it looks like a big discretionary/equipment/travel/furniture purchase.\n\
-         5. NEVER suggest `spread_over_months` or `pay_from_savings` for Rent, Mortgage, \
+         6. NEVER suggest `spread_over_months` or `pay_from_savings` for Rent, Mortgage, \
             HOA, or regular fixed housing bills — those MUST be `pay_directly`.\n\
-         6. Only use exact IDs from CATEGORIES and FUNDS. Never invent IDs.\n\
-         7. Keep `reason` under 100 characters.\n\n",
+         7. Only use exact IDs from CATEGORIES and FUNDS. Never invent IDs.\n\
+         8. Keep `reason` under 100 characters.\n\n",
     );
 
     out.push_str("=== CATEGORIES ===\n");
@@ -457,6 +463,20 @@ fn heuristic_for_row(
             months: None,
             comment: None,
             reason: Some("Looks like a card payment or internal transfer".to_owned()),
+        };
+    }
+
+    if row.amount.is_positive() && looks_like_payroll(&row.description) {
+        return WireTriageSuggestion {
+            transaction_id: row.id.clone(),
+            category_id: None,
+            treatment: "budgeted_income".to_owned(),
+            fund_id: None,
+            months: None,
+            comment: None,
+            reason: Some(
+                "Looks like a regular paycheck (reconciles against budgeted income)".to_owned(),
+            ),
         };
     }
 
@@ -584,8 +604,12 @@ fn normalize_one(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    // `TriageService::triage_income` requires strictly positive inflows (> $0).
-    if treatment == SuggestedTreatment::CountAsIncome && !row.amount.is_positive() {
+    // Both income treatments require strictly positive inflows (> $0).
+    if matches!(
+        treatment,
+        SuggestedTreatment::CountAsIncome | SuggestedTreatment::BudgetedIncome
+    ) && !row.amount.is_positive()
+    {
         treatment = SuggestedTreatment::PayDirectly;
         reason = Some("Non-positive row — defaulted to pay directly".to_owned());
     }
@@ -593,7 +617,9 @@ fn normalize_one(
     // Transfers and income carry no category or fund.
     if matches!(
         treatment,
-        SuggestedTreatment::Transfer | SuggestedTreatment::CountAsIncome
+        SuggestedTreatment::Transfer
+            | SuggestedTreatment::CountAsIncome
+            | SuggestedTreatment::BudgetedIncome
     ) {
         return TriageSuggestion {
             transaction_id: row.id.clone(),
@@ -752,6 +778,7 @@ fn parse_treatment(raw: &str) -> SuggestedTreatment {
         "spread_over_months" | "spread" => SuggestedTreatment::SpreadOverMonths,
         "transfer" => SuggestedTreatment::Transfer,
         "count_as_income" | "income" => SuggestedTreatment::CountAsIncome,
+        "budgeted_income" | "paycheck" => SuggestedTreatment::BudgetedIncome,
         _ => SuggestedTreatment::PayDirectly,
     }
 }
@@ -842,6 +869,18 @@ fn looks_like_transfer(description: &str) -> bool {
         || lower.contains("e-pay")
         || contains_whole_word(description, "epay")
         || (lower.contains("transfer") && !lower.contains("wire"))
+}
+
+fn looks_like_payroll(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("payroll")
+        || lower.contains("direct dep")
+        || lower.contains("salary")
+        || lower.contains("paycheck")
+        || contains_whole_word(description, "adp")
+        || contains_whole_word(description, "gusto")
+        || contains_whole_word(description, "paychex")
+        || contains_whole_word(description, "workday")
 }
 
 fn looks_like_income(description: &str) -> bool {
@@ -1365,5 +1404,34 @@ mod tests {
         }];
         let norm_car = validate_and_normalize_suggestions(raw_car, &rows, &cats, &funds);
         assert_eq!(norm_car[0].treatment, SuggestedTreatment::PayDirectly);
+    }
+
+    #[test]
+    fn payroll_inflow_suggests_budgeted_income_and_rejects_outflow() {
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+        let rows = vec![
+            TriagePromptRow {
+                id: "tx-pay".to_owned(),
+                date: "2026-12-01".to_owned(),
+                amount: money("3000.00"),
+                description: "ACME CORP PAYROLL DIRECT DEP".to_owned(),
+                suggested_transfer: false,
+                suggested_income: false,
+            },
+            TriagePromptRow {
+                id: "tx-neg".to_owned(),
+                date: "2026-12-01".to_owned(),
+                amount: money("-50.00"),
+                description: "ADP FEE".to_owned(),
+                suggested_transfer: false,
+                suggested_income: false,
+            },
+        ];
+
+        let out = suggest_triage_heuristic(&rows, &cats, &funds);
+        assert_eq!(out[0].treatment, SuggestedTreatment::BudgetedIncome);
+        assert!(out[0].category_id.is_none());
+        assert_eq!(out[1].treatment, SuggestedTreatment::PayDirectly);
     }
 }

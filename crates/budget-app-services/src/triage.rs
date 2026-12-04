@@ -116,8 +116,8 @@ impl From<&Transaction> for PendingTransaction {
     }
 }
 
-/// The treatment applied to a pending transaction at triage (`SPEC §7` / `§4.9` /
-/// `§4.11` / `§4.12`): exactly one of the five settlement paths.
+/// The treatment applied to a pending transaction at triage (`SPEC §7` / `§4.8` /
+/// `§4.9` / `§4.11` / `§4.12`): exactly one of the six settlement paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Treatment {
     /// (a) Pay from a savings accrual — a fund DRAW from a savings/surplus fund.
@@ -171,6 +171,12 @@ pub enum Treatment {
     ///
     /// [`counts_in_month_expense_remaining`]: budget_domain::predicates::counts_in_month_expense_remaining
     CountAsIncome,
+    /// (f) Paycheck / budgeted income (`SPEC §4.8`). Marks the positive inflow
+    /// with `income_kind = Budgeted` so it reconciles against `expected_income`
+    /// at month rollover (`actual_income - expected_income`) and is NEVER
+    /// double-counted as unexpected income. Assigns no category and touches no
+    /// fund or obligation; requires a strictly positive amount.
+    BudgetedIncome,
 }
 
 /// The input to one atomic triage action (`SPEC §7` / `§4.11`).
@@ -335,25 +341,41 @@ impl TriageService {
             ));
         }
 
-        // The Transfer treatment (SPEC §4.11 D10) is structurally different from the
-        // three expense treatments: it sets is_transfer=true, assigns NO category, and
-        // touches NO fund/obligation. Handle it on its own path so the category-
-        // required expense flow stays untouched.
-        if input.treatment == Treatment::Transfer {
-            return self.triage_transfer(txn, input.comment, now).await;
-        }
-        // The CountAsIncome treatment (SPEC §4.12) is likewise structurally different:
-        // it sets income_kind=New, assigns NO category, and touches NO fund/obligation.
-        // Own path, before category resolution.
-        if input.treatment == Treatment::CountAsIncome {
-            return self.triage_income(txn, input.comment, now).await;
+        // Non-expense paths (Transfer, CountAsIncome, BudgetedIncome) assign no
+        // category and touch no fund/obligation — dispatch before category resolution.
+        match input.treatment {
+            Treatment::Transfer => return self.triage_transfer(txn, input.comment, now).await,
+            Treatment::CountAsIncome => {
+                return self
+                    .triage_income(
+                        txn,
+                        input.comment,
+                        budget_domain::enums::IncomeKind::New,
+                        now,
+                    )
+                    .await;
+            }
+            Treatment::BudgetedIncome => {
+                return self
+                    .triage_income(
+                        txn,
+                        input.comment,
+                        budget_domain::enums::IncomeKind::Budgeted,
+                        now,
+                    )
+                    .await;
+            }
+            Treatment::PayDirectly
+            | Treatment::PayFromSavings { .. }
+            | Treatment::SpreadOverMonths { .. } => {}
         }
 
         // Expense treatments require a category — categorizing is what removes the row
         // from the inbox for these three paths.
         let category_id = input.category_id.ok_or_else(|| {
             DomainError::Invariant(
-                "a category is required for every triage treatment except Transfer".to_owned(),
+                "a category is required for every triage treatment except Transfer and income"
+                    .to_owned(),
             )
         })?;
 
@@ -375,10 +397,10 @@ impl TriageService {
                 // catch-all that could silently swallow a future treatment.
                 unreachable!("Transfer is handled before category resolution")
             }
-            Treatment::CountAsIncome => {
+            Treatment::CountAsIncome | Treatment::BudgetedIncome => {
                 // Unreachable: handled above on its own path before category resolution
                 // (same reasoning as Transfer). Explicit arm keeps the match exhaustive.
-                unreachable!("CountAsIncome is handled before category resolution")
+                unreachable!("income treatments are handled before category resolution")
             }
             Treatment::PayDirectly => {
                 // The default: the row's own amount is the in-month expense.
@@ -518,6 +540,7 @@ impl TriageService {
         &self,
         mut txn: Transaction,
         comment: Option<String>,
+        income_kind: budget_domain::enums::IncomeKind,
         now: DateTime<Utc>,
     ) -> Result<TriageOutcome, DomainError> {
         // Income is money coming IN. Reject a non-positive amount so an outflow can
@@ -525,14 +548,14 @@ impl TriageService {
         // rolling Other).
         if txn.amount <= budget_domain::money::Money::ZERO {
             return Err(DomainError::Invariant(format!(
-                "CountAsIncome requires a positive (inflow) amount, got {}",
+                "income triage requires a positive (inflow) amount, got {}",
                 txn.amount
             )));
         }
-        // The ONLY mutations: mark it a NEW income flow and set the optional comment.
-        // category_id stays None (income needs no category); is_fund_draw / is_transfer
-        // stay false — income is neither a fund draw nor a transfer.
-        txn.income_kind = Some(budget_domain::enums::IncomeKind::New);
+        // The ONLY mutations: mark the requested income kind (New vs Budgeted)
+        // and set the optional comment. category_id stays None; is_fund_draw /
+        // is_transfer stay false.
+        txn.income_kind = Some(income_kind);
         txn.comment = comment;
         txn.updated_at = now;
         let txn_id = txn.id;

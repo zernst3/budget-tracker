@@ -3,6 +3,7 @@
 
 mod account;
 mod assistant_panel;
+mod budget_settings_panel;
 mod ledger;
 mod login;
 mod pending;
@@ -10,6 +11,7 @@ mod portfolio_review;
 
 pub use account::AccountView;
 pub use assistant_panel::BudgetAssistantPanel;
+pub use budget_settings_panel::BudgetSettingsPanel;
 pub use ledger::LedgerView;
 pub use login::Login;
 pub use pending::PendingView;

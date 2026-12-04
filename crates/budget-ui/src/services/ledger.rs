@@ -151,6 +151,24 @@ pub struct EnvelopeSummaryDto {
     /// The rolling "Other" balance (`SPEC §4.3`): the rollover bucket category's
     /// spent (prior-month carryover plus any in-month Other entries). Signed.
     pub rolling_other: Money,
+    /// Expected monthly budgeted income from `PaycheckConfig` (`SPEC §4.8`).
+    pub expected_income: Money,
+    /// Settled/expected budgeted paycheck inflows received so far this month
+    /// (`IncomeKind::Budgeted`).
+    pub budgeted_income_actual: Money,
+    /// Settled/expected unplanned inflows received this month (`IncomeKind::New`,
+    /// e.g. cashback/points).
+    pub new_income_actual: Money,
+    /// Effective month income (`max(expected_income, budgeted_income_actual) +
+    /// new_income_actual`) — reconciles paychecks against expected income without
+    /// double-counting.
+    pub effective_income: Money,
+    /// Signed sum of this month's counted non-income, non-rollover expenses
+    /// (negative = outflow; excludes transfers and fund draws).
+    pub month_expenses: Money,
+    /// `effective_income + month_expenses` (exact Decimal; positive = surplus,
+    /// negative = deficit).
+    pub income_minus_expenses: Money,
 }
 
 /// One category's envelope row (`SPEC §7`): budgeted / spent / remaining.
@@ -170,6 +188,8 @@ pub struct EnvelopeCategoryDto {
     pub remaining: Money,
     /// `true` for the rollover ("Other") bucket category.
     pub is_rollover: bool,
+    /// `true` when this category uses the "assumed expense" (`Fixed`) placeholder.
+    pub is_assumed_expense: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -394,13 +414,21 @@ pub async fn get_envelope_summary(
 ) -> Result<EnvelopeSummaryDto, dioxus::prelude::ServerFnError> {
     use std::collections::HashMap;
 
+    use budget_app_services::IncomeExpectation;
     use budget_domain::{CategoryId, MonthStatus};
 
-    use crate::server_state::MonthViewState;
+    use crate::server_state::{MonthViewState, SettingsState};
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
     let state = MonthViewState::extract().await?;
+    let expected_income = match SettingsState::try_extract().await {
+        Some(settings) => {
+            settings.ensure_loaded(user.id()).await;
+            settings.live_income.expected_income(user.id(), year, month)
+        }
+        None => Money::ZERO,
+    };
 
     let Some(db_month) = state
         .months
@@ -415,38 +443,141 @@ pub async fn get_envelope_summary(
             is_open: false,
             categories: vec![],
             rolling_other: Money::ZERO,
+            expected_income,
+            budgeted_income_actual: Money::ZERO,
+            new_income_actual: Money::ZERO,
+            effective_income: expected_income,
+            month_expenses: Money::ZERO,
+            income_minus_expenses: expected_income,
         });
     };
 
-    let categories = state
-        .budgets
-        .list_categories(db_month.budget_id)
-        .await
-        .map_err(|e| internal_error(&e))?;
+    // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+    let (categories, spent_rows, month_txns, buffer_financed_ids) = tokio::try_join!(
+        async {
+            state
+                .budgets
+                .list_categories(db_month.budget_id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        async {
+            state
+                .transactions
+                .category_spent_for_month(db_month.id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        async {
+            state
+                .transactions
+                .list_for_month(db_month.id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        async {
+            state
+                .funds
+                .list_buffer_financed_transaction_ids(user.id())
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+    )?;
 
-    // Single-query per-category counting sums (DB-NPLUSONE-1). The aggregate
-    // already applies the inclusion polarity and excludes matched placeholders
-    // (BUDGET-SETTLE-ON-MATCH-1) in SQL.
-    let spent_rows = state
-        .transactions
-        .category_spent_for_month(db_month.id)
-        .await
-        .map_err(|e| internal_error(&e))?;
     let spent_map: HashMap<CategoryId, Money> = spent_rows
         .into_iter()
         .map(|cs| (cs.category_id, cs.spent))
         .collect();
 
+    let is_open = db_month.status == MonthStatus::Open;
     let (rows, rolling_other) = build_envelope_rows(&categories, &spent_map);
+    let flow = compute_month_income_and_expenses(
+        &month_txns,
+        &buffer_financed_ids,
+        expected_income,
+        is_open,
+    );
 
     Ok(EnvelopeSummaryDto {
         year,
         month,
         month_exists: true,
-        is_open: db_month.status == MonthStatus::Open,
+        is_open,
         categories: rows,
         rolling_other,
+        expected_income,
+        budgeted_income_actual: flow.budgeted_income_actual,
+        new_income_actual: flow.new_income_actual,
+        effective_income: flow.effective_income,
+        month_expenses: flow.month_expenses,
+        income_minus_expenses: flow.income_minus_expenses,
     })
+}
+
+/// Pure income-vs-expense summary figures for one month (`BUDGET-MONEY-1`,
+/// `SPEC §4.8`).
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonthCashflowSummary {
+    budgeted_income_actual: Money,
+    new_income_actual: Money,
+    effective_income: Money,
+    month_expenses: Money,
+    income_minus_expenses: Money,
+}
+
+/// Compute exact-Decimal income, expenses, and `income - expenses` for a month
+/// without double-counting regular paychecks against `expected_income`.
+///
+/// For an OPEN month (`is_open = true`), uses `max(expected_income, budgeted_income_actual)`
+/// so mid-month cashflow does not flash red before the 2nd paycheck lands; for
+/// a CLOSED month, uses `budgeted_income_actual` directly so shortfalls match
+/// the committed D5 rollover net.
+#[cfg(feature = "server")]
+fn compute_month_income_and_expenses(
+    transactions: &[budget_domain::Transaction],
+    buffer_financed_ids: &[budget_domain::TransactionId],
+    expected_income: Money,
+    is_open: bool,
+) -> MonthCashflowSummary {
+    use budget_domain::enums::IncomeKind;
+    use budget_domain::{counts_in_budget, counts_in_month_expense_remaining};
+
+    let mut budgeted_income_actual = Money::ZERO;
+    let mut new_income_actual = Money::ZERO;
+    let mut month_expenses = Money::ZERO;
+
+    for t in transactions {
+        if !counts_in_budget(t.status) || t.is_matched_placeholder() || t.is_transfer {
+            continue;
+        }
+        match t.income_kind {
+            Some(IncomeKind::Budgeted) => budgeted_income_actual += t.amount,
+            Some(IncomeKind::New) => new_income_actual += t.amount,
+            None => {
+                if !t.is_rollover && counts_in_month_expense_remaining(t, &[], buffer_financed_ids)
+                {
+                    month_expenses += t.amount;
+                }
+            }
+        }
+    }
+
+    let base_income = if is_open && expected_income > budgeted_income_actual {
+        expected_income
+    } else {
+        budgeted_income_actual
+    };
+    let effective_income = base_income + new_income_actual;
+    let income_minus_expenses = effective_income + month_expenses;
+
+    MonthCashflowSummary {
+        budgeted_income_actual,
+        new_income_actual,
+        effective_income,
+        month_expenses,
+        income_minus_expenses,
+    }
 }
 
 /// Pure envelope-row core (`SPEC §7` / `§4.5`): turn the categories + their
@@ -488,6 +619,7 @@ fn build_envelope_rows(
             spent,
             remaining,
             is_rollover: cat.is_rollover_bucket,
+            is_assumed_expense: matches!(cat.grp, budget_domain::enums::CategoryGrp::Fixed),
         });
     }
 
@@ -544,7 +676,7 @@ mod tests {
     use chrono::{NaiveDate, Utc};
     use rust_decimal::Decimal;
 
-    use super::{build_days, build_envelope_rows};
+    use super::{build_days, build_envelope_rows, compute_month_income_and_expenses};
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
@@ -912,5 +1044,60 @@ mod tests {
         assert_eq!(rolling, Money::from_minor(21_200));
         let other_row = rows.iter().find(|r| r.is_rollover).expect("rollover row");
         assert_eq!(other_row.spent, Money::from_minor(21_200));
+    }
+
+    #[test]
+    fn month_income_and_expenses_never_double_counts_paychecks() {
+        use budget_domain::enums::IncomeKind;
+
+        let expected = Money::from_minor(600_000); // $6,000 budgeted (2 x $3,000)
+        let cat = CategoryId::generate();
+
+        let mut pay1 = txn(day(2026, 12, 1), None, Money::from_minor(300_000));
+        pay1.income_kind = Some(IncomeKind::Budgeted);
+        let mut pay2 = txn(day(2026, 12, 15), None, Money::from_minor(300_000));
+        pay2.income_kind = Some(IncomeKind::Budgeted);
+        let mut cashback = txn(day(2026, 12, 10), None, Money::from_minor(5_000));
+        cashback.income_kind = Some(IncomeKind::New);
+        let rent = txn(day(2026, 12, 1), Some(cat), Money::from_minor(-300_000));
+        let mut transfer = txn(day(2026, 12, 5), None, Money::from_minor(-120_000));
+        transfer.is_transfer = true;
+
+        // Mid-month (open, 1 paycheck received): effective income = $6,000 + $50 cashback = $6,050.
+        let mid = compute_month_income_and_expenses(
+            &[
+                pay1.clone(),
+                cashback.clone(),
+                rent.clone(),
+                transfer.clone(),
+            ],
+            &[],
+            expected,
+            true,
+        );
+        assert_eq!(mid.effective_income, Money::from_minor(605_000));
+        assert_eq!(mid.month_expenses, Money::from_minor(-300_000));
+        assert_eq!(mid.income_minus_expenses, Money::from_minor(305_000));
+
+        // Closed month with shortfall (only 1 paycheck received): uses actual ($3,050), not expected.
+        let closed_short = compute_month_income_and_expenses(
+            &[pay1.clone(), cashback.clone(), rent.clone()],
+            &[],
+            expected,
+            false,
+        );
+        assert_eq!(closed_short.effective_income, Money::from_minor(305_000));
+        assert_eq!(closed_short.income_minus_expenses, Money::from_minor(5_000));
+
+        // End of month (both paychecks received): STILL $6,050 (never $12,050!).
+        let full = compute_month_income_and_expenses(
+            &[pay1, pay2, cashback, rent, transfer],
+            &[],
+            expected,
+            true,
+        );
+        assert_eq!(full.budgeted_income_actual, Money::from_minor(600_000));
+        assert_eq!(full.effective_income, Money::from_minor(605_000));
+        assert_eq!(full.income_minus_expenses, Money::from_minor(305_000));
     }
 }

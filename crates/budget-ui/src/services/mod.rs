@@ -17,6 +17,7 @@
 pub mod account;
 pub mod assistant;
 pub mod auth;
+pub mod budget_settings;
 mod health;
 pub mod ledger;
 pub mod ledger_edit;
@@ -38,6 +39,10 @@ pub use assistant::{
     propose_budget_action,
 };
 pub use auth::{LoginRequest, current_user, login, logout};
+pub use budget_settings::{
+    BudgetCategorySettingDto, BudgetSettingsDto, IncomeSettingDto, UpdateCategorySettingRequest,
+    get_budget_settings, save_category_setting, save_monthly_income,
+};
 pub use health::health;
 pub use ledger::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, LedgerTransactionDto, MonthLedgerDto,

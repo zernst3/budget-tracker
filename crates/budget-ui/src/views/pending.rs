@@ -93,6 +93,10 @@ enum TreatmentChoice {
     /// (e) Count as income — a points/cashback redemption or other unplanned inflow
     /// (`SPEC §4.12`). Sets `income_kind = New`; requires no category and no fund.
     CountAsIncome,
+    /// (f) Paycheck / budgeted income (`SPEC §4.8`). Sets `income_kind = Budgeted`
+    /// so it reconciles against expected income at month rollover without
+    /// double-counting; requires no category and no fund.
+    BudgetedIncome,
 }
 
 impl TreatmentChoice {
@@ -103,6 +107,7 @@ impl TreatmentChoice {
             "spread" => Self::SpreadOverMonths,
             "transfer" => Self::Transfer,
             "income" => Self::CountAsIncome,
+            "paycheck" => Self::BudgetedIncome,
             _ => Self::PayDirectly,
         }
     }
@@ -115,6 +120,7 @@ impl TreatmentChoice {
             Self::SpreadOverMonths => "spread",
             Self::Transfer => "transfer",
             Self::CountAsIncome => "income",
+            Self::BudgetedIncome => "paycheck",
         }
     }
 }
@@ -564,9 +570,12 @@ fn PendingRowCard(
                 // (SPEC §4.11 D10) and CountAsIncome (SPEC §4.12), neither of which
                 // carries a category; hiding the dead-end affordance per
                 // PROC-HIDE-DEAD-END-1.
-                if treatment != TreatmentChoice::Transfer
-                    && treatment != TreatmentChoice::CountAsIncome
-                {
+                if !matches!(
+                    treatment,
+                    TreatmentChoice::Transfer
+                        | TreatmentChoice::CountAsIncome
+                        | TreatmentChoice::BudgetedIncome
+                ) {
                     label { class: "field-label",
                         "Category"
                         select {
@@ -609,6 +618,7 @@ fn PendingRowCard(
                         option { value: "savings", selected: treatment == TreatmentChoice::PayFromSavings, "Pay from savings" }
                         option { value: "spread", selected: treatment == TreatmentChoice::SpreadOverMonths, "Spread over months" }
                         option { value: "transfer", selected: treatment == TreatmentChoice::Transfer, "Transfer / card payment (not an expense)" }
+                        option { value: "paycheck", selected: treatment == TreatmentChoice::BudgetedIncome, "Paycheck (budgeted income)" }
                         option { value: "income", selected: treatment == TreatmentChoice::CountAsIncome, "Count as income (points / cashback)" }
                     }
                     // SPEC §4.11 D10 / BUDGET-TRANSFER-EXCLUDE-1: show a hint when
@@ -759,12 +769,14 @@ fn validate_draft(draft: &RowDraft) -> Option<(Option<String>, TreatmentDto, Opt
         TreatmentChoice::Transfer => TreatmentDto::Transfer,
         // SPEC §4.12: CountAsIncome requires neither a category nor a fund.
         TreatmentChoice::CountAsIncome => TreatmentDto::CountAsIncome,
+        // SPEC §4.8: BudgetedIncome requires neither a category nor a fund.
+        TreatmentChoice::BudgetedIncome => TreatmentDto::BudgetedIncome,
     };
-    // Category is required for the expense treatments only; Transfer (§4.11) and
-    // CountAsIncome (§4.12) carry none.
+    // Category is required for the expense treatments only; Transfer and income
+    // treatments carry none.
     let category_id = if matches!(
         treatment,
-        TreatmentDto::Transfer | TreatmentDto::CountAsIncome
+        TreatmentDto::Transfer | TreatmentDto::CountAsIncome | TreatmentDto::BudgetedIncome
     ) {
         None
     } else {
@@ -836,6 +848,12 @@ fn apply_suggestions_to_drafts(
             }
             TreatmentDto::CountAsIncome => {
                 entry.treatment = TreatmentChoice::CountAsIncome;
+                entry.category_id.clear();
+                entry.fund_id.clear();
+                entry.months.clear();
+            }
+            TreatmentDto::BudgetedIncome => {
+                entry.treatment = TreatmentChoice::BudgetedIncome;
                 entry.category_id.clear();
                 entry.fund_id.clear();
                 entry.months.clear();
@@ -924,6 +942,24 @@ mod tests {
         let (cat, treatment, _) = validate_draft(&d).expect("income with no category is valid");
         assert_eq!(cat, None, "CountAsIncome carries no category");
         assert_eq!(treatment, TreatmentDto::CountAsIncome);
+    }
+
+    #[test]
+    fn budgeted_income_needs_no_category_or_fund_and_round_trips() {
+        assert_eq!(
+            TreatmentChoice::from_value("paycheck"),
+            TreatmentChoice::BudgetedIncome
+        );
+        assert_eq!(TreatmentChoice::BudgetedIncome.as_value(), "paycheck");
+
+        let d = RowDraft {
+            treatment: TreatmentChoice::BudgetedIncome,
+            ..Default::default()
+        };
+        let (cat, treatment, _) =
+            validate_draft(&d).expect("budgeted income with no category is valid");
+        assert_eq!(cat, None);
+        assert_eq!(treatment, TreatmentDto::BudgetedIncome);
     }
 
     #[test]

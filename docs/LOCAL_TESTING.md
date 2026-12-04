@@ -199,8 +199,8 @@ Open `http://localhost:8080` in your browser.
 
 ### Adding an authenticator device (the `/account` screen)
 
-Once signed in, the **Account** nav link opens `/account`, which renders your
-CURRENT TOTP second factor as a **scannable QR code** plus the Base32 secret for
+Once signed in, the **Settings** nav link opens `/account`, which displays
+your Budget & Income settings above your CURRENT TOTP second factor as a **scannable QR code** plus the Base32 secret for
 manual entry. Point your phone authenticator app at it to add a device — this
 displays the existing secret (it does not rotate it), so your other devices keep
 working. This is the production-safe way to enroll a new authenticator: the
@@ -512,6 +512,13 @@ names (`BUDGET-PLAID-TOKEN-VAULT-1`), so Plaid stays on `PLAID_MODE=mock` locall
   **Ask Assistant** to preview the exact validated proposal, then click
   **Confirm & Apply** to execute through `FundService` / `ExpectedExpenseService`
   and refresh the Ledger & Envelope Summary immediately.
+- **Budget & Income Settings (on `/account` -> `Settings` nav tab):** Enter
+  your **Expected Monthly Income** (2 equal semimonthly paychecks/month — updates
+  both the Ledger's **Income − Expenses** summary and month-end rollover
+  immediately without restarting the server) and configure every category's
+  monthly `$` budget + **"Assumed expense"** (`Fixed` placeholder) toggle. On
+  `/pending`, tag regular payroll deposits as **Paycheck (budgeted income)** so
+  they reconcile against your expected income without double-counting.
 - **Brokerage positions (3+ accounts):** Drop raw Fidelity/Vanguard/Schwab CSVs
   into `./imports/portfolio/` (configurable via `PORTFOLIO_CSV_DIR`) and click
   **Scan Portfolio CSV Folder** on `/portfolio`. Multi-account CSVs split by

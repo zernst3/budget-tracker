@@ -951,6 +951,128 @@ pub async fn resolve_income_expectation(
     }
 }
 
+/// Thread-safe, hot-swappable [`IncomeExpectation`](budget_app_services::IncomeExpectation)
+/// wrapper so updating `paycheck_config` in the Settings UI immediately takes
+/// effect in both Ledger summaries and month rollover without a server restart
+/// (`ORCH-ONE-WAY-DOOR-1`: keeps the sync infallible trait unchanged).
+pub struct LiveIncomeExpectation {
+    inner: std::sync::RwLock<Arc<dyn budget_app_services::IncomeExpectation>>,
+}
+
+impl LiveIncomeExpectation {
+    /// Wrap an initial [`IncomeExpectation`](budget_app_services::IncomeExpectation).
+    #[must_use]
+    pub fn new(initial: Arc<dyn budget_app_services::IncomeExpectation>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(initial),
+        }
+    }
+
+    /// Atomically replace the active expectation (called after saving updated
+    /// `paycheck_config`).
+    pub fn replace(&self, next: Arc<dyn budget_app_services::IncomeExpectation>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+    }
+
+    fn current(&self) -> Arc<dyn budget_app_services::IncomeExpectation> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&*guard)
+    }
+}
+
+impl budget_app_services::IncomeExpectation for LiveIncomeExpectation {
+    fn expected_income(
+        &self,
+        user: budget_domain::ids::UserId,
+        year: i32,
+        month: i32,
+    ) -> budget_domain::money::Money {
+        self.current().expected_income(user, year, month)
+    }
+
+    fn is_trustworthy(&self) -> bool {
+        self.current().is_trustworthy()
+    }
+}
+
+/// Server state for budget & income settings server functions (`SPEC §4.8`).
+///
+/// Holds the [`PaycheckConfigRepository`](budget_domain::repositories::PaycheckConfigRepository)
+/// and the shared [`LiveIncomeExpectation`] handle so saving monthly income in
+/// the UI updates both Postgres and the live rollover/ledger expectation in one step.
+#[derive(Clone)]
+pub struct SettingsState {
+    /// Persistence for the user's `paycheck_config` row.
+    pub paychecks: Arc<dyn budget_domain::repositories::PaycheckConfigRepository>,
+    /// Shared hot-swappable income expectation wired into `MonthLifecycleService`.
+    pub live_income: Arc<LiveIncomeExpectation>,
+}
+
+impl SettingsState {
+    /// Assemble from repository and shared live income expectation.
+    #[must_use]
+    pub fn new(
+        paychecks: Arc<dyn budget_domain::repositories::PaycheckConfigRepository>,
+        live_income: Arc<LiveIncomeExpectation>,
+    ) -> Self {
+        Self {
+            paychecks,
+            live_income,
+        }
+    }
+
+    /// Extract `SettingsState` from the current server-function request.
+    ///
+    /// # Errors
+    /// Returns HTTP 500 when the extension is absent (wiring fault).
+    pub async fn extract() -> Result<Self, dioxus::prelude::ServerFnError> {
+        use dioxus::fullstack::FullstackContext;
+        use dioxus::fullstack::axum::Extension;
+
+        let Extension(state) = FullstackContext::extract::<Extension<Self>, _>()
+            .await
+            .map_err(|_| dioxus::prelude::ServerFnError::ServerError {
+                message: "settings state unavailable (wiring fault)".to_owned(),
+                code: 500,
+                details: None,
+            })?;
+        Ok(state)
+    }
+
+    /// Try to extract `SettingsState`, returning `None` when not mounted (e.g.
+    /// in isolated unit/integration tests that only mount `MonthViewState`).
+    pub async fn try_extract() -> Option<Self> {
+        use dioxus::fullstack::FullstackContext;
+        use dioxus::fullstack::axum::Extension;
+
+        FullstackContext::extract::<Extension<Self>, _>()
+            .await
+            .ok()
+            .map(|Extension(state)| state)
+    }
+
+    /// Lazily hydrate `live_income` from Postgres for `user_id` if startup
+    /// booted without `BUDGET_USER_EMAIL` (still on `UnwiredIncomeStub`).
+    pub async fn ensure_loaded(&self, user_id: budget_domain::ids::UserId) {
+        use budget_app_services::IncomeExpectation;
+
+        if self.live_income.is_trustworthy() {
+            return;
+        }
+        let loaded = resolve_income_expectation(Some(user_id), self.paychecks.as_ref()).await;
+        if loaded.is_trustworthy() {
+            self.live_income.replace(loaded);
+        }
+    }
+}
+
 /// Pure `AI_MODE` parser so local/mock/production routing is unit-tested
 /// without mutating process env (`ORCH-NEW-PATH-TESTS-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1049,5 +1171,26 @@ mod tests {
         // Missing user -> safe fallback to untrustworthy UnwiredIncomeStub.
         let no_user = resolve_income_expectation(None, &FakePaycheckRepo(None)).await;
         assert!(!no_user.is_trustworthy());
+    }
+
+    #[test]
+    fn live_income_expectation_swaps_atomically() {
+        use budget_app_services::{
+            IncomeExpectation, SemimonthlyFixedExpectation, UnwiredIncomeStub,
+        };
+
+        let uid = UserId::generate();
+        let live = LiveIncomeExpectation::new(Arc::new(UnwiredIncomeStub::new()));
+        assert!(!live.is_trustworthy());
+        assert_eq!(live.expected_income(uid, 2026, 12), Money::ZERO);
+
+        live.replace(Arc::new(SemimonthlyFixedExpectation::new(
+            Money::from_minor(300_000),
+        )));
+        assert!(live.is_trustworthy());
+        assert_eq!(
+            live.expected_income(uid, 2026, 12),
+            Money::from_minor(600_000)
+        );
     }
 }

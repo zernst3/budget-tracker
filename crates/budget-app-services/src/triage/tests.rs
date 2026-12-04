@@ -1313,3 +1313,72 @@ async fn ordinary_plaid_category_does_not_suggest_income() {
         "INCOME_WAGES must NOT suggest triage income (it reconciles via paycheck_config)"
     );
 }
+
+#[tokio::test]
+async fn budgeted_income_tags_paycheck_and_reconciles_without_double_counting() {
+    use budget_domain::enums::IncomeKind;
+
+    let h = harness();
+    let paycheck = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(300_000));
+    let pay_id = paycheck.id;
+    h.transactions.insert(paycheck);
+
+    let outcome = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: pay_id,
+                category_id: None,
+                comment: Some("Mid-month paycheck".to_owned()),
+                treatment: Treatment::BudgetedIncome,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("budgeted income triage succeeds");
+    assert_eq!(outcome.transaction_id, pay_id);
+    assert!(outcome.obligation_id.is_none());
+
+    let saved = h.transactions.get(pay_id);
+    assert_eq!(saved.income_kind, Some(IncomeKind::Budgeted));
+    assert!(saved.category_id.is_none());
+    assert!(!saved.is_transfer);
+    assert!(!counts_in_month_expense_remaining(&saved, &[], &[]));
+
+    // Leaves the pending inbox immediately.
+    let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(inbox.is_empty());
+
+    // Two identical $3,000 paychecks reconcile against $6,000 expected income to $0 variance.
+    let expected = Money::from_minor(600_000);
+    let actual = Money::from_minor(300_000) + Money::from_minor(300_000);
+    let expenses = Money::from_minor(-450_000);
+    assert_eq!(
+        crate::net_leftover(actual, expected, expenses),
+        expenses,
+        "exact paychecks must never double-count as unexpected income"
+    );
+}
+
+#[tokio::test]
+async fn budgeted_income_rejects_non_positive_amounts() {
+    let h = harness();
+    let outflow = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-5_000));
+    let id = outflow.id;
+    h.transactions.insert(outflow);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: id,
+                category_id: None,
+                comment: None,
+                treatment: Treatment::BudgetedIncome,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("outflow cannot be triaged as BudgetedIncome");
+    assert!(matches!(err, DomainError::Invariant(_)));
+}

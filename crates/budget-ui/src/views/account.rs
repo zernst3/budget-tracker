@@ -17,9 +17,11 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::{logout, totp_enrollment};
+use crate::views::BudgetSettingsPanel;
 
-/// Account & security page: add an authenticator device by scanning the QR for
-/// the current TOTP second factor.
+/// Budget settings + account security page (`/account`): configure expected
+/// monthly income, per-category budgets & assumed-expense flags, and view the
+/// current TOTP authenticator QR code.
 #[component]
 #[must_use]
 pub fn AccountView() -> Element {
@@ -40,7 +42,9 @@ pub fn AccountView() -> Element {
             NavBar { on_signout }
 
             main { class: "page-content",
-                h1 { class: "page-title", "Account & security" }
+                h1 { class: "page-title", "Budget & account settings" }
+
+                BudgetSettingsPanel {}
 
                 section { class: "account-card",
                     h2 { class: "account-card__title", "Authenticator app" }

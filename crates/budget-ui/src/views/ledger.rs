@@ -421,6 +421,10 @@ pub fn LedgerView() -> Element {
         Some(Ok(dto)) if dto.month_exists => Some(dto.month_total_expense),
         _ => None,
     };
+    let month_net = match &*summary.read() {
+        Some(Ok(dto)) if dto.month_exists => Some(dto.income_minus_expenses),
+        _ => None,
+    };
     let refresh_val = refresh();
 
     rsx! {
@@ -433,6 +437,7 @@ pub fn LedgerView() -> Element {
                 MonthNavBar {
                     label,
                     month_total,
+                    month_net,
                     on_prev: move |()| { nav_year.set(py); nav_month.set(pm); },
                     on_next: move |()| { nav_year.set(ny); nav_month.set(nm); },
                 }
@@ -491,6 +496,7 @@ pub fn LedgerView() -> Element {
 fn MonthNavBar(
     label: String,
     month_total: Option<budget_domain::Money>,
+    month_net: Option<budget_domain::Money>,
     on_prev: EventHandler<()>,
     on_next: EventHandler<()>,
 ) -> Element {
@@ -507,16 +513,33 @@ fn MonthNavBar(
                 onclick: move |_| on_next.call(()),
                 "Next >"
             }
-            if let Some(total) = month_total {
-                span { class: "month-nav__total",
-                    span { class: "envelope-rolling-label", "Month expenses:" }
-                    span {
-                        class: if total.is_negative() {
-                            "month-nav__total-val amount--negative"
-                        } else {
-                            "month-nav__total-val amount--positive"
-                        },
-                        "{fmt_currency(total)}"
+            if month_total.is_some() || month_net.is_some() {
+                div { class: "month-nav__totals",
+                    if let Some(total) = month_total {
+                        span { class: "month-nav__total",
+                            span { class: "envelope-rolling-label", "Expenses:" }
+                            span {
+                                class: if total.is_negative() {
+                                    "month-nav__total-val amount--negative"
+                                } else {
+                                    "month-nav__total-val amount--positive"
+                                },
+                                "{fmt_currency(total)}"
+                            }
+                        }
+                    }
+                    if let Some(net) = month_net {
+                        span { class: "month-nav__total",
+                            span { class: "envelope-rolling-label", "Income − Expenses:" }
+                            span {
+                                class: if net.is_negative() {
+                                    "month-nav__total-val amount--negative"
+                                } else {
+                                    "month-nav__total-val amount--positive"
+                                },
+                                "{fmt_currency(net)}"
+                            }
+                        }
                     }
                 }
             }
@@ -596,13 +619,31 @@ fn EnvelopeSummary(
                                 } else {
                                     "amount amount--positive"
                                 };
+                                let net_class = if dto.income_minus_expenses.is_negative() {
+                                    "amount amount--negative"
+                                } else {
+                                    "amount amount--positive"
+                                };
+                                let received_total =
+                                    dto.budgeted_income_actual + dto.new_income_actual;
                                 rsx! {
                                     tfoot {
                                         tr { class: "envelope-row--total",
-                                            td { "Month total (excl. Other)" }
+                                            td { "Category total (excl. Other)" }
                                             td { class: "amount", "{fmt_currency(tot_budgeted)}" }
                                             td { class: "amount", "{fmt_currency(tot_spent)}" }
                                             td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
+                                        }
+                                        tr { class: "envelope-row--cashflow",
+                                            td {
+                                                "Income − Expenses "
+                                                span { class: "envelope-toggle__hint",
+                                                    "(received {fmt_currency(received_total)})"
+                                                }
+                                            }
+                                            td { class: "amount", "{fmt_currency(dto.effective_income)}" }
+                                            td { class: "amount", "{fmt_currency(dto.month_expenses)}" }
+                                            td { class: "{net_class}", "{fmt_currency(dto.income_minus_expenses)}" }
                                         }
                                     }
                                 }
@@ -632,7 +673,15 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
     };
     rsx! {
         tr { class: "{row_class}",
-            td { "{cat.name}" }
+            td {
+                "{cat.name}"
+                if cat.is_assumed_expense {
+                    span { class: "settings-badge", "Assumed" }
+                }
+                if cat.is_rollover {
+                    span { class: "settings-badge", "Rollover" }
+                }
+            }
             td { class: "amount", "{fmt_currency(cat.budgeted)}" }
             td { class: "amount", "{fmt_currency(cat.spent)}" }
             td { class: "{remaining_class}", "{fmt_currency(cat.remaining)}" }
@@ -952,6 +1001,7 @@ mod inline_edit_tests {
                 spent: m("-3000.00"),
                 remaining: m("0.00"),
                 is_rollover: false,
+                is_assumed_expense: true,
             },
             EnvelopeCategoryDto {
                 id: "2".to_owned(),
@@ -960,6 +1010,7 @@ mod inline_edit_tests {
                 spent: m("-412.35"),
                 remaining: m("87.65"),
                 is_rollover: false,
+                is_assumed_expense: false,
             },
             // Rollover bucket carries cumulative prior-month carryover (+$500)
             // and must be excluded from single-month totals.
@@ -970,6 +1021,7 @@ mod inline_edit_tests {
                 spent: m("500.00"),
                 remaining: m("900.00"),
                 is_rollover: true,
+                is_assumed_expense: false,
             },
         ];
         let (budgeted, spent, remaining) = compute_envelope_totals(&rows);

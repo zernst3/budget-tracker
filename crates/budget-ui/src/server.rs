@@ -229,14 +229,25 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
 
     // Load the user's real `ConfigDrivenIncomeExpectation` from `paycheck_config`
     // (DRIFT_REPORT MUST-FIX #1), falling back safely to `UnwiredIncomeStub` if
-    // no user or paycheck_config exists yet.
-    let paycheck_repo =
-        budget_infrastructure::PostgresPaycheckConfigRepository::new(paycheck_config_db);
-    let income_expectation = crate::server_state::resolve_income_expectation(
+    // no user or paycheck_config exists yet. Wrap in `LiveIncomeExpectation` so
+    // editing expected income in the Settings UI updates both Ledger and rollover
+    // immediately without a server restart.
+    let paycheck_repo: std::sync::Arc<dyn budget_domain::repositories::PaycheckConfigRepository> =
+        std::sync::Arc::new(
+            budget_infrastructure::PostgresPaycheckConfigRepository::new(paycheck_config_db),
+        );
+    let initial_income = crate::server_state::resolve_income_expectation(
         single_user.as_ref().map(|u| u.id),
-        &paycheck_repo,
+        paycheck_repo.as_ref(),
     )
     .await;
+    let live_income = std::sync::Arc::new(crate::server_state::LiveIncomeExpectation::new(
+        initial_income,
+    ));
+    let income_expectation: std::sync::Arc<dyn budget_app_services::IncomeExpectation> =
+        std::sync::Arc::clone(&live_income)
+            as std::sync::Arc<dyn budget_app_services::IncomeExpectation>;
+    let settings_state = crate::server_state::SettingsState::new(paycheck_repo, live_income);
 
     // Month-view state: repos + lifecycle service for the B4 server functions.
     let month_view_state = MonthViewState::from_connections_with_income(
@@ -366,6 +377,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         // Layer order: session layer first (populates `Session` extension),
         // then state extensions. All three extensions are visible to server-
         // function handlers downstream.
+        .layer(Extension(settings_state))
         .layer(Extension(triage_state))
         .layer(Extension(month_view_state))
         .layer(Extension(state))

@@ -120,9 +120,9 @@ pub struct FundDto {
     pub balance: Money,
 }
 
-/// The treatment to apply at triage (`SPEC §7` / `§4.9` / `§4.11`): exactly one of
-/// four paths. The wire shape carries the discriminant plus the path-specific
-/// parameters; the server fn maps it to the app-services
+/// The treatment to apply at triage (`SPEC §7` / `§4.8` / `§4.9` / `§4.11` /
+/// `§4.12`): exactly one of six paths. The wire shape carries the discriminant
+/// plus the path-specific parameters; the server fn maps it to the app-services
 /// [`budget_app_services::Treatment`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreatmentDto {
@@ -154,6 +154,11 @@ pub enum TreatmentDto {
     /// row nets into the rolling Other via the D5 income term. Carries no parameters;
     /// `category_id` on the request is ignored for this treatment.
     CountAsIncome,
+    /// (f) Paycheck / budgeted income (`SPEC §4.8`). Sets `income_kind = Budgeted`
+    /// and removes the row from the inbox without a category so it reconciles
+    /// against `expected_income` at month rollover and is never double-counted as
+    /// unexpected income.
+    BudgetedIncome,
 }
 
 /// The input to one atomic triage (`SPEC §7`).
@@ -554,21 +559,25 @@ pub async fn triage_transaction(
         TreatmentDto::Transfer => Treatment::Transfer,
         // SPEC §4.12: CountAsIncome takes no fund/category; income_kind removes the row.
         TreatmentDto::CountAsIncome => Treatment::CountAsIncome,
+        // SPEC §4.8: BudgetedIncome takes no fund/category; reconciles vs expected income.
+        TreatmentDto::BudgetedIncome => Treatment::BudgetedIncome,
     };
 
     // A category is required for the three expense treatments and ignored for
-    // Transfer (which leaves the inbox via is_transfer=true, SPEC §4.11). Parse it
-    // when present; the app-services triage enforces the per-treatment requirement.
+    // Transfer / income treatments. Parse it when present; the app-services
+    // triage enforces the per-treatment requirement.
     let category_id = match &request.category_id {
         Some(raw) => Some(CategoryId::new(parse_uuid(raw, "category_id")?)),
         None => None,
     };
     if category_id.is_none()
-        && treatment != Treatment::Transfer
-        && treatment != Treatment::CountAsIncome
+        && !matches!(
+            treatment,
+            Treatment::Transfer | Treatment::CountAsIncome | Treatment::BudgetedIncome
+        )
     {
         return Err(bad_request(
-            "a category is required for every triage treatment except Transfer and CountAsIncome",
+            "a category is required for every triage treatment except Transfer and income",
         ));
     }
 
@@ -607,7 +616,10 @@ pub async fn triage_transaction(
         Treatment::PayFromSavings { fund_id } | Treatment::SpreadOverMonths { fund_id, .. } => {
             Some(*fund_id)
         }
-        Treatment::PayDirectly | Treatment::Transfer | Treatment::CountAsIncome => None,
+        Treatment::PayDirectly
+        | Treatment::Transfer
+        | Treatment::CountAsIncome
+        | Treatment::BudgetedIncome => None,
     };
     if let Some(fund_id) = treatment_fund_id {
         let fund_owned = state
@@ -916,6 +928,7 @@ fn suggestion_to_dto(s: budget_infrastructure::TriageSuggestion) -> TriageSugges
         },
         SuggestedTreatment::Transfer => TreatmentDto::Transfer,
         SuggestedTreatment::CountAsIncome => TreatmentDto::CountAsIncome,
+        SuggestedTreatment::BudgetedIncome => TreatmentDto::BudgetedIncome,
     };
 
     TriageSuggestionDto {
