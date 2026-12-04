@@ -9,6 +9,7 @@ mod budget_version_card;
 mod ledger;
 mod login;
 mod pending;
+mod portfolio_intake_panel;
 mod portfolio_review;
 
 pub use account::AccountView;
@@ -19,4 +20,5 @@ pub use budget_version_card::BudgetVersionCard;
 pub use ledger::LedgerView;
 pub use login::Login;
 pub use pending::PendingView;
+pub use portfolio_intake_panel::PortfolioIntakePanel;
 pub use portfolio_review::PortfolioReviewView;

@@ -24,13 +24,20 @@ pub struct ParsedAccountHoldings {
     pub account_type: String,
     /// Aggregated equity holdings for this account.
     pub positions: Vec<UploadedPositionDto>,
-    /// Number of non-equity/cash/footer/blank rows skipped during parsing.
+    /// Optional cash / money-market / Bank Deposit Program balance summed
+    /// from cash rows in the same paste/CSV (`BUDGET-MONEY-1` exact Decimal).
+    pub cash_balance: Option<String>,
+    /// Number of non-equity/footer/blank rows skipped during parsing.
     pub skipped_rows: usize,
 }
 
-/// RFC-4180 single-line CSV field splitter (handles leading spaces before quotes).
+/// Split a delimited line — auto-detecting tab-separated (`\t`) web-table
+/// copy-pastes (Morgan Stanley Online, Fidelity web tables) or RFC-4180 CSV.
 #[must_use]
 fn split_csv_line(line: &str) -> Vec<String> {
+    if line.contains('\t') {
+        return line.split('\t').map(|s| s.trim().to_owned()).collect();
+    }
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -65,8 +72,10 @@ fn split_csv_line(line: &str) -> Vec<String> {
 struct BrokerageColumns {
     account: Option<usize>,
     symbol: Option<usize>,
+    description: Option<usize>,
     quantity: Option<usize>,
     cost_basis: Option<usize>,
+    market_value: Option<usize>,
 }
 
 impl BrokerageColumns {
@@ -83,13 +92,27 @@ impl BrokerageColumns {
                 "account name" | "account" if map.account.is_none() || h == "account name" => {
                     map.account = Some(idx);
                 }
-                "symbol" | "ticker" | "ticker symbol" => map.symbol = Some(idx),
+                "symbol" | "symbol / cusip" | "symbol/cusip" | "ticker" | "ticker symbol" => {
+                    map.symbol = Some(idx);
+                }
+                "description" | "security" | "security description" | "investment"
+                    if map.description.is_none() =>
+                {
+                    map.description = Some(idx);
+                }
                 "quantity" | "shares" | "qty" | "share quantity" => map.quantity = Some(idx),
                 "cost basis total" | "cost basis" | "total cost" | "total cost basis"
                 | "book value"
                     if map.cost_basis.is_none() || h.contains("total") =>
                 {
                     map.cost_basis = Some(idx);
+                }
+                "market value" | "current value" | "value" | "balance" | "total value"
+                    if map.market_value.is_none()
+                        || h.contains("market")
+                        || h.contains("current") =>
+                {
+                    map.market_value = Some(idx);
                 }
                 _ => {}
             }
@@ -100,6 +123,18 @@ impl BrokerageColumns {
             None
         }
     }
+}
+
+fn is_cash_or_sweep_row(symbol_raw: &str, desc_raw: &str) -> bool {
+    let sym = symbol_raw.trim().trim_end_matches('*').to_ascii_uppercase();
+    let desc = desc_raw.trim().to_ascii_lowercase();
+    matches!(
+        sym.as_str(),
+        "CASH" | "SPAXX" | "FDRXX" | "FCASH" | "VMFXX" | "SWVXX" | "CORE" | "USD" | "BDP" | "MSBNK"
+    ) || desc.contains("bank deposit program")
+        || desc.contains("money market")
+        || desc.contains("cash sweep")
+        || desc == "cash"
 }
 
 fn clean_decimal(raw: &str) -> Option<Decimal> {
@@ -249,6 +284,7 @@ pub fn parse_brokerage_csv(
     // Account -> (Ticker -> (total_shares, cost_basis_all_present, total_cost_basis))
     let mut by_account: BTreeMap<String, BTreeMap<String, (Decimal, bool, Decimal)>> =
         BTreeMap::new();
+    let mut cash_by_account: BTreeMap<String, Decimal> = BTreeMap::new();
     let mut skipped_by_account: BTreeMap<String, usize> = BTreeMap::new();
 
     if let Some((hdr_idx, cols)) = header_pos {
@@ -273,7 +309,17 @@ pub fn parse_brokerage_csv(
                 };
                 sanitize_account_label(chosen)
             };
-            let Some(ticker) = is_valid_equity_ticker(get(cols.symbol)) else {
+            let raw_sym = get(cols.symbol);
+            let raw_desc = get(cols.description);
+            if is_cash_or_sweep_row(raw_sym, raw_desc)
+                && let Some(cash_val) = clean_decimal(get(cols.market_value))
+                    .or_else(|| clean_decimal(get(cols.quantity)))
+                && cash_val >= Decimal::ZERO
+            {
+                *cash_by_account.entry(acct).or_insert(Decimal::ZERO) += cash_val;
+                continue;
+            }
+            let Some(ticker) = is_valid_equity_ticker(raw_sym) else {
                 *skipped_by_account.entry(acct).or_insert(0) += 1;
                 continue;
             };
@@ -301,17 +347,29 @@ pub fn parse_brokerage_csv(
             }
         }
     } else {
-        // Simple fallback format: `TICKER, SHARES[, COST_BASIS]`
+        // Simple fallback format: `TICKER, SHARES[, COST_BASIS]` or whitespace-separated
+        // Morgan Stanley / PDF copy-paste (`TICKER  SHARES  [COST_BASIS]`).
         let acct = sanitize_account_label(default_account_label);
         for line in all_lines {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let fields = split_csv_line(trimmed);
+            let fields = if trimmed.contains(',') || trimmed.contains('\t') {
+                split_csv_line(trimmed)
+            } else {
+                trimmed.split_whitespace().map(ToOwned::to_owned).collect()
+            };
             let Some(raw_ticker) = fields.first().filter(|t| !t.is_empty()) else {
                 continue;
             };
+            if is_cash_or_sweep_row(raw_ticker, trimmed)
+                && let Some(cash_val) = fields.iter().rev().find_map(|f| clean_decimal(f))
+                && cash_val >= Decimal::ZERO
+            {
+                *cash_by_account.entry(acct.clone()).or_insert(Decimal::ZERO) += cash_val;
+                continue;
+            }
             let Some(raw_shares) = fields.get(1).filter(|s| !s.is_empty()) else {
                 *skipped_by_account.entry(acct.clone()).or_insert(0) += 1;
                 continue;
@@ -348,6 +406,9 @@ pub fn parse_brokerage_csv(
         .into_iter()
         .map(|(account_label, holdings)| {
             let skipped_rows = skipped_by_account.remove(&account_label).unwrap_or(0);
+            let cash_balance = cash_by_account
+                .remove(&account_label)
+                .map(|c| c.normalize().to_string());
             let positions = holdings
                 .into_iter()
                 .map(
@@ -363,6 +424,7 @@ pub fn parse_brokerage_csv(
                 account_label,
                 account_type,
                 positions,
+                cash_balance,
                 skipped_rows,
             }
         })
@@ -441,5 +503,27 @@ X456,Roth IRA,VTI,VANGUARD TOTAL STOCK,5.25,$280.00,$1470.00,$1200.00
         assert!(!groups[0].account_label.contains("99887766"));
         assert_eq!(groups[0].positions.len(), 1);
         assert_eq!(groups[0].positions[0].ticker, "BRK.B");
+    }
+
+    #[test]
+    fn parses_morgan_stanley_tab_paste_with_bank_deposit_cash_row() {
+        let paste = "\
+Symbol / CUSIP\tDescription\tQuantity\tPrice\tMarket Value\tTotal Cost
+VTI\tVANGUARD TOTAL STOCK MKT ETF\t125.5\t$285.00\t$35,767.50\t$30,100.00
+SCHD\tSCHWAB US DIVIDEND EQUITY\t80\t$82.10\t$6,568.00\t$5,900.25
+BDP\tBank Deposit Program\t\t$1.00\t$4,250.75\t--
+";
+        let groups = parse_brokerage_csv(paste, "Morgan Stanley #991827", "investment");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].account_label, "Morgan Stanley");
+        assert_eq!(groups[0].positions.len(), 2);
+        assert_eq!(groups[0].cash_balance.as_deref(), Some("4250.75"));
+        let vti = groups[0]
+            .positions
+            .iter()
+            .find(|p| p.ticker == "VTI")
+            .unwrap();
+        assert_eq!(vti.shares, "125.5");
+        assert_eq!(vti.cost_basis.as_deref(), Some("30100"));
     }
 }

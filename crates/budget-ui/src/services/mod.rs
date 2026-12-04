@@ -25,6 +25,7 @@ pub mod ledger_edit;
 pub mod month_view;
 pub mod passkey;
 pub mod portfolio_csv;
+pub mod portfolio_intake;
 pub mod portfolio_review;
 pub mod triage;
 
@@ -59,6 +60,11 @@ pub use month_view::ensure_month;
 pub use passkey::{
     finish_passkey_authentication, finish_passkey_registration, start_passkey_authentication,
     start_passkey_registration,
+};
+pub use portfolio_intake::{
+    ApplyTradeResultDto, BaselineDiffRowDto, BaselineProposalDto, TradeActionPreviewDto,
+    TradeProposalDto, apply_trade_confirmation, propose_account_baseline,
+    propose_trade_confirmation,
 };
 pub use portfolio_review::{
     AddPositionDto, CashBalanceDto, ClaimDto, NetWorthDto, PORTFOLIO_REVIEW_DISCLAIMER,

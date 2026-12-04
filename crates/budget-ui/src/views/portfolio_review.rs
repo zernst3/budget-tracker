@@ -37,14 +37,12 @@ use chorale_dioxus::{Table, UseTableHandle, use_table};
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
-use crate::services::portfolio_csv::parse_brokerage_csv;
 use crate::services::portfolio_review::{
-    AccountUploadDto, CashBalanceDto, PositionDto, PricedPositionDto, RecommendationDto,
-    ReviewResultDto, ReviewTerminalStateDto, UploadedPositionDto, ValidationBadgeDto,
-    list_cash_balances, list_models, list_positions, portfolio_snapshot, run_review,
-    scan_portfolio_csv_folder, set_account_drip_enabled, set_drip_enabled,
-    upload_account_positions,
+    CashBalanceDto, PositionDto, PricedPositionDto, RecommendationDto, ReviewResultDto,
+    ReviewTerminalStateDto, ValidationBadgeDto, list_cash_balances, list_models, list_positions,
+    portfolio_snapshot, run_review, set_account_drip_enabled, set_drip_enabled,
 };
+use crate::views::PortfolioIntakePanel;
 
 /// The Portfolio Insights page (Phase 2 holdings/cash + Phase 6 AI review).
 #[component]
@@ -77,11 +75,11 @@ pub fn PortfolioReviewView() -> Element {
                 }}
             }
 
-            // Lean per-account upload affordance (§2.7/§6): paste an account's
-            // holdings and reconcile that account only.
+            // Morgan Stanley & brokerage Propose -> Confirm intake (Replace Account
+            // Baseline + Paste Trade / Transfer Confirmation Email + CSV folder scan).
             section { class: "portfolio-upload",
-                h2 { "Upload an account" }
-                UploadAccountForm { positions }
+                h2 { "Import & Update Holdings" }
+                PortfolioIntakePanel { positions, balances, snapshot }
             }
 
             section { class: "portfolio-cash",
@@ -567,15 +565,13 @@ fn PositionRow(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 7.4: the lean per-account upload affordance (§2.7/§6)
+// Phase 7.4: simple line-parser unit-test helper (retained for regression tests)
 // ---------------------------------------------------------------------------
 
-/// Parse pasted CSV-ish upload text into `UploadedPositionDto`s. Each non-blank
-/// line is `TICKER, SHARES[, COST_BASIS]`. Pure so it is unit-tested directly
-/// (`ORCH-NEW-PATH-TESTS-1`); validation of ticker/shares happens server-side via
-/// the domain newtypes (`RUST-DIOXUS-13`).
+#[cfg(test)]
 #[must_use]
-fn parse_upload_text(text: &str) -> Vec<UploadedPositionDto> {
+fn parse_upload_text(text: &str) -> Vec<crate::services::portfolio_review::UploadedPositionDto> {
+    use crate::services::portfolio_review::UploadedPositionDto;
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -591,194 +587,6 @@ fn parse_upload_text(text: &str) -> Vec<UploadedPositionDto> {
             })
         })
         .collect()
-}
-
-/// A lean upload form: pick an account label + type, paste the holdings, submit a
-/// PER-ACCOUNT upsert (`upload_account_positions`). On success the `positions`
-/// resource is restarted so the grouped table reflects the reconcile.
-#[component]
-fn UploadAccountForm(positions: Resource<Result<Vec<PositionDto>, ServerFnError>>) -> Element {
-    let mut account_label = use_signal(String::new);
-    let mut account_type = use_signal(|| "investment".to_owned());
-    let mut paste = use_signal(String::new);
-    let mut submitting = use_signal(|| false);
-    let mut message = use_signal(|| None::<Result<String, String>>);
-
-    let on_scan_folder = move |_| {
-        if *submitting.read() {
-            return;
-        }
-        submitting.set(true);
-        message.set(Some(Ok("Scanning portfolio CSV folder…".to_owned())));
-        let mut pos_res = positions;
-        spawn(async move {
-            match scan_portfolio_csv_folder().await {
-                Ok(r) => {
-                    let accts = if r.accounts_updated.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        r.accounts_updated.join(", ")
-                    };
-                    let mut msg = format!(
-                        "Scanned {}: {} file(s), updated accounts [{}] ({} total holdings).",
-                        r.folder, r.files_processed, accts, r.total_positions
-                    );
-                    if !r.errors.is_empty() {
-                        msg.push_str(&format!(" Errors: {}", r.errors.join(" | ")));
-                        message.set(Some(Err(msg)));
-                    } else {
-                        message.set(Some(Ok(msg)));
-                    }
-                    pos_res.restart();
-                }
-                Err(e) => message.set(Some(Err(format!("Folder scan failed: {e}")))),
-            }
-            submitting.set(false);
-        });
-    };
-
-    let on_submit = move |_| {
-        if *submitting.read() {
-            return;
-        }
-        let label = account_label.read().trim().to_owned();
-        let acct_ty = account_type.read().clone();
-        let raw_paste = paste.read().clone();
-        let groups = parse_brokerage_csv(&raw_paste, &label, &acct_ty);
-        if groups.is_empty() {
-            let parsed = parse_upload_text(&raw_paste);
-            if parsed.is_empty() {
-                message.set(Some(Err(
-                    "No valid holdings found. Paste a brokerage CSV or `TICKER, SHARES[, COST_BASIS]` lines."
-                        .to_owned(),
-                )));
-                return;
-            }
-            if label.is_empty() {
-                message.set(Some(Err(
-                    "Enter an account label (or paste a brokerage CSV with an Account Name column)."
-                        .to_owned(),
-                )));
-                return;
-            }
-            let payload = AccountUploadDto {
-                account_label: label,
-                account_type: acct_ty,
-                positions: parsed,
-            };
-            submitting.set(true);
-            let mut pos_res = positions;
-            spawn(async move {
-                match upload_account_positions(payload).await {
-                    Ok(rows) => {
-                        message.set(Some(Ok(format!(
-                            "Uploaded — {} holding(s) now in the portfolio.",
-                            rows.len()
-                        ))));
-                        pos_res.restart();
-                    }
-                    Err(e) => message.set(Some(Err(e.to_string()))),
-                }
-                submitting.set(false);
-            });
-            return;
-        }
-        if groups.iter().any(|g| g.account_label.trim().is_empty()) {
-            message.set(Some(Err("Enter an account label first.".to_owned())));
-            return;
-        }
-        submitting.set(true);
-        let mut pos_res = positions;
-        spawn(async move {
-            let mut updated_accounts = Vec::new();
-            let mut last_total = 0usize;
-            for g in groups {
-                let payload = AccountUploadDto {
-                    account_label: g.account_label.clone(),
-                    account_type: g.account_type,
-                    positions: g.positions,
-                };
-                match upload_account_positions(payload).await {
-                    Ok(rows) => {
-                        last_total = rows.len();
-                        updated_accounts.push(g.account_label);
-                    }
-                    Err(e) => {
-                        message.set(Some(Err(format!("{}: {e}", g.account_label))));
-                        submitting.set(false);
-                        return;
-                    }
-                }
-            }
-            message.set(Some(Ok(format!(
-                "Uploaded [{}] — {last_total} holding(s) now in the portfolio.",
-                updated_accounts.join(", ")
-            ))));
-            pos_res.restart();
-            submitting.set(false);
-        });
-    };
-
-    rsx! {
-        div { class: "upload-account-form",
-            div { class: "pull-bar",
-                button {
-                    class: "pull-btn",
-                    disabled: *submitting.read(),
-                    onclick: on_scan_folder,
-                    "Scan Portfolio CSV Folder"
-                }
-                span { class: "pull-status",
-                    "Drop brokerage CSVs (Fidelity/Vanguard/Schwab) into ./imports/portfolio/ and click Scan."
-                }
-            }
-            p { class: "upload-help",
-                "Or paste a raw brokerage CSV (or simple " code { "TICKER, SHARES[, COST_BASIS]" }
-                " lines). Each account reconciles independently; existing DRIP toggles are preserved."
-            }
-            div { class: "upload-controls",
-                label { r#for: "upload-account-label", "Account: " }
-                input {
-                    id: "upload-account-label",
-                    r#type: "text",
-                    placeholder: "Brokerage",
-                    value: "{account_label}",
-                    disabled: *submitting.read(),
-                    oninput: move |e| account_label.set(e.value()),
-                }
-                label { r#for: "upload-account-type", "Type: " }
-                select {
-                    id: "upload-account-type",
-                    value: "{account_type}",
-                    disabled: *submitting.read(),
-                    onchange: move |e| account_type.set(e.value()),
-                    option { value: "investment", "investment" }
-                    option { value: "savings", "savings" }
-                    option { value: "checking", "checking" }
-                    option { value: "other", "other" }
-                }
-            }
-            textarea {
-                class: "upload-textarea",
-                rows: "5",
-                placeholder: "AAPL, 10\nMSFT, 5, 1500.00",
-                value: "{paste}",
-                disabled: *submitting.read(),
-                oninput: move |e| paste.set(e.value()),
-            }
-            button {
-                class: "upload-submit-button",
-                disabled: *submitting.read(),
-                onclick: on_submit,
-                {if *submitting.read() { "Uploading…" } else { "Upload account" }}
-            }
-            {match &*message.read() {
-                None => rsx! {},
-                Some(Ok(ok)) => rsx! { p { class: "upload-ok", "{ok}" } },
-                Some(Err(err)) => rsx! { p { class: "error-text", "Upload failed: {err}" } },
-            }}
-        }
-    }
 }
 
 /// The read-only cash-balances list + the reserved-buffer subtotal.

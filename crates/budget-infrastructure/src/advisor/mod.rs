@@ -21,6 +21,7 @@
 pub mod assistant;
 pub mod gemini;
 pub mod mock;
+pub mod trade_intake;
 pub mod triage;
 pub(crate) mod wire;
 
@@ -30,6 +31,10 @@ pub use assistant::{
 };
 pub use gemini::{GEMINI_API_KEY_SECRET, GeminiAdvisor};
 pub use mock::{MOCK_MODEL_ID, MockInvestmentAdvisor, MockMode};
+pub use trade_intake::{
+    GeminiTradeIntake, ParsedTradeAction, TradeConfirmationProposal, TradeEventKind,
+    parse_gemini_trade_response, parse_trade_confirmation_heuristic,
+};
 pub use triage::{
     GeminiTriageSuggester, SuggestedTreatment, TriagePromptCategory, TriagePromptFund,
     TriagePromptRow, TriageSuggestion, suggest_triage_heuristic,
