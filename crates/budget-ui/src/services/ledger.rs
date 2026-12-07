@@ -163,8 +163,10 @@ pub struct EnvelopeSummaryDto {
     /// new_income_actual`) — reconciles paychecks against expected income without
     /// double-counting.
     pub effective_income: Money,
-    /// Signed sum of this month's counted non-income, non-rollover expenses
-    /// (negative = outflow; excludes transfers and fund draws).
+    /// Signed sum of this month's counted expenses including prior-month
+    /// rollover and unsettled assumed fixed-category placeholders (negative =
+    /// outflow; excludes transfers, fund draws, and buffer-financed purchases;
+    /// `BUDGET-NO-DOUBLE-CHARGE-1`).
     pub month_expenses: Money,
     /// `effective_income + month_expenses` (exact Decimal; positive = surplus,
     /// negative = deficit).
@@ -505,6 +507,8 @@ pub async fn get_envelope_summary(
     let flow = compute_month_income_and_expenses(
         &month_txns,
         &buffer_financed_ids,
+        &active_categories,
+        &spent_map,
         expected_income,
         is_open,
     );
@@ -537,8 +541,10 @@ struct MonthCashflowSummary {
     income_minus_expenses: Money,
 }
 
-/// Compute exact-Decimal income, expenses, and `income - expenses` for a month
-/// without double-counting regular paychecks against `expected_income`.
+/// Compute exact-Decimal income, expenses (posted + rollover + unsettled
+/// assumed fixed placeholders), and `income - expenses` (`Total Remainder`) for
+/// a month without double-counting regular paychecks or settled fixed bills
+/// (`BUDGET-NO-DOUBLE-CHARGE-1`, `BUDGET-MONEY-1`, `SPEC §4.5`, `§4.8`).
 ///
 /// For an OPEN month (`is_open = true`), uses `max(expected_income, budgeted_income_actual)`
 /// so mid-month cashflow does not flash red before the 2nd paycheck lands; for
@@ -548,11 +554,15 @@ struct MonthCashflowSummary {
 fn compute_month_income_and_expenses(
     transactions: &[budget_domain::Transaction],
     buffer_financed_ids: &[budget_domain::TransactionId],
+    categories: &[budget_domain::Category],
+    spent_map: &std::collections::HashMap<budget_domain::CategoryId, Money>,
     expected_income: Money,
     is_open: bool,
 ) -> MonthCashflowSummary {
-    use budget_domain::enums::IncomeKind;
-    use budget_domain::{counts_in_budget, counts_in_month_expense_remaining};
+    use budget_domain::enums::{CategoryGrp, IncomeKind};
+    use budget_domain::{
+        counts_in_budget, counts_in_month_expense_remaining, envelope_category_spent,
+    };
 
     let mut budgeted_income_actual = Money::ZERO;
     let mut new_income_actual = Money::ZERO;
@@ -566,11 +576,23 @@ fn compute_month_income_and_expenses(
             Some(IncomeKind::Budgeted) => budgeted_income_actual += t.amount,
             Some(IncomeKind::New) => new_income_actual += t.amount,
             None => {
-                if !t.is_rollover && counts_in_month_expense_remaining(t, &[], buffer_financed_ids)
-                {
+                if counts_in_month_expense_remaining(t, &[], buffer_financed_ids) {
                     month_expenses += t.amount;
                 }
             }
+        }
+    }
+
+    // Reserve unsettled assumed fixed expenses (e.g. Rent, Utilities, Phone)
+    // via the single domain predicate (`BUDGET-NO-DOUBLE-CHARGE-1`). Once a
+    // fixed category has any counting row in `spent_map`, its real transactions
+    // above already count and the placeholder drops to zero.
+    for cat in categories {
+        if matches!(cat.grp, CategoryGrp::Fixed)
+            && !cat.is_rollover_bucket
+            && !spent_map.contains_key(&cat.id)
+        {
+            month_expenses += envelope_category_spent(cat, None);
         }
     }
 
@@ -1076,6 +1098,7 @@ mod tests {
         transfer.is_transfer = true;
 
         // Mid-month (open, 1 paycheck received): effective income = $6,000 + $50 cashback = $6,050.
+        let empty_spent = HashMap::new();
         let mid = compute_month_income_and_expenses(
             &[
                 pay1.clone(),
@@ -1084,6 +1107,8 @@ mod tests {
                 transfer.clone(),
             ],
             &[],
+            &[],
+            &empty_spent,
             expected,
             true,
         );
@@ -1095,6 +1120,8 @@ mod tests {
         let closed_short = compute_month_income_and_expenses(
             &[pay1.clone(), cashback.clone(), rent.clone()],
             &[],
+            &[],
+            &empty_spent,
             expected,
             false,
         );
@@ -1105,11 +1132,78 @@ mod tests {
         let full = compute_month_income_and_expenses(
             &[pay1, pay2, cashback, rent, transfer],
             &[],
+            &[],
+            &empty_spent,
             expected,
             true,
         );
         assert_eq!(full.budgeted_income_actual, Money::from_minor(600_000));
         assert_eq!(full.effective_income, Money::from_minor(605_000));
         assert_eq!(full.income_minus_expenses, Money::from_minor(305_000));
+    }
+
+    #[test]
+    fn month_income_and_expenses_includes_unsettled_fixed_and_rollover_without_double_charging() {
+        // Regression test (PROC-REGRESSION-TEST-1, BUDGET-NO-DOUBLE-CHARGE-1):
+        // Expected income = $5,836.03, unsettled fixed categories total $2,834.82,
+        // rollover carried into Other = -$1,762.92.
+        // Total expenses (spent + assumed + rollover) = -$4,597.74.
+        // Total remainder (Income - Expenses) = $5,836.03 - $4,597.74 = $1,238.29.
+        let expected = Money::from_minor(583_603);
+        let rent_cat = category(CategoryGrp::Fixed, Money::from_minor(240_000), false);
+        let util_cat = category(CategoryGrp::Fixed, Money::from_minor(20_000), false);
+        let other_fixed = category(CategoryGrp::Fixed, Money::from_minor(23_482), false);
+        let groceries_cat = category(CategoryGrp::Discretionary, Money::from_minor(50_000), false);
+        let other_cat = category(CategoryGrp::Discretionary, Money::from_minor(140_121), true);
+
+        let mut rollover = txn(
+            day(2026, 12, 1),
+            Some(other_cat.id),
+            Money::from_minor(-176_292),
+        );
+        rollover.is_rollover = true;
+
+        let cats = vec![
+            rent_cat.clone(),
+            util_cat.clone(),
+            other_fixed.clone(),
+            groceries_cat.clone(),
+            other_cat.clone(),
+        ];
+
+        let mut spent_map = HashMap::new();
+        spent_map.insert(other_cat.id, Money::from_minor(-176_292));
+
+        let open_start = compute_month_income_and_expenses(
+            std::slice::from_ref(&rollover),
+            &[],
+            &cats,
+            &spent_map,
+            expected,
+            true,
+        );
+        assert_eq!(open_start.effective_income, Money::from_minor(583_603));
+        assert_eq!(open_start.month_expenses, Money::from_minor(-459_774));
+        assert_eq!(open_start.income_minus_expenses, Money::from_minor(123_829));
+
+        // Once Utilities settles at -$122.64 (under its $200 placeholder), the real
+        // charge REPLACES the placeholder (+$77.36 net improvement, never double-charged).
+        let util_actual = txn(
+            day(2026, 12, 5),
+            Some(util_cat.id),
+            Money::from_minor(-12_264),
+        );
+        spent_map.insert(util_cat.id, Money::from_minor(-12_264));
+
+        let after_util = compute_month_income_and_expenses(
+            &[rollover, util_actual],
+            &[],
+            &cats,
+            &spent_map,
+            expected,
+            true,
+        );
+        assert_eq!(after_util.month_expenses, Money::from_minor(-452_038));
+        assert_eq!(after_util.income_minus_expenses, Money::from_minor(131_565));
     }
 }

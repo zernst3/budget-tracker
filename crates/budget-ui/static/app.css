@@ -298,6 +298,14 @@ body {
   gap: 0.4rem;
 }
 
+.month-nav__total--highlight {
+  padding: 0.25rem 0.65rem;
+  border-radius: 6px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  font-weight: 700;
+}
+
 /* ----- Budget & income settings ----- */
 .settings-income-row {
   display: flex;

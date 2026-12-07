@@ -417,8 +417,8 @@ pub fn LedgerView() -> Element {
     let (py, pm) = prev_month(year, month);
     let (ny, nm) = next_month(year, month);
     let label = month_label(year, month);
-    let month_total = match &*ledger.read() {
-        Some(Ok(dto)) if dto.month_exists => Some(dto.month_total_expense),
+    let month_total = match &*summary.read() {
+        Some(Ok(dto)) if dto.month_exists => Some(dto.month_expenses),
         _ => None,
     };
     let month_net = match &*summary.read() {
@@ -520,7 +520,7 @@ fn MonthNavBar(
                 div { class: "month-nav__totals",
                     if let Some(total) = month_total {
                         span { class: "month-nav__total",
-                            span { class: "envelope-rolling-label", "Expenses:" }
+                            span { class: "envelope-rolling-label", "Spent + Assumed:" }
                             span {
                                 class: if total.is_negative() {
                                     "month-nav__total-val amount--negative"
@@ -532,8 +532,8 @@ fn MonthNavBar(
                         }
                     }
                     if let Some(net) = month_net {
-                        span { class: "month-nav__total",
-                            span { class: "envelope-rolling-label", "Income − Expenses:" }
+                        span { class: "month-nav__total month-nav__total--highlight",
+                            span { class: "envelope-rolling-label", "Total Remainder:" }
                             span {
                                 class: if net.is_negative() {
                                     "month-nav__total-val amount--negative"
@@ -639,7 +639,7 @@ fn EnvelopeSummary(
                                         }
                                         tr { class: "envelope-row--cashflow",
                                             td {
-                                                "Income − Expenses "
+                                                "Total Remainder (Income − Expenses) "
                                                 span { class: "envelope-toggle__hint",
                                                     "(received {fmt_currency(received_total)})"
                                                 }
