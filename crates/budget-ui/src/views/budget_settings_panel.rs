@@ -112,8 +112,11 @@ fn IncomeSettingsCard(
                 ))
             } else {
                 Some((
-                    false,
-                    "Enter even cents to split evenly across 2 paychecks".to_owned(),
+                    true,
+                    format!(
+                        "Exact monthly net pay {} (unequal semimonthly paychecks supported)",
+                        fmt_currency(m)
+                    ),
                 ))
             }
         }

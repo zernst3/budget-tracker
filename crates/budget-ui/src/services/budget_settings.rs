@@ -195,7 +195,7 @@ pub async fn save_monthly_income(
     let user = require_authed_user().await?;
     let settings = SettingsState::extract().await?;
 
-    let per_paycheck = split_semimonthly_income(monthly_income)?;
+    let (per_paycheck, monthly_override) = split_semimonthly_income(monthly_income)?;
     let existing = settings
         .paychecks
         .find_for_user(user.id())
@@ -207,6 +207,7 @@ pub async fn save_monthly_income(
             cfg.income_mode = IncomeMode::PerPaycheck;
             cfg.paycheck_type = PaycheckType::Semimonthly;
             cfg.amount = per_paycheck;
+            cfg.monthly_amount_override = monthly_override;
             cfg
         }
         None => PaycheckConfig {
@@ -218,6 +219,7 @@ pub async fn save_monthly_income(
             anchor_date: home_today(),
             surplus_routing: SurplusRouting::ThisMonth,
             smoothing_buffer: Money::ZERO,
+            monthly_amount_override: monthly_override,
         },
     };
 
@@ -638,25 +640,39 @@ fn income_dto_from_config(
 ) -> IncomeSettingDto {
     match cfg.and_then(|c| c.amount) {
         Some(per) if per.is_positive() => IncomeSettingDto {
-            monthly_income: per + per,
+            monthly_income: cfg
+                .and_then(|c| c.monthly_amount_override)
+                .filter(|m| m.is_positive())
+                .unwrap_or(per + per),
             per_paycheck: per,
             configured: true,
         },
-        _ => IncomeSettingDto {
-            monthly_income: Money::ZERO,
-            per_paycheck: Money::ZERO,
-            configured: false,
+        _ => match cfg.and_then(|c| c.monthly_amount_override) {
+            Some(exact) if exact.is_positive() => IncomeSettingDto {
+                monthly_income: exact,
+                per_paycheck: Money::ZERO,
+                configured: true,
+            },
+            _ => IncomeSettingDto {
+                monthly_income: Money::ZERO,
+                per_paycheck: Money::ZERO,
+                configured: false,
+            },
         },
     }
 }
 
 /// Validate a non-negative, exact-cent monthly income (capped at `$100M` to
-/// prevent overflow) and split it evenly across 2 semimonthly paychecks
+/// prevent overflow) and return `(per_paycheck, monthly_amount_override)`
 /// (`BUDGET-MONEY-1`).
+///
+/// Odd-cent monthly net pay (e.g. `$5,836.03` when two semimonthly paychecks
+/// are unequal due to commuter benefit deductions) stores the exact monthly
+/// total in `monthly_amount_override` alongside the rounded half for display.
 #[cfg(feature = "server")]
 fn split_semimonthly_income(
     monthly_income: Money,
-) -> Result<Option<Money>, dioxus::prelude::ServerFnError> {
+) -> Result<(Option<Money>, Option<Money>), dioxus::prelude::ServerFnError> {
     use rust_decimal::Decimal;
 
     const MAX_MONTHLY_DOLLARS: i64 = 100_000_000;
@@ -674,16 +690,16 @@ fn split_semimonthly_income(
         return Err(bad_request("monthly income exceeds supported maximum"));
     }
     if rounded.is_zero() {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let half_dec = (rounded.as_decimal() / Decimal::from(2)).round_dp(2);
-    if half_dec * Decimal::from(2) != rounded.as_decimal() {
-        return Err(bad_request(
-            "monthly income must split evenly across 2 paychecks (even cents, e.g. $6,000.00)",
-        ));
-    }
-    Ok(Some(Money::from_decimal(half_dec)))
+    let override_monthly = if half_dec * Decimal::from(2) == rounded.as_decimal() {
+        None
+    } else {
+        Some(rounded)
+    };
+    Ok((Some(Money::from_decimal(half_dec)), override_monthly))
 }
 
 /// Apply validated budget amount + assumed-expense (`Fixed` vs `Discretionary`)
@@ -1019,20 +1035,23 @@ mod tests {
     }
 
     #[test]
-    fn split_semimonthly_income_validates_cents_and_splits_evenly() {
+    fn split_semimonthly_income_supports_even_and_exact_odd_cent_monthly_override() {
         assert_eq!(
             split_semimonthly_income(money("6000.00")).expect("even"),
-            Some(money("3000.00"))
+            (Some(money("3000.00")), None)
         );
         assert_eq!(
             split_semimonthly_income(money("6500.50")).expect("even cents"),
-            Some(money("3250.25"))
+            (Some(money("3250.25")), None)
+        );
+        assert_eq!(
+            split_semimonthly_income(money("5836.03")).expect("odd cents uses override"),
+            (Some(money("2918.02")), Some(money("5836.03")))
         );
         assert_eq!(
             split_semimonthly_income(money("0.00")).expect("zero clears"),
-            None
+            (None, None)
         );
-        assert!(split_semimonthly_income(money("6000.01")).is_err());
         assert!(split_semimonthly_income(money("-100.00")).is_err());
         assert!(split_semimonthly_income(money("100.005")).is_err());
     }

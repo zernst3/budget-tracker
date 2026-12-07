@@ -102,6 +102,7 @@ pub fn model_to_domain(m: paycheck_config::Model) -> Result<PaycheckConfig, Mapp
         anchor_date: m.anchor_date,
         surplus_routing: surplus_routing_to_domain(m.surplus_routing),
         smoothing_buffer: Money::from_decimal(m.smoothing_buffer),
+        monthly_amount_override: m.monthly_amount_override.map(Money::from_decimal),
     })
 }
 
@@ -118,6 +119,7 @@ pub fn domain_to_active_model(v: &PaycheckConfig) -> paycheck_config::ActiveMode
         anchor_date: Set(v.anchor_date),
         surplus_routing: Set(surplus_routing_to_entity(v.surplus_routing)),
         smoothing_buffer: Set(v.smoothing_buffer.as_decimal()),
+        monthly_amount_override: Set(v.monthly_amount_override.map(|m| m.as_decimal())),
     }
 }
 
@@ -138,6 +140,7 @@ mod tests {
             anchor_date: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap_or(NaiveDate::MIN),
             surplus_routing: paycheck_config::SurplusRouting::Buffer,
             smoothing_buffer: Decimal::ZERO,
+            monthly_amount_override: None,
         }
     }
 
@@ -151,6 +154,7 @@ mod tests {
             anchor_date: NaiveDate::from_ymd_opt(2026, 6, 15).unwrap_or(NaiveDate::MIN),
             surplus_routing: paycheck_config::SurplusRouting::ThisMonth,
             smoothing_buffer: Decimal::ZERO,
+            monthly_amount_override: None,
         }
     }
 

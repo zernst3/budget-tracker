@@ -589,10 +589,11 @@ fn parse_upload_text(text: &str) -> Vec<crate::services::portfolio_review::Uploa
         .collect()
 }
 
-/// The read-only cash-balances list + the reserved-buffer subtotal.
+/// The read-only cash-balances list + Total Cash, Reserved Buffer, and
+/// Available Cash (`Total − Reserved`) summary (`BUDGET-CASH-1`, `BUDGET-MONEY-1`).
 #[component]
 fn CashBalancesPanel(rows: Vec<CashBalanceDto>) -> Element {
-    let buffer_total = reserved_buffer_total(&rows);
+    let summary = summarize_cash_balances(&rows);
     rsx! {
         if rows.is_empty() {
             p { class: "empty-text", "No cash balances entered yet." }
@@ -615,17 +616,54 @@ fn CashBalancesPanel(rows: Vec<CashBalanceDto>) -> Element {
                     }
                 }
             }
-            p { class: "buffer-total",
-                strong { "Reserved buffer total: " }
-                "{buffer_total}"
+            div { class: "buffer-total",
+                p {
+                    strong { "Total cash: " }
+                    "${summary.total_cash}"
+                    " · "
+                    strong { "Reserved buffer: " }
+                    "${summary.reserved_buffer}"
+                    " · "
+                    strong { "Available cash: " }
+                    "${summary.available_cash}"
+                }
             }
         }
+    }
+}
+
+/// Exact-Decimal summary of non-budget cash accounts (`BUDGET-CASH-1`, `BUDGET-MONEY-1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CashBalanceSummary {
+    total_cash: String,
+    reserved_buffer: String,
+    available_cash: String,
+}
+
+#[must_use]
+fn summarize_cash_balances(rows: &[CashBalanceDto]) -> CashBalanceSummary {
+    let mut total = Decimal::ZERO;
+    let mut reserved = Decimal::ZERO;
+    for b in rows {
+        if let Ok(val) = Decimal::from_str(b.balance.trim()) {
+            total += val;
+            if b.reserved {
+                reserved += val;
+            }
+        }
+    }
+    let available = total - reserved;
+    CashBalanceSummary {
+        total_cash: format!("{total:.2}"),
+        reserved_buffer: format!("{reserved:.2}"),
+        available_cash: format!("{available:.2}"),
     }
 }
 
 /// Sum the reserved balances exactly (`rust_decimal`, no `f64` —
 /// `BUDGET-MONEY-1`). A balance whose string fails to parse is skipped (it should
 /// not happen: the server rendered it from an exact `Money`).
+#[cfg(test)]
 #[must_use]
 fn reserved_buffer_total(rows: &[CashBalanceDto]) -> String {
     let total: Decimal = rows
@@ -647,6 +685,19 @@ mod tests {
             balance: amount.to_owned(),
             reserved,
         }
+    }
+
+    #[test]
+    fn summarize_cash_balances_computes_exact_available_cash() {
+        let rows = vec![
+            balance("BoA Checking", "4250.55", false),
+            balance("Emergency Savings", "10000.00", true),
+            balance("Brokerage Cash", "749.48", false),
+        ];
+        let summary = summarize_cash_balances(&rows);
+        assert_eq!(summary.total_cash, "15000.03");
+        assert_eq!(summary.reserved_buffer, "10000.00");
+        assert_eq!(summary.available_cash, "5000.03");
     }
 
     #[test]

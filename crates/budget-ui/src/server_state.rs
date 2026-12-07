@@ -1159,6 +1159,7 @@ mod tests {
             anchor_date: chrono::NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
             surplus_routing: SurplusRouting::ThisMonth,
             smoothing_buffer: Money::ZERO,
+            monthly_amount_override: None,
         };
 
         // Present config -> trustworthy ConfigDrivenIncomeExpectation (2 x $2,500 = $5,000).

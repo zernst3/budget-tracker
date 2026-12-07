@@ -691,6 +691,7 @@ fn config(
         anchor_date: ymd(2026, 6, 1),
         surplus_routing: SurplusRouting::Buffer,
         smoothing_buffer: Money::ZERO,
+        monthly_amount_override: None,
     }
 }
 
