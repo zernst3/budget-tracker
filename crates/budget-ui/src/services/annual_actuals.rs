@@ -182,12 +182,17 @@ pub async fn get_annual_actuals(
         }
     }
 
+    let inflation_label = if inf_dec.is_sign_negative() {
+        format!("{}%", inf_dec.normalize())
+    } else {
+        format!("+{}%", inf_dec.normalize())
+    };
     let report = compute_annual_actuals_report(year, &records, inf_dec);
     Ok(AnnualActualsDto {
         year: report.year,
         available_years,
         months_observed: report.months_observed,
-        inflation_pct: format!("{:.1}", inf_dec),
+        inflation_pct: inflation_label,
         categories: report
             .categories
             .into_iter()

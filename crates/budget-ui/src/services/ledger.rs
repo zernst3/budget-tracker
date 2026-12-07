@@ -769,8 +769,13 @@ fn compute_month_income_and_expenses(
             continue;
         }
         match t.income_kind {
-            Some(IncomeKind::Budgeted) => budgeted_income_actual += t.amount,
-            Some(IncomeKind::New) => new_income_actual += t.amount,
+            Some(IncomeKind::Budgeted) if budget_domain::counts_in_actual(t.status) => {
+                budgeted_income_actual += t.amount;
+            }
+            Some(IncomeKind::New) if budget_domain::counts_in_actual(t.status) => {
+                new_income_actual += t.amount;
+            }
+            Some(_) => {}
             None => {
                 if counts_in_month_expense_remaining(t, &[], buffer_financed_ids) {
                     if t.status == TransactionStatus::Settled {

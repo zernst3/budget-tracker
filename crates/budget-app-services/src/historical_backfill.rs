@@ -182,7 +182,6 @@ fn parse_sheet_row_date(year: i32, month: u32, raw: &str) -> Option<NaiveDate> {
         if m == month {
             return NaiveDate::from_ymd_opt(year, m, d);
         }
-        return NaiveDate::from_ymd_opt(year, m, d);
     }
     None
 }

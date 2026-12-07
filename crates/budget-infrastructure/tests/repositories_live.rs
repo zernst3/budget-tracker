@@ -284,14 +284,15 @@ async fn aggregates_honor_inclusion_polarity_in_one_query() {
     .await
     .expect("pending txn");
 
-    // category_spent_for_month: -100 + -40 = -140 (pending excluded).
+    // category_spent_for_month: -100 + -40 + -999 = -1139 (settled + expected +
+    // pending all count in Committed per BUDGET-STATUS-DRIVES-INCLUSION-1 override).
     let spent = txns
         .category_spent_for_month(month_id)
         .await
         .expect("category spent");
     assert_eq!(spent.len(), 1, "one category bucket");
     assert_eq!(spent[0].category_id, category_id);
-    assert_eq!(spent[0].spent, Money::from_major(-140));
+    assert_eq!(spent[0].spent, Money::from_major(-1_139));
 
     // (month_net live assertions removed with the deleted raw-SQL aggregate —
     // DRIFT_REPORT MUST-FIX #2 / SHOULD-FIX #5. Net/rollover is exercised through

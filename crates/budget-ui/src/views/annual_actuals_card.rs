@@ -82,7 +82,7 @@ pub fn AnnualActualsCard() -> Element {
                 },
                 Some(Ok(dto)) => rsx! {
                     p { class: "text-muted", style: "margin-bottom: 0.5rem;",
-                        "Based on {dto.months_observed} month(s) of settled actuals in {dto.year} (+{dto.inflation_pct}% inflation)."
+                        "Based on {dto.months_observed} month(s) of settled actuals in {dto.year} ({dto.inflation_pct} inflation)."
                     }
                     div { class: "envelope-table-wrap",
                         table { class: "envelope-table",
@@ -92,7 +92,7 @@ pub fn AnnualActualsCard() -> Element {
                                     th { "Active Months" }
                                     th { "YTD Actual" }
                                     th { "Monthly Avg" }
-                                    th { "Target (+{dto.inflation_pct}%)" }
+                                    th { "Target ({dto.inflation_pct})" }
                                 }
                             }
                             tbody {

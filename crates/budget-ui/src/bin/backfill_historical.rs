@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use budget_app_services::{normalize_historical_category_name, parse_monthly_sheet_tsv};
 use budget_domain::enums::{MonthStatus, TransactionSource, TransactionStatus};
@@ -22,11 +23,12 @@ use budget_domain::repositories::{
     BudgetRepository, MonthRepository, TransactionRepository, UserRepository,
 };
 use budget_domain::transaction::Transaction;
+use budget_domain::uow::UowProviderExt;
 use budget_infrastructure::{
     PostgresBudgetRepository, PostgresMonthRepository, PostgresTransactionRepository,
-    PostgresUserRepository, run_pending_migrations,
+    PostgresUserRepository, SeaOrmUowProvider, run_pending_migrations,
 };
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, Utc};
 use sea_orm::Database;
 
 #[tokio::main]
@@ -44,13 +46,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let users = PostgresUserRepository::new(Database::connect(&db_url).await?);
     let budgets = PostgresBudgetRepository::new(Database::connect(&db_url).await?);
-    let months = PostgresMonthRepository::new(Database::connect(&db_url).await?);
-    let transactions = PostgresTransactionRepository::new(Database::connect(&db_url).await?);
+    let months = Arc::new(PostgresMonthRepository::new(
+        Database::connect(&db_url).await?,
+    ));
+    let transactions = Arc::new(PostgresTransactionRepository::new(
+        Database::connect(&db_url).await?,
+    ));
+    let uow_provider = SeaOrmUowProvider::new(Database::connect(&db_url).await?);
 
     let user = users
         .find_by_email(&email)
         .await?
         .ok_or_else(|| format!("user not found: {email}"))?;
+    let cutover_ym = (
+        user.tracking_start_date.year(),
+        i32::try_from(user.tracking_start_date.month())?,
+    );
+
+    // Safety invariant (BUDGET-CUTOVER-1): require the live cutover month to
+    // ALREADY exist so MonthLifecycleService::ensure_current_month (which uses
+    // find_latest) can never compute a rollover from a backfilled closed month.
+    if months
+        .find_by_year_month(user.id, cutover_ym.0, cutover_ym.1)
+        .await?
+        .is_none()
+    {
+        return Err(format!(
+            "live cutover month {:04}-{:02} must exist before backfilling historical months (BUDGET-CUTOVER-1)",
+            cutover_ym.0, cutover_ym.1
+        )
+        .into());
+    }
+
     let budget = budgets
         .find_current(user.id)
         .await?
@@ -65,6 +92,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             rollover_cat_id = Some(c.id);
         }
     }
+    let rollover_cat_id = rollover_cat_id
+        .ok_or("active budget has no rollover ('Other') bucket; refusing uncategorized backfill")?;
 
     let now = Utc::now();
     let mut imported_months: u32 = 0;
@@ -75,17 +104,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !path.exists() {
             continue;
         }
-        let first_of_month =
-            NaiveDate::from_ymd_opt(year, month_num, 1).ok_or("invalid year/month")?;
-        if first_of_month >= user.tracking_start_date {
+        let month_i32 = i32::try_from(month_num)?;
+        if (year, month_i32) >= cutover_ym {
             println!(
-                "SKIP {year}-{month_num:02}: >= tracking_start_date ({}) [BUDGET-CUTOVER-1]",
-                user.tracking_start_date
+                "SKIP {year}-{month_num:02}: >= cutover month {:04}-{:02} [BUDGET-CUTOVER-1]",
+                cutover_ym.0, cutover_ym.1
             );
             continue;
         }
 
-        let month_i32 = i32::try_from(month_num)?;
         if months
             .find_by_year_month(user.id, year, month_i32)
             .await?
@@ -108,20 +135,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             opened_at: now,
             closed_at: Some(now),
         };
-        months.save(&month_row, None).await?;
 
-        let mut month_txn_count: usize = 0;
+        // Pre-build all transaction rows before opening the DB transaction.
+        let mut to_save: Vec<Transaction> = Vec::with_capacity(parsed.entries.len());
+        let mut warned_headers: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for entry in parsed.entries {
             if entry.date.year() != year || entry.date.month() != month_num {
                 continue;
             }
             let norm = normalize_historical_category_name(&entry.category_name);
-            let cat_id = cat_by_norm.get(&norm).copied().or(rollover_cat_id);
-            let txn = Transaction {
+            let cat_id = match cat_by_norm.get(&norm).copied() {
+                Some(id) => id,
+                None => {
+                    if warned_headers.insert(entry.category_name.clone()) {
+                        eprintln!(
+                            "WARN {year}-{month_num:02}: unmapped category '{}' -> Other",
+                            entry.category_name
+                        );
+                    }
+                    rollover_cat_id
+                }
+            };
+            to_save.push(Transaction {
                 id: TransactionId::generate(),
                 user_id: user.id,
                 month_id: month_row.id,
-                category_id: cat_id,
+                category_id: Some(cat_id),
                 account_id: None,
                 date: entry.date,
                 amount: entry.amount,
@@ -138,10 +178,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 plaid_category: None,
                 created_at: now,
                 updated_at: now,
-            };
-            transactions.save(&txn, None).await?;
-            month_txn_count += 1;
+            });
         }
+
+        // Atomic per-month transaction (ARCH-EXPLICIT-TX-1): partial failure
+        // rolls back the month row too so re-running stays cleanly idempotent.
+        let month_txn_count = to_save.len();
+        let months_ref = Arc::clone(&months);
+        let txns_ref = Arc::clone(&transactions);
+        uow_provider
+            .run(move |uow| {
+                Box::pin(async move {
+                    months_ref.save(&month_row, Some(uow)).await?;
+                    for txn in &to_save {
+                        txns_ref.save(txn, Some(uow)).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await?;
 
         imported_months += 1;
         imported_txns += month_txn_count;

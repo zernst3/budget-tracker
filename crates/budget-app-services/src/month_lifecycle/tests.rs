@@ -1392,7 +1392,7 @@ async fn rolling_chain_conserves_cents_with_income_variance() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn pending_transactions_are_excluded_from_the_rollover_net() {
+async fn in_month_pending_counts_in_rollover_while_last_bday_pending_defers() {
     let h = harness();
     let exp_cat = add_expense_category(&h, "Groceries");
 
