@@ -126,8 +126,9 @@ fn extract_mask_from_header(header: &str) -> Option<String> {
         if !has_acct_cue {
             continue;
         }
-        // Scan digit runs of length >= 4 on lines with an explicit account cue;
-        // take the trailing 4 digits (e.g. "XXXX-4821" or "001234564821" -> "4821").
+        // Scan digit runs of length >= 3 on lines with an explicit account cue;
+        // take the trailing 4 digits when >= 4 (e.g. "XXXX-4821" -> "4821"),
+        // or all 3 digits when exactly 3 (e.g. "Ending in 821" -> "821").
         let mut run = String::new();
         let mut last_candidate: Option<String> = None;
         for ch in line.chars().chain(std::iter::once(' ')) {
@@ -139,6 +140,8 @@ fn extract_mask_from_header(header: &str) -> Option<String> {
                     if !is_likely_calendar_year(&tail) {
                         last_candidate = Some(tail);
                     }
+                } else if run.len() == 3 {
+                    last_candidate = Some(run.clone());
                 }
                 run.clear();
             }
@@ -170,6 +173,8 @@ fn extract_mask_from_filename(filename: &str) -> Option<String> {
             run.push(ch);
         } else {
             if run.len() == 4 && !is_likely_calendar_year(&run) {
+                candidate = Some(run.clone());
+            } else if run.len() == 3 {
                 candidate = Some(run.clone());
             } else if run.len() > 4 {
                 let tail = run[run.len() - 4..].to_owned();
@@ -211,5 +216,14 @@ mod tests {
         // Year alone in filename must NOT be mistaken for an account mask.
         let (_, no_mask) = detect_institution_and_mask("stmt_2026_12.csv", "Date,Amount\n");
         assert_eq!(no_mask, None);
+
+        // 3-digit account masks work in both filenames and CSV headers.
+        let (inst4, mask4) = detect_institution_and_mask("MorganStanley_821.csv", "Symbol,Qty\n");
+        assert_eq!(inst4.as_deref(), Some("Morgan Stanley"));
+        assert_eq!(mask4.as_deref(), Some("821"));
+
+        let (_, mask5) =
+            detect_institution_and_mask("export.csv", "Account Ending in 305\nDate,Amount\n");
+        assert_eq!(mask5.as_deref(), Some("305"));
     }
 }
