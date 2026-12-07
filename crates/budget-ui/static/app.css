@@ -1238,3 +1238,17 @@ body {
   color: #b45309;
   border: 1px solid rgba(217, 119, 6, 0.35);
 }
+
+.envelope-unused-toggle td {
+  cursor: pointer;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  background: var(--surface-alt, #f8fafc);
+  border-top: 1px dashed var(--border, #e2e8f0);
+  padding: 0.45rem 0.75rem;
+  user-select: none;
+}
+
+.envelope-unused-toggle:hover td {
+  color: var(--text, #0f172a);
+}

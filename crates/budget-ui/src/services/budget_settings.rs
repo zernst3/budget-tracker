@@ -116,6 +116,10 @@ pub struct AddCategoryRequest {
     /// Optional expected bill count (`1..=31`, only meaningful when
     /// `is_assumed_expense` is `true`).
     pub expected_bills: Option<i32>,
+    /// When `true`, sets `effective_until` to the end of the current month so
+    /// this custom category appears only for one month and auto-retires next month.
+    #[serde(default)]
+    pub one_month_only: bool,
 }
 
 /// Wire request to start a new dated budget version (e.g. a yearly March budget).
@@ -336,7 +340,7 @@ pub async fn add_category(
         .await
         .map_err(|e| internal_error(&e.to_string()))?;
 
-    let (new_cat, bumped_rollover) = build_new_category(
+    let (mut new_cat, bumped_rollover) = build_new_category(
         target_budget.id,
         &existing,
         &request.name,
@@ -344,6 +348,12 @@ pub async fn add_category(
         request.is_assumed_expense,
         request.expected_bills,
     )?;
+    if request.one_month_only {
+        new_cat.effective_until = Some(retire_cutoff_date(
+            home_today(),
+            target_budget.effective_from,
+        ));
+    }
 
     if let Some(rollover) = bumped_rollover {
         month_view

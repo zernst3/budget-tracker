@@ -598,6 +598,9 @@ fn EnvelopeSummary(
         "envelope-rolling-value"
     };
     let cat_count = dto.categories.len();
+    let mut unused_open = use_signal(|| false);
+    let (active_cats, unused_cats) = partition_envelope_categories(&dto.categories);
+    let unused_count = unused_cats.len();
     rsx! {
         div { class: "envelope-header",
             // -- Collapse toggle bar (collapses category rows only; header + totals stay visible) --
@@ -642,8 +645,31 @@ fn EnvelopeSummary(
                         }
                         if is_open {
                             tbody {
-                                for cat in dto.categories.iter() {
-                                    EnvelopeRow { cat: cat.clone() }
+                                for cat in active_cats.iter() {
+                                    EnvelopeRow { cat: (*cat).clone() }
+                                }
+                                if unused_count > 0 {
+                                    tr {
+                                        class: "envelope-unused-toggle",
+                                        onclick: move |_| {
+                                            let cur = unused_open();
+                                            unused_open.set(!cur);
+                                        },
+                                        td { colspan: "5",
+                                            span {
+                                                if unused_open() {
+                                                    "▾ Unused / $0 committed categories ({unused_count}) — click to hide"
+                                                } else {
+                                                    "▸ Unused / $0 committed categories ({unused_count}) — click to show"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if unused_open() {
+                                        for cat in unused_cats.iter() {
+                                            EnvelopeRow { cat: (*cat).clone() }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1013,6 +1039,28 @@ fn plan_inline_edit(
         _ => return None,
     }
     Some((next_row, req))
+}
+
+/// Partition envelope categories into active/committed rows (budgeted, spent,
+/// or rollover bucket) vs. unused `$0.00` rows (e.g. travel sub-categories in
+/// non-travel months) so unused rows can collapse separately at the bottom.
+fn partition_envelope_categories(
+    categories: &[EnvelopeCategoryDto],
+) -> (Vec<&EnvelopeCategoryDto>, Vec<&EnvelopeCategoryDto>) {
+    let mut active = Vec::new();
+    let mut unused = Vec::new();
+    for cat in categories {
+        if cat.is_rollover
+            || !cat.budgeted.is_zero()
+            || !cat.actual_spent.is_zero()
+            || !cat.spent.is_zero()
+        {
+            active.push(cat);
+        } else {
+            unused.push(cat);
+        }
+    }
+    (active, unused)
 }
 
 /// Sum exact `Decimal` budgeted / spent / remaining totals across the month's

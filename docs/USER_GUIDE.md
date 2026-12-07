@@ -13,7 +13,7 @@ At the top of `/budget` (and in the Envelope Summary footer) you always see two 
 
 ### Envelope Summary
 - Displays 5 columns per category: **Category | Budgeted | Actual (Closed) | Committed | Remaining** (with a muted closed-only sub-line whenever closed and committed differ).
-- **Collapsible categories:** Click the **Envelope summary** bar to hide/show the individual category rows while keeping the column headers and bottom total rows always visible.
+- **Collapsible categories & Unused ($0) section:** Click the **Envelope summary** bar to hide/show all category rows while keeping headers and totals always visible. Categories with `$0.00` budgeted and `$0.00` committed (such as International Travel categories in non-travel months) are automatically separated into their own collapsible **Unused / $0 committed categories** section at the bottom.
 - **Rolling Other:** Your single rollover bucket (`Other`) carries forward any monthly surplus or deficit from month to month.
 
 ### Ledger Table & Bottom `Pending` Row
@@ -56,7 +56,7 @@ The Budget Assistant understands both **questions about how the app works** (it 
 - **Expected Monthly Income:** Enter your exact budgeted monthly net pay (including odd cents like `$5,836.03` when two semimonthly paychecks are unequal due to commuter benefit deductions). In months when actual net pay is higher (e.g., no commuter benefits withheld while in Europe), the surplus automatically flows into your month-end net.
 - **Budget Versions:** Create a new budget version for your yearly March raise/bonus reset or any mid-year life change (moving, promotion) without overwriting prior months' budgets.
 - **Year-End Actuals & Inflation Planner:** Reviews settled actuals across the entire calendar year (combining backfilled historical months and live months) and previews monthly averages plus inflation-adjusted targets for your next budget version.
-- **Categories:** Add new categories, toggle **Assumed expense (Fixed)** vs **Discretionary**, or soft-retire a category starting next month while preserving all historical data.
+- **Categories (Permanent or One-Month Custom):** Add new categories on `/account` as either **Permanent (every month)** or **This month only (auto-retire)** (e.g. a one-off `"Business Expenses"` bucket that auto-retires at month-end while preserving history), toggle **Assumed expense (Fixed)** vs **Discretionary**, or soft-retire any category starting next month.
 - **Auto-Backup:** Change-detected database backups keep your local data safe.
 
 ---

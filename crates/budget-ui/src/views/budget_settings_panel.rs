@@ -419,6 +419,7 @@ fn AddCategoryForm(budget_id: String, on_saved: EventHandler<()>) -> Element {
     let mut name = use_signal(String::new);
     let mut amount_str = use_signal(|| "0.00".to_owned());
     let mut is_assumed = use_signal(|| false);
+    let mut one_month_only = use_signal(|| false);
     let mut bills_str = use_signal(String::new);
     let mut adding = use_signal(|| false);
     let mut status: Signal<Option<Result<String, String>>> = use_signal(|| None);
@@ -461,15 +462,22 @@ fn AddCategoryForm(budget_id: String, on_saved: EventHandler<()>) -> Element {
                 amount,
                 is_assumed_expense: is_assumed(),
                 expected_bills,
+                one_month_only: one_month_only(),
             })
             .await
             {
                 Ok(created) => {
+                    let scope_note = if one_month_only() {
+                        " (this month only — auto-retires at month-end)"
+                    } else {
+                        " (permanent)"
+                    };
                     name.set(String::new());
                     amount_str.set("0.00".to_owned());
                     is_assumed.set(false);
+                    one_month_only.set(false);
                     bills_str.set(String::new());
-                    status.set(Some(Ok(format!("Added '{}'.", created.name))));
+                    status.set(Some(Ok(format!("Added '{}'{scope_note}.", created.name))));
                     on_saved.call(());
                 }
                 Err(e) => status.set(Some(Err(format!("Could not add category: {e}")))),
@@ -509,6 +517,18 @@ fn AddCategoryForm(budget_id: String, on_saved: EventHandler<()>) -> Element {
                             amount_str.set(e.value());
                             status.set(None);
                         },
+                    }
+                }
+                label { class: "field-label",
+                    "Duration"
+                    select {
+                        class: "settings-money-input",
+                        style: "width: 195px;",
+                        value: if one_month_only() { "one_month" } else { "permanent" },
+                        disabled: adding(),
+                        onchange: move |e| one_month_only.set(e.value() == "one_month"),
+                        option { value: "permanent", "Permanent (every month)" }
+                        option { value: "one_month", "This month only (auto-retire)" }
                     }
                 }
                 label { class: "field-label", style: "flex-direction: row; align-items: center; gap: 0.4rem; padding-bottom: 0.45rem;",
