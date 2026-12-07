@@ -680,9 +680,15 @@ pub fn compute_account_summaries(
         cash: Option<Decimal>,
         today_change: Decimal,
         has_today_change: bool,
-        cost_basis_mv: Decimal,
-        cost_basis: Decimal,
-        has_cost_basis: bool,
+        /// Sum of recorded cost basis across ALL holdings (including unpriced).
+        total_cost_basis: Decimal,
+        has_total_cost_basis: bool,
+        /// Sum of market value and cost basis ONLY for holdings that have BOTH
+        /// a live market value AND a recorded cost basis — prevents unpriced
+        /// holdings (e.g. 401(k) CITs) from showing a bogus -100% loss.
+        priced_cost_basis_mv: Decimal,
+        priced_cost_basis: Decimal,
+        has_priced_cost_basis: bool,
         est_annual_div: Decimal,
         has_div: bool,
     }
@@ -697,9 +703,11 @@ pub fn compute_account_summaries(
             cash: None,
             today_change: Decimal::ZERO,
             has_today_change: false,
-            cost_basis_mv: Decimal::ZERO,
-            cost_basis: Decimal::ZERO,
-            has_cost_basis: false,
+            total_cost_basis: Decimal::ZERO,
+            has_total_cost_basis: false,
+            priced_cost_basis_mv: Decimal::ZERO,
+            priced_cost_basis: Decimal::ZERO,
+            has_priced_cost_basis: false,
             est_annual_div: Decimal::ZERO,
             has_div: false,
         });
@@ -724,10 +732,12 @@ pub fn compute_account_summaries(
             .as_deref()
             .and_then(|s| Decimal::from_str(s).ok())
         {
-            entry.cost_basis += cb;
-            entry.has_cost_basis = true;
+            entry.total_cost_basis += cb;
+            entry.has_total_cost_basis = true;
             if let Some(m) = mv {
-                entry.cost_basis_mv += m;
+                entry.priced_cost_basis_mv += m;
+                entry.priced_cost_basis += cb;
+                entry.has_priced_cost_basis = true;
             }
         }
         if let (Some(div), Some(sh)) = (
@@ -754,9 +764,11 @@ pub fn compute_account_summaries(
             cash: None,
             today_change: Decimal::ZERO,
             has_today_change: false,
-            cost_basis_mv: Decimal::ZERO,
-            cost_basis: Decimal::ZERO,
-            has_cost_basis: false,
+            total_cost_basis: Decimal::ZERO,
+            has_total_cost_basis: false,
+            priced_cost_basis_mv: Decimal::ZERO,
+            priced_cost_basis: Decimal::ZERO,
+            has_priced_cost_basis: false,
             est_annual_div: Decimal::ZERO,
             has_div: false,
         });
@@ -781,19 +793,21 @@ pub fn compute_account_summaries(
                 (None, None)
             };
 
-            let (adjusted_cost, unrealized_gain_loss, unrealized_gain_loss_pct) =
-                if acc.has_cost_basis {
-                    let cb = acc.cost_basis.round_dp(2);
-                    let gain = (acc.cost_basis_mv - cb).round_dp(2);
-                    let pct = if cb > Decimal::ZERO {
-                        Some(((gain / cb) * Decimal::from(100)).round_dp(2).to_string())
-                    } else {
-                        None
-                    };
-                    (Some(cb.to_string()), Some(gain.to_string()), pct)
+            let adjusted_cost = acc
+                .has_total_cost_basis
+                .then(|| acc.total_cost_basis.round_dp(2).to_string());
+            let (unrealized_gain_loss, unrealized_gain_loss_pct) = if acc.has_priced_cost_basis {
+                let cb = acc.priced_cost_basis.round_dp(2);
+                let gain = (acc.priced_cost_basis_mv - cb).round_dp(2);
+                let pct = if cb > Decimal::ZERO {
+                    Some(((gain / cb) * Decimal::from(100)).round_dp(2).to_string())
                 } else {
-                    (None, None, None)
+                    None
                 };
+                (Some(gain.to_string()), pct)
+            } else {
+                (None, None)
+            };
 
             let (est_annual_div, current_yield_pct) = if acc.has_div {
                 let div = acc.est_annual_div.round_dp(2);
@@ -1656,16 +1670,24 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     )
     .map_err(|e| internal_error(e.to_string()))?;
 
-    let snapshot = budget_app_services::assemble_snapshot_with_drip(
-        user.id(),
-        positions,
-        balances,
-        state.market.as_ref(),
-        state.drip.as_ref(),
-        chrono::Utc::now(),
-    )
-    .await
-    .map_err(|e| internal_error(e.to_string()))?;
+    let now = chrono::Utc::now();
+    let tickers: Vec<budget_domain::portfolio::Ticker> =
+        positions.iter().map(|p| p.ticker.clone()).collect();
+
+    let (snapshot, ()) = tokio::join!(
+        budget_app_services::assemble_snapshot_with_drip(
+            user.id(),
+            positions,
+            balances,
+            state.market.as_ref(),
+            state.drip.as_ref(),
+            now,
+        ),
+        // Backfill trailing-12-month dividends (24h cached per ticker) concurrently
+        // with quote assembly so Div. / Share & Current Yield populate immediately.
+        state.drip.ensure_trailing_12m_dividends(&tickers, now),
+    );
+    let snapshot = snapshot.map_err(|e| internal_error(e.to_string()))?;
 
     // Single aggregate query for trailing 12-month dividends per share
     // (`SPIRIT-OPTIMIZE-1`: zero N+1).

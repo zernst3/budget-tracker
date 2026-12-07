@@ -181,6 +181,9 @@ pub struct DripCatchUpService {
     applications: Arc<dyn DripApplicationRepository>,
     balances: Arc<dyn CashBalanceRepository>,
     config: DripConfig,
+    /// In-memory 24-hour throttle per ticker for trailing-12-month dividend
+    /// backfill so non-dividend tickers are not re-queried on 60s price refreshes.
+    last_trailing_check: std::sync::Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 impl DripCatchUpService {
@@ -201,6 +204,66 @@ impl DripCatchUpService {
             applications,
             balances,
             config,
+            last_trailing_check: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Ensure the `dividend_events` cache has trailing 12-month dividend history
+    /// for each distinct ticker (throttled to once per 24 hours per ticker to
+    /// respect free-tier Tiingo/Yahoo rate limits; non-fatal per ticker so an
+    /// unpriced 401(k) CIT fund never blocks other holdings).
+    pub async fn ensure_trailing_12m_dividends(&self, tickers: &[Ticker], now: DateTime<Utc>) {
+        use std::collections::BTreeSet;
+
+        let since = now.date_naive() - chrono::Duration::days(365);
+        let cutoff = now - chrono::Duration::hours(24);
+
+        let mut unique: Vec<Ticker> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for t in tickers {
+            if seen.insert(t.as_str().to_owned()) {
+                unique.push(t.clone());
+            }
+        }
+
+        // Filter out tickers already checked within the last 24 hours.
+        let to_check: Vec<Ticker> = {
+            let guard = self
+                .last_trailing_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            unique
+                .into_iter()
+                .filter(|t| guard.get(t.as_str()).is_none_or(|ts| *ts < cutoff))
+                .collect()
+        };
+        if to_check.is_empty() {
+            return;
+        }
+
+        let fetches = to_check.iter().map(|ticker| async move {
+            // If Postgres cache already has trailing-12m events for this ticker,
+            // skip external network call on startup; otherwise fetch & cache.
+            if let Ok(cached) = self.cache.find_since(ticker, since).await
+                && !cached.is_empty()
+            {
+                return ticker.as_str().to_owned();
+            }
+            if let Ok(fetched) = self.dividends.dividends_since(ticker, since).await
+                && !fetched.is_empty()
+            {
+                let _ = self.cache.upsert_many(&fetched).await;
+            }
+            ticker.as_str().to_owned()
+        });
+
+        let checked = futures::future::join_all(fetches).await;
+        let mut guard = self
+            .last_trailing_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for sym in checked {
+            guard.insert(sym, now);
         }
     }
 

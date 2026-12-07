@@ -69,7 +69,7 @@ enum PortfolioTableView {
 pub fn PortfolioReviewView() -> Element {
     let positions = use_resource(move || async move { list_positions().await });
     let balances = use_resource(move || async move { list_cash_balances().await });
-    let snapshot = use_resource(move || async move { portfolio_snapshot().await });
+    let mut snapshot = use_resource(move || async move { portfolio_snapshot().await });
     let models = use_resource(move || async move { list_models().await });
     let payroll_settings =
         use_resource(move || async move { get_payroll_contribution_settings().await });
@@ -77,6 +77,20 @@ pub fn PortfolioReviewView() -> Element {
     let mut active_view = use_signal(|| PortfolioTableView::Aggregate);
     let mut show_import = use_signal(|| false);
     let mut show_ai_review = use_signal(|| false);
+
+    // Auto-refresh live market quotes every 60 seconds while `/portfolio` is
+    // open (safely under Finnhub's 60 calls/min free-tier cap for ~25 tickers;
+    // automatically cancelled by Dioxus when navigating away).
+    #[cfg(target_arch = "wasm32")]
+    use_future(move || async move {
+        loop {
+            let _ = dioxus::document::eval(
+                "await new Promise(resolve => setTimeout(resolve, 60000)); return true;",
+            )
+            .await;
+            snapshot.restart();
+        }
+    });
 
     let page_nav = use_navigator();
     let on_signout = move |()| {
@@ -124,6 +138,13 @@ pub fn PortfolioReviewView() -> Element {
             div { class: "portfolio-header-row",
                 h1 { class: "page-title", "Portfolio Insights" }
                 div { class: "portfolio-header-actions",
+                    button {
+                        r#type: "button",
+                        class: "btn btn--ghost",
+                        title: "Refresh live quotes (also auto-refreshes every 60s)",
+                        onclick: move |_| snapshot.restart(),
+                        "Refresh Prices"
+                    }
                     button {
                         r#type: "button",
                         class: if import_visible { "btn btn--primary" } else { "btn btn--ghost" },
@@ -1383,6 +1404,20 @@ mod tests {
         assert_eq!(s.unrealized_gain_loss_pct.as_deref(), Some("25.00"));
         assert_eq!(s.today_change.as_deref(), Some("50.00"));
         assert_eq!(s.est_annual_div.as_deref(), Some("65.00"));
+    }
+
+    #[test]
+    fn unpriced_holding_with_cost_basis_does_not_show_negative_100_pct() {
+        let mut p = priced_dto("PLANFUND", None, true);
+        p.account_label = "Fidelity ••••85966".to_owned();
+        p.cost_basis = Some("21000.00".to_owned());
+
+        let summaries = crate::services::portfolio_review::compute_account_summaries(&[p], &[]);
+        assert_eq!(summaries.len(), 1);
+        let s = &summaries[0];
+        assert_eq!(s.adjusted_cost.as_deref(), Some("21000.00"));
+        assert_eq!(s.unrealized_gain_loss, None);
+        assert_eq!(s.unrealized_gain_loss_pct, None);
     }
 
     #[test]
