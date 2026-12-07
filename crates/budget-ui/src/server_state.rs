@@ -629,6 +629,9 @@ pub struct PortfolioState {
     /// `Arc`-wrapped so `PortfolioState` stays `Clone` even under the `SeaORM`
     /// `mock` feature. `None` in pure unit-test harnesses that don't mount Postgres.
     pub settings_db: Option<Arc<DatabaseConnection>>,
+    /// Server-side Finnhub live WebSocket hub (disabled under mock or when
+    /// `FINNHUB_API_KEY` is unset).
+    pub live_quotes: Arc<crate::finnhub_ws::FinnhubLiveHub>,
 }
 
 impl PortfolioState {
@@ -653,6 +656,7 @@ impl PortfolioState {
             advisor_mode,
             drip,
             settings_db: None,
+            live_quotes: crate::finnhub_ws::FinnhubLiveHub::disabled(),
         }
     }
 
@@ -661,6 +665,13 @@ impl PortfolioState {
     #[must_use]
     pub fn with_settings_db(mut self, db: DatabaseConnection) -> Self {
         self.settings_db = Some(Arc::new(db));
+        self
+    }
+
+    /// Attach the live Finnhub WebSocket quote hub.
+    #[must_use]
+    pub fn with_live_quotes(mut self, hub: Arc<crate::finnhub_ws::FinnhubLiveHub>) -> Self {
+        self.live_quotes = hub;
         self
     }
 

@@ -305,6 +305,20 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     .map_err(|e| anyhow::anyhow!("building the triage/plaid state: {e}"))?
     .with_accounts(triage_accounts);
 
+    // Live Finnhub WebSocket hub (free tier: up to 50 symbols, server-side so
+    // `FINNHUB_API_KEY` never touches the browser). Disabled under `AI_MODE=mock`
+    // or when `FINNHUB_API_KEY` is unset.
+    let live_quotes_hub = match (
+        std::env::var("AI_MODE").ok().as_deref(),
+        std::env::var("FINNHUB_API_KEY").ok(),
+    ) {
+        (Some("mock"), _) => crate::finnhub_ws::FinnhubLiveHub::disabled(),
+        (_, Some(key)) if !key.trim().is_empty() => {
+            crate::finnhub_ws::FinnhubLiveHub::spawn(key.trim().to_owned())
+        }
+        _ => crate::finnhub_ws::FinnhubLiveHub::disabled(),
+    };
+
     // AI Portfolio Insights state (positions / cash / review). The advisor /
     // market / vault selection inside `from_connections` is driven by `AI_MODE`
     // (`mock` | `local` | default Azure Key Vault).
@@ -318,7 +332,10 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
             portfolio_drip_applications_db,
             user.id,
         ) {
-            Ok(ps) => Some(ps.with_settings_db(portfolio_settings_db)),
+            Ok(ps) => Some(
+                ps.with_settings_db(portfolio_settings_db)
+                    .with_live_quotes(std::sync::Arc::clone(&live_quotes_hub)),
+            ),
             Err(e) => {
                 tracing::warn!("AI Portfolio Insights not wired (AI prerequisites missing): {e}");
                 None
@@ -400,6 +417,14 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
             "/favicon.ico",
             get(|| async { png(include_bytes!("../static/icons/favicon-32x32.png")) }),
         )
+        // Authenticated SSE stream for live Finnhub WebSocket quote ticks.
+        .route(
+            "/api/quotes/stream",
+            get(crate::finnhub_ws::sse_quotes_handler),
+        )
+        // Quietly accept Dioxus's debug hot-reload probe (`/_dioxus`) when running
+        // the compiled debug binary directly so DevTools stays free of WS errors.
+        .route("/_dioxus", get(crate::finnhub_ws::noop_dev_ws))
         // Dioxus fullstack app: SSR HTML + client bundle + server functions
         .serve_dioxus_application(config, crate::App)
         // Revalidate unversioned WASM/JS bundles on reload so browsers never
@@ -410,8 +435,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         // up to our 10 MiB combined limit (+ JSON escaping overhead).
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         // Layer order: session layer first (populates `Session` extension),
-        // then state extensions. All three extensions are visible to server-
+        // then state extensions. All extensions are visible to server-
         // function handlers downstream.
+        .layer(Extension(live_quotes_hub))
         .layer(Extension(backup_state))
         .layer(Extension(settings_state))
         .layer(Extension(triage_state))

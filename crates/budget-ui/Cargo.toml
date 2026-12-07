@@ -196,8 +196,9 @@ dioxus-cli-config = "0.7"
 
 # The Axum host. Pinned to 0.8 to match the version dioxus-server + the AuthedUser
 # extractor (budget-infrastructure) resolve against.
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio = { workspace = true }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

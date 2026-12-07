@@ -37,8 +37,9 @@ use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
 use crate::services::portfolio_payroll::{
-    AccountConfigUpdateDto, PayrollContributionSettingDto, apply_pending_payroll_contributions,
-    get_payroll_contribution_settings, save_portfolio_account_configs,
+    AccountConfigUpdateDto, BrokerageConnectionDto, PayrollContributionSettingDto,
+    apply_pending_payroll_contributions, get_brokerage_connections,
+    get_payroll_contribution_settings, save_portfolio_account_configs, start_brokerage_reauth,
 };
 use crate::services::portfolio_review::{
     AccountSummaryRowDto, CashBalanceDto, PortfolioSnapshotDto, PositionDto, PricedPositionDto,
@@ -73,22 +74,44 @@ pub fn PortfolioReviewView() -> Element {
     let models = use_resource(move || async move { list_models().await });
     let payroll_settings =
         use_resource(move || async move { get_payroll_contribution_settings().await });
+    let mut connections = use_resource(move || async move { get_brokerage_connections().await });
 
     let mut active_view = use_signal(|| PortfolioTableView::Aggregate);
     let mut show_import = use_signal(|| false);
     let mut show_ai_review = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut live_stream_active = use_signal(|| false);
+    let mut reauth_notice = use_signal(|| None::<String>);
 
-    // Auto-refresh live market quotes every 60 seconds while `/portfolio` is
-    // open (safely under Finnhub's 60 calls/min free-tier cap for ~25 tickers;
-    // automatically cancelled by Dioxus when navigating away).
+    // Continuous live quote updates via authenticated SSE (`/api/quotes/stream`,
+    // backed by the server-side Finnhub WebSocket) with a 60s fallback refresh
+    // when markets are closed. Automatically closed when navigating away.
     #[cfg(target_arch = "wasm32")]
     use_future(move || async move {
-        loop {
-            let _ = dioxus::document::eval(
-                "await new Promise(resolve => setTimeout(resolve, 60000)); return true;",
-            )
-            .await;
-            snapshot.restart();
+        let mut ev = dioxus::document::eval(
+            r#"
+            const es = new EventSource('/api/quotes/stream');
+            es.addEventListener('status', (e) => {
+                dioxus.send(e.data === 'live' ? 'status:live' : 'status:polling');
+            });
+            es.addEventListener('tick', () => {
+                dioxus.send('tick');
+            });
+            const timer = setInterval(() => {
+                dioxus.send('poll');
+            }, 60000);
+            await new Promise(() => {});
+            clearInterval(timer);
+            es.close();
+            "#,
+        );
+        while let Ok(msg) = ev.recv::<String>().await {
+            match msg.as_str() {
+                "status:live" => live_stream_active.set(true),
+                "status:polling" => live_stream_active.set(false),
+                "tick" | "poll" => snapshot.restart(),
+                _ => {}
+            }
         }
     });
 
@@ -118,6 +141,14 @@ pub fn PortfolioReviewView() -> Element {
         Some(Ok(s)) => s.clone(),
         _ => Vec::new(),
     };
+    let attention_conns: Vec<BrokerageConnectionDto> = match &*connections.read() {
+        Some(Ok(list)) => list
+            .iter()
+            .filter(|c| c.status != "connected")
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
 
     let has_any_holdings = !pos_rows.is_empty();
     let import_visible = *show_import.read() || !has_any_holdings;
@@ -136,13 +167,25 @@ pub fn PortfolioReviewView() -> Element {
         NavBar { on_signout }
         main { class: "page-content portfolio-review",
             div { class: "portfolio-header-row",
-                h1 { class: "page-title", "Portfolio Insights" }
+                div { class: "portfolio-title-group",
+                    h1 { class: "page-title", "Portfolio Insights" }
+                    if *live_stream_active.read() {
+                        span {
+                            class: "live-pill",
+                            title: "Connected to server-side Finnhub WebSocket for continuous live market-hours updates",
+                            "● Live"
+                        }
+                    }
+                }
                 div { class: "portfolio-header-actions",
                     button {
                         r#type: "button",
                         class: "btn btn--ghost",
-                        title: "Refresh live quotes (also auto-refreshes every 60s)",
-                        onclick: move |_| snapshot.restart(),
+                        title: "Refresh live quotes immediately",
+                        onclick: move |_| {
+                            snapshot.restart();
+                            connections.restart();
+                        },
                         "Refresh Prices"
                     }
                     button {
@@ -162,6 +205,55 @@ pub fn PortfolioReviewView() -> Element {
                             show_ai_review.set(next);
                         },
                         if *show_ai_review.read() { "Hide AI Review" } else { "AI Review" }
+                    }
+                }
+            }
+
+            // Visible brokerage API authorization alerts with 1-click Re-authorize.
+            if !attention_conns.is_empty() {
+                section { class: "reauth-banner", role: "alert",
+                    for conn in &attention_conns {
+                        {
+                            let inst = conn.institution_name.clone();
+                            let err_msg = conn.last_error.clone().unwrap_or_else(|| {
+                                "Authorization expired — re-sign in so live holdings stay current."
+                                    .to_owned()
+                            });
+                            rsx! {
+                                div { key: "reauth-{conn.institution_name}", class: "reauth-banner__row",
+                                    div { class: "reauth-banner__text",
+                                        strong { "{conn.institution_name} needs re-authorization: " }
+                                        span { "{err_msg}" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "btn btn--primary btn--sm",
+                                        onclick: move |_| {
+                                            let inst_name = inst.clone();
+                                            spawn(async move {
+                                                match start_brokerage_reauth(inst_name).await {
+                                                    Ok(res) => {
+                                                        if let Some(url) = res.auth_url {
+                                                            let safe_url = serde_json::to_string(&url).unwrap_or_default();
+                                                            let _ = dioxus::document::eval(&format!(
+                                                                "window.open({safe_url}, '_blank', 'noopener,noreferrer');"
+                                                            ))
+                                                            .await;
+                                                        }
+                                                        reauth_notice.set(Some(res.message));
+                                                    }
+                                                    Err(e) => reauth_notice.set(Some(format!("Re-auth failed: {e}"))),
+                                                }
+                                            });
+                                        },
+                                        "Re-authorize"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(note) = reauth_notice.read().clone() {
+                        p { class: "reauth-banner__note", "{note}" }
                     }
                 }
             }
@@ -656,7 +748,11 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>) -> Element {
                                                     td { class: "{today_cls}", "{today_txt}" }
                                                     td { class: "amount",
                                                         div { "{last_price}" }
-                                                        if !as_of_short.is_empty() {
+                                                        if p.provenance.as_deref() == Some("market:sp500_proxy") {
+                                                            span { class: "badge-mini badge-mini--est", title: "Estimated from CSV value scaled by S&P 500 (SPY) swings since upload", "S&P 500 proxy" }
+                                                        } else if p.provenance.as_deref() == Some("manual") {
+                                                            span { class: "badge-mini badge-mini--est", title: "Baseline value from uploaded CSV", "CSV value" }
+                                                        } else if !as_of_short.is_empty() {
                                                             div { class: "cell-sub", "{as_of_short}" }
                                                         }
                                                     }
@@ -1270,6 +1366,7 @@ fn parse_upload_text(text: &str) -> Vec<crate::services::portfolio_review::Uploa
                 ticker,
                 shares,
                 cost_basis,
+                unit_price: None,
             })
         })
         .collect()

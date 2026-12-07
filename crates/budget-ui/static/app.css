@@ -1760,3 +1760,51 @@ body {
   padding-top: 0.75rem;
   border-top: 1px solid #f1f5f9;
 }
+
+.portfolio-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.reauth-banner {
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.reauth-banner__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.reauth-banner__text {
+  font-size: 0.86rem;
+  color: #92400e;
+}
+
+.reauth-banner__note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #78350f;
+}

@@ -74,9 +74,10 @@ pub use portfolio_intake::{
     propose_account_baseline, propose_trade_confirmation, upload_portfolio_csv_batch,
 };
 pub use portfolio_payroll::{
-    AccountConfigUpdateDto, ApplyPayrollResultDto, PayrollContributionSettingDto,
-    apply_pending_payroll_contributions, get_payroll_contribution_settings,
-    save_payroll_contribution_setting, save_portfolio_account_configs,
+    AccountConfigUpdateDto, ApplyPayrollResultDto, BrokerageConnectionDto,
+    PayrollContributionSettingDto, ReauthStartDto, apply_pending_payroll_contributions,
+    get_brokerage_connections, get_payroll_contribution_settings,
+    save_payroll_contribution_setting, save_portfolio_account_configs, start_brokerage_reauth,
 };
 pub use portfolio_review::{
     AccountSummaryRowDto, AddPositionDto, CashBalanceDto, ClaimDto, NetWorthDto,

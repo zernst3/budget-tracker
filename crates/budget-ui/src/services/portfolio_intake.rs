@@ -375,6 +375,14 @@ pub async fn upload_portfolio_csv_batch(
                             today,
                         )
                         .await;
+                        crate::services::portfolio_review::save_position_fallback_prices(
+                            db,
+                            state.market.as_ref(),
+                            user.id(),
+                            &final_label,
+                            &group.positions,
+                        )
+                        .await;
                     }
                     if let Some(cash_str) = group.cash_balance
                         && let Ok(cash_dec) = Decimal::from_str(cash_str.trim())
@@ -850,16 +858,19 @@ mod tests {
                 ticker: "VTI".to_owned(),
                 shares: "125.5".to_owned(),
                 cost_basis: Some("30100".to_owned()),
+                unit_price: None,
             },
             UploadedPositionDto {
                 ticker: "SCHD".to_owned(),
                 shares: "50".to_owned(),
                 cost_basis: None,
+                unit_price: None,
             },
             UploadedPositionDto {
                 ticker: "VXUS".to_owned(),
                 shares: "40".to_owned(),
                 cost_basis: Some("2400".to_owned()),
+                unit_price: None,
             },
         ];
 

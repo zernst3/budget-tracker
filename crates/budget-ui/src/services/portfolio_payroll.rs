@@ -54,6 +54,32 @@ pub struct AccountConfigUpdateDto {
     pub per_paycheck_amount_raw: String,
 }
 
+/// Brokerage API connection health row surfaced on `/portfolio` so the user
+/// immediately sees when an institution (e.g. Morgan Stanley or Fidelity) needs
+/// re-authorization and can 1-click into re-auth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerageConnectionDto {
+    /// Human institution / account label (e.g. `"Morgan Stanley ••••3329"`).
+    pub institution_name: String,
+    /// Sync provider (`"snaptrade"`).
+    pub provider: String,
+    /// `"connected"`, `"reauth_required"`, `"error"`, or `"not_linked"`.
+    pub status: String,
+    /// Optional human-readable error or reason why re-auth is needed.
+    pub last_error: Option<String>,
+    /// Last successful sync timestamp (RFC3339), if any.
+    pub last_synced_at: Option<String>,
+}
+
+/// Outcome of clicking **Re-authorize** on a brokerage connection alert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReauthStartDto {
+    /// Hosted OAuth / SnapTrade Portal URL to open in a new tab, when configured.
+    pub auth_url: Option<String>,
+    /// Human-readable status or setup instruction.
+    pub message: String,
+}
+
 /// Summary of applying pending payroll paychecks to opted-in portfolio accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPayrollResultDto {
@@ -412,6 +438,143 @@ pub async fn save_portfolio_account_configs(
             code: 500,
             details: None,
         })
+}
+
+/// List brokerage API connection health for `/portfolio` (`BUDGET-AUTH-GATE-1`).
+///
+/// Combines rows from `external_sync_connections` (`provider = 'snaptrade'`)
+/// with any `portfolio_account_settings` rows switched to `Via API`
+/// (`api_managed = true`) that do not yet have a healthy connection row — so
+/// any institution needing sign-in / re-authorization is immediately visible
+/// with a 1-click Re-authorize action.
+///
+/// # Errors
+/// Returns `ServerFnError` (401) if unauthenticated, or 500 on DB error.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, ServerFnError> {
+    use chrono::{DateTime, Utc};
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+    let Some(db) = state.settings_db.as_deref() else {
+        return Ok(Vec::new());
+    };
+
+    let mut out: Vec<BrokerageConnectionDto> = Vec::new();
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT institution_name, provider, status, last_error, last_synced_at
+        FROM external_sync_connections
+        WHERE user_id = $1 AND provider = 'snaptrade'
+        ORDER BY institution_name ASC
+        ",
+        vec![user.id().value().into()],
+    );
+    if let Ok(rows) = db.query_all(stmt).await {
+        for row in rows {
+            let institution_name: String = row.try_get("", "institution_name").unwrap_or_default();
+            let provider: String = row
+                .try_get("", "provider")
+                .unwrap_or_else(|_| "snaptrade".to_owned());
+            let status: String = row
+                .try_get("", "status")
+                .unwrap_or_else(|_| "reauth_required".to_owned());
+            let last_error: Option<String> = row.try_get("", "last_error").ok().flatten();
+            let last_synced_at: Option<DateTime<Utc>> =
+                row.try_get("", "last_synced_at").ok().flatten();
+            if !institution_name.is_empty() {
+                out.push(BrokerageConnectionDto {
+                    institution_name,
+                    provider,
+                    status,
+                    last_error,
+                    last_synced_at: last_synced_at.map(|t| t.to_rfc3339()),
+                });
+            }
+        }
+    }
+
+    // Also surface any account toggled to `Via API` (`api_managed = true`) that
+    // does not yet have a connected `external_sync_connections` entry.
+    if let Ok(settings) = load_settings_for_user(db, user.id()).await {
+        for s in settings.into_iter().filter(|s| s.api_managed) {
+            let already_listed = out
+                .iter()
+                .any(|c| c.institution_name.eq_ignore_ascii_case(&s.account_label));
+            if !already_listed {
+                out.push(BrokerageConnectionDto {
+                    institution_name: s.account_label,
+                    provider: "snaptrade".to_owned(),
+                    status: "reauth_required".to_owned(),
+                    last_error: Some(
+                        "Account is set to Via API but not yet authorized — click Re-authorize to connect."
+                            .to_owned(),
+                    ),
+                    last_synced_at: None,
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Start a 1-click SnapTrade brokerage re-authorization flow for
+/// `institution_name` (`BUDGET-AUTH-GATE-1`).
+///
+/// When `SNAPTRADE_CLIENT_ID` and `SNAPTRADE_CONSUMER_KEY` are configured in
+/// `.env`, returns the SnapTrade Connection Portal URL to open in a new tab;
+/// otherwise returns a clear setup note explaining which env vars to add.
+///
+/// # Errors
+/// Returns `ServerFnError` (401) if unauthenticated.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn start_brokerage_reauth(
+    institution_name: String,
+) -> Result<ReauthStartDto, ServerFnError> {
+    use crate::services::gate::require_authed_user;
+
+    let _user = require_authed_user().await?;
+    let client_id = std::env::var("SNAPTRADE_CLIENT_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let consumer_key = std::env::var("SNAPTRADE_CONSUMER_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let portal_url = std::env::var("SNAPTRADE_PORTAL_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    if let (Some(_cid), Some(_ck)) = (client_id, consumer_key) {
+        if let Some(url) = portal_url {
+            return Ok(ReauthStartDto {
+                auth_url: Some(url),
+                message: format!(
+                    "Opening SnapTrade re-authorization portal for {institution_name}…"
+                ),
+            });
+        }
+        return Ok(ReauthStartDto {
+            auth_url: Some("https://app.snaptrade.com/".to_owned()),
+            message: format!(
+                "SnapTrade keys detected — complete 2FA sign-in for {institution_name} in the new tab, then click Refresh Prices."
+            ),
+        });
+    }
+
+    Ok(ReauthStartDto {
+        auth_url: None,
+        message: format!(
+            "To enable 1-click re-authorization for {institution_name}, add SNAPTRADE_CLIENT_ID and SNAPTRADE_CONSUMER_KEY to .env (or switch the account back to Local CSV / Estimation in Configurations)."
+        ),
+    })
 }
 
 /// Apply any unapplied settled payroll paychecks (`IncomeKind::Budgeted`) to

@@ -48,6 +48,8 @@ pub mod views;
 // The `budget-server` host builds it and mounts it as an Axum `Extension` layer.
 #[cfg(feature = "server")]
 pub mod backup;
+#[cfg(feature = "server")]
+pub mod finnhub_ws;
 
 #[cfg(feature = "server")]
 pub mod server_state;

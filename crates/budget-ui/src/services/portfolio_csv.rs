@@ -409,9 +409,9 @@ pub fn parse_brokerage_csv(
         }
     }
 
-    // Account -> (Ticker -> (total_shares, cost_basis_all_present, total_cost_basis))
-    let mut by_account: BTreeMap<String, BTreeMap<String, (Decimal, bool, Decimal)>> =
-        BTreeMap::new();
+    // Account -> (Ticker -> (total_shares, cost_basis_all_present, total_cost_basis, total_market_value))
+    type LotAcc = (Decimal, bool, Decimal, Decimal);
+    let mut by_account: BTreeMap<String, BTreeMap<String, LotAcc>> = BTreeMap::new();
     let mut cash_by_account: BTreeMap<String, Decimal> = BTreeMap::new();
     let mut skipped_by_account: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -466,18 +466,22 @@ pub fn parse_brokerage_csv(
                 continue;
             };
             let cost_basis = clean_decimal(get(cols.cost_basis));
+            let market_value = clean_decimal(get(cols.market_value)).filter(|v| *v > Decimal::ZERO);
 
             let entry = by_account
                 .entry(acct)
                 .or_default()
                 .entry(ticker)
-                .or_insert((Decimal::ZERO, true, Decimal::ZERO));
+                .or_insert((Decimal::ZERO, true, Decimal::ZERO, Decimal::ZERO));
             entry.0 += shares;
             if let Some(cb) = cost_basis {
                 entry.2 += cb;
             } else {
                 // Never treat a missing lot cost basis as $0 when summing lots.
                 entry.1 = false;
+            }
+            if let Some(mv) = market_value {
+                entry.3 += mv;
             }
         }
     } else {
@@ -526,7 +530,7 @@ pub fn parse_brokerage_csv(
                 .entry(acct.clone())
                 .or_default()
                 .entry(ticker)
-                .or_insert((Decimal::ZERO, true, Decimal::ZERO));
+                .or_insert((Decimal::ZERO, true, Decimal::ZERO, Decimal::ZERO));
             entry.0 += shares;
             if let Some(cb) = cost_basis {
                 entry.2 += cb;
@@ -545,13 +549,19 @@ pub fn parse_brokerage_csv(
                 .map(|c| c.normalize().to_string());
             let positions = holdings
                 .into_iter()
-                .map(
-                    |(ticker, (shares, all_cb_present, cb_sum))| UploadedPositionDto {
+                .map(|(ticker, (shares, all_cb_present, cb_sum, mv_sum))| {
+                    let unit_price = if mv_sum > Decimal::ZERO && shares > Decimal::ZERO {
+                        Some((mv_sum / shares).round_dp(6).normalize().to_string())
+                    } else {
+                        None
+                    };
+                    UploadedPositionDto {
                         ticker,
                         shares: shares.normalize().to_string(),
                         cost_basis: all_cb_present.then(|| cb_sum.normalize().to_string()),
-                    },
-                )
+                        unit_price,
+                    }
+                })
                 .collect();
             let account_type = infer_account_type(&account_label, default_account_type);
             ParsedAccountHoldings {

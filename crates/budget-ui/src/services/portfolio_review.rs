@@ -90,6 +90,11 @@ pub struct UploadedPositionDto {
     pub shares: String,
     /// Optional cost basis as a decimal string.
     pub cost_basis: Option<String>,
+    /// Optional CSV-derived unit price (`market_value / shares`) stored as a
+    /// generalized fallback for holdings without a live market ticker (e.g.
+    /// 401(k) CIT funds), scaled by S&P 500 (`SPY`) swings since upload.
+    #[serde(default)]
+    pub unit_price: Option<String>,
 }
 
 /// The per-account upload payload (`§2.7/§6`): an `account_label` + the holdings
@@ -1329,13 +1334,22 @@ pub async fn upload_account_positions(
         .map_err(|e| internal_error(e.to_string()))?;
 
     // Baseline upload invariant: bump `last_applied_paycheck_date` to today so
-    // past paychecks already reflected in this CSV are never re-applied.
+    // past paychecks already reflected in this CSV are never re-applied, and
+    // persist any CSV-derived unit prices (+ SPY benchmark) for unpriced holdings.
     if let Some(db) = state.settings_db.as_deref() {
         crate::services::portfolio_payroll::mark_account_baseline_synced(
             db,
             user.id(),
             &clean_account_label,
             chrono::Utc::now().date_naive(),
+        )
+        .await;
+        save_position_fallback_prices(
+            db,
+            state.market.as_ref(),
+            user.id(),
+            &clean_account_label,
+            &input.positions,
         )
         .await;
     }
@@ -1674,7 +1688,12 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     let tickers: Vec<budget_domain::portfolio::Ticker> =
         positions.iter().map(|p| p.ticker.clone()).collect();
 
-    let (snapshot, ()) = tokio::join!(
+    // Keep the server-side Finnhub WebSocket subscribed to every holding ticker
+    // (+ SPY for S&P 500 proxy scaling of unpriced holdings).
+    let ticker_strs: Vec<String> = tickers.iter().map(|t| t.as_str().to_owned()).collect();
+    state.live_quotes.ensure_subscribed(&ticker_strs);
+
+    let (snapshot_res, ()) = tokio::join!(
         budget_app_services::assemble_snapshot_with_drip(
             user.id(),
             positions,
@@ -1687,7 +1706,84 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
         // with quote assembly so Div. / Share & Current Yield populate immediately.
         state.drip.ensure_trailing_12m_dividends(&tickers, now),
     );
-    let snapshot = snapshot.map_err(|e| internal_error(e.to_string()))?;
+    let mut snapshot = snapshot_res.map_err(|e| internal_error(e.to_string()))?;
+
+    // Overlay any fresher live Finnhub WebSocket trade ticks onto resolved quotes
+    // and apply generalized CSV fallback + S&P 500 (`SPY`) proxy estimation for
+    // any holding with no live market quote (e.g. workplace 401(k) CIT funds).
+    let fallback_prices = if let Some(db) = state.settings_db.as_deref() {
+        load_position_fallback_prices(db, user.id()).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let needs_spy_proxy = snapshot.positions.iter().any(|pp| {
+        pp.quote.is_none()
+            && fallback_prices.contains_key(&(
+                pp.position.account_label.clone(),
+                pp.position.ticker.as_str().to_owned(),
+            ))
+    });
+    let spy_quote = if needs_spy_proxy {
+        let mut fetched = None;
+        if let Ok(spy_ticker) = budget_domain::portfolio::Ticker::try_new("SPY") {
+            fetched = state.market.quote(&spy_ticker).await.ok().flatten();
+        }
+        if let (Some(q), Some(tick)) = (fetched.as_mut(), state.live_quotes.latest_tick("SPY"))
+            && tick.as_of >= q.as_of
+        {
+            apply_live_ws_tick_to_quote(q, tick);
+        }
+        fetched
+    } else {
+        None
+    };
+
+    let mut mutated_mv = false;
+    for pp in &mut snapshot.positions {
+        // 1. Live Finnhub WebSocket overlay for market-priced holdings.
+        if let Some(q) = pp.quote.as_mut()
+            && let Some(tick) = state.live_quotes.latest_tick(pp.position.ticker.as_str())
+            && tick.as_of >= q.as_of
+        {
+            apply_live_ws_tick_to_quote(q, tick);
+            let mv = budget_domain::money::Money::from_decimal(
+                q.price.as_decimal() * pp.position.shares,
+            )
+            .round_to_cents();
+            pp.market_value = Some(mv);
+            mutated_mv = true;
+        }
+        // 2. Generalized CSV fallback + S&P 500 proxy for unpriced holdings.
+        if pp.quote.is_none()
+            && let Some(&(manual_unit, bench_base)) = fallback_prices.get(&(
+                pp.position.account_label.clone(),
+                pp.position.ticker.as_str().to_owned(),
+            ))
+        {
+            let proxy =
+                compute_fallback_proxy_quote(manual_unit, bench_base, spy_quote.as_ref(), now);
+            let mv = budget_domain::money::Money::from_decimal(
+                proxy.price.as_decimal() * pp.position.shares,
+            )
+            .round_to_cents();
+            pp.quote = Some(proxy);
+            pp.market_value = Some(mv);
+            mutated_mv = true;
+        }
+    }
+
+    if mutated_mv {
+        let total_positions = snapshot
+            .positions
+            .iter()
+            .filter_map(|pp| pp.market_value)
+            .fold(budget_domain::money::Money::ZERO, |acc, m| acc + m);
+        snapshot.total_invested = total_positions;
+        snapshot.net_worth.total_positions = total_positions;
+        snapshot.net_worth.total =
+            snapshot.net_worth.total_cash + total_positions - snapshot.net_worth.liabilities;
+    }
 
     // Single aggregate query for trailing 12-month dividends per share
     // (`SPIRIT-OPTIMIZE-1`: zero N+1).
@@ -1698,6 +1794,173 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     };
 
     Ok(snapshot_to_dto_with_dividends(&snapshot, &trailing_divs))
+}
+
+#[cfg(feature = "server")]
+fn apply_live_ws_tick_to_quote(
+    q: &mut budget_domain::portfolio::PriceQuote,
+    tick: crate::finnhub_ws::LiveTick,
+) {
+    use rust_decimal::Decimal;
+    // Preserve previous close from the initial REST quote so Today's Change
+    // updates continuously with each live WebSocket trade tick.
+    if let Some(old_d) = q.daily_change {
+        let prev_close = q.price.as_decimal() - old_d.as_decimal();
+        if prev_close > Decimal::ZERO {
+            let new_d = tick.price.as_decimal() - prev_close;
+            q.daily_change =
+                Some(budget_domain::money::Money::from_decimal(new_d).round_to_cents());
+            q.daily_change_pct = Some(((new_d / prev_close) * Decimal::from(100)).round_dp(2));
+        }
+    }
+    q.price = tick.price;
+    q.as_of = tick.as_of;
+}
+
+/// Pure generalized fallback quote for ANY holding whose ticker has no live
+/// market quote (e.g. workplace 401(k) CIT funds): uses the CSV-derived unit
+/// price scaled by S&P 500 (`SPY`) swings since upload (`BUDGET-MONEY-1`).
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn compute_fallback_proxy_quote(
+    manual_unit_price: rust_decimal::Decimal,
+    benchmark_base_price: Option<rust_decimal::Decimal>,
+    spy_quote: Option<&budget_domain::portfolio::PriceQuote>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> budget_domain::portfolio::PriceQuote {
+    use budget_domain::money::Money;
+    use budget_domain::portfolio::{PriceProvenance, PriceQuote};
+    use rust_decimal::Decimal;
+
+    if let (Some(base), Some(sq)) = (benchmark_base_price, spy_quote)
+        && base > Decimal::ZERO
+        && sq.price.as_decimal() > Decimal::ZERO
+    {
+        let ratio = sq.price.as_decimal() / base;
+        let est_price = Money::from_decimal(manual_unit_price * ratio).round_to_cents();
+        let daily_change = sq.daily_change_pct.map(|dp| {
+            Money::from_decimal(est_price.as_decimal() * dp / Decimal::from(100)).round_to_cents()
+        });
+        return PriceQuote {
+            price: est_price,
+            provenance: PriceProvenance::Market {
+                source: "sp500_proxy".to_owned(),
+            },
+            as_of: sq.as_of,
+            daily_change,
+            daily_change_pct: sq.daily_change_pct,
+        };
+    }
+
+    PriceQuote {
+        price: Money::from_decimal(manual_unit_price).round_to_cents(),
+        provenance: PriceProvenance::Manual,
+        as_of: now,
+        daily_change: None,
+        daily_change_pct: None,
+    }
+}
+
+/// Persist CSV-derived `manual_unit_price` + `SPY` `benchmark_base_price` on
+/// uploaded positions so unpriced holdings retain their real value and track
+/// S&P 500 swings from the upload timestamp.
+#[cfg(feature = "server")]
+pub(crate) async fn save_position_fallback_prices(
+    db: &sea_orm::DatabaseConnection,
+    market: &dyn budget_domain::portfolio::MarketDataProvider,
+    user_id: budget_domain::ids::UserId,
+    account_label: &str,
+    uploaded: &[UploadedPositionDto],
+) {
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::str::FromStr;
+
+    let any_unit = uploaded.iter().any(|p| {
+        p.unit_price
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if !any_unit {
+        return;
+    }
+
+    let spy_base: Option<Decimal> = match budget_domain::portfolio::Ticker::try_new("SPY") {
+        Ok(t) => market
+            .quote(&t)
+            .await
+            .ok()
+            .flatten()
+            .map(|q| q.price.as_decimal())
+            .filter(|d| *d > Decimal::ZERO),
+        Err(_) => None,
+    };
+
+    for row in uploaded {
+        let Some(unit_dec) = row
+            .unit_price
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s.trim()).ok())
+            .filter(|d| *d > Decimal::ZERO)
+        else {
+            continue;
+        };
+        let ticker = row.ticker.trim().to_ascii_uppercase();
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r"
+            UPDATE positions
+            SET manual_unit_price = $4,
+                benchmark_base_price = COALESCE($5, benchmark_base_price)
+            WHERE user_id = $1 AND account_label = $2 AND ticker = $3
+            ",
+            vec![
+                user_id.value().into(),
+                account_label.to_owned().into(),
+                ticker.into(),
+                unit_dec.into(),
+                spy_base.into(),
+            ],
+        );
+        let _ = db.execute(stmt).await;
+    }
+}
+
+#[cfg(feature = "server")]
+async fn load_position_fallback_prices(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+) -> std::collections::BTreeMap<
+    (String, String),
+    (rust_decimal::Decimal, Option<rust_decimal::Decimal>),
+> {
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::collections::BTreeMap;
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT account_label, ticker, manual_unit_price, benchmark_base_price
+        FROM positions
+        WHERE user_id = $1 AND manual_unit_price IS NOT NULL
+        ",
+        vec![user_id.value().into()],
+    );
+    let mut out = BTreeMap::new();
+    if let Ok(rows) = db.query_all(stmt).await {
+        for row in rows {
+            if let (Ok(acct), Ok(ticker), Ok(unit)) = (
+                row.try_get::<String>("", "account_label"),
+                row.try_get::<String>("", "ticker"),
+                row.try_get::<Decimal>("", "manual_unit_price"),
+            ) {
+                let bench: Option<Decimal> = row.try_get("", "benchmark_base_price").ok().flatten();
+                out.insert((acct, ticker), (unit, bench));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(feature = "server")]
@@ -1954,6 +2217,7 @@ mod tests {
             ticker: "aapl".to_owned(),
             shares: "12.5".to_owned(),
             cost_basis: Some("1800.00".to_owned()),
+            unit_price: None,
         };
         let domain = uploaded_dto_to_domain(&input).unwrap();
         assert_eq!(domain.ticker.as_str(), "AAPL", "ticker normalised");
@@ -1967,6 +2231,7 @@ mod tests {
             ticker: "MSFT".to_owned(),
             shares: "3".to_owned(),
             cost_basis: Some("  ".to_owned()),
+            unit_price: None,
         };
         assert_eq!(uploaded_dto_to_domain(&input).unwrap().cost_basis, None);
     }
@@ -1977,14 +2242,39 @@ mod tests {
             ticker: "A1B".to_owned(),
             shares: "1".to_owned(),
             cost_basis: None,
+            unit_price: None,
         };
         assert!(uploaded_dto_to_domain(&bad_ticker).is_err());
         let bad_shares = UploadedPositionDto {
             ticker: "AAPL".to_owned(),
             shares: "nope".to_owned(),
             cost_basis: None,
+            unit_price: None,
         };
         assert!(uploaded_dto_to_domain(&bad_shares).is_err());
+    }
+
+    #[test]
+    fn fallback_proxy_quote_scales_csv_unit_price_by_spy_move() {
+        let now = chrono::Utc::now();
+        let spy = PriceQuote {
+            price: Money::from_minor(55_000), // $550.00 (+10% vs $500.00 base)
+            provenance: PriceProvenance::Market {
+                source: "finnhub".to_owned(),
+            },
+            as_of: now,
+            daily_change: Some(Money::from_minor(550)),
+            daily_change_pct: Some(rust_decimal::Decimal::new(100, 2)), // +1.00%
+        };
+        let q = compute_fallback_proxy_quote(
+            rust_decimal::Decimal::new(10_000, 2), // $100.00 CSV unit price
+            Some(rust_decimal::Decimal::new(50_000, 2)), // $500.00 SPY at upload
+            Some(&spy),
+            now,
+        );
+        assert_eq!(q.price, Money::from_minor(11_000)); // $110.00
+        assert_eq!(q.daily_change, Some(Money::from_minor(110))); // +$1.10
+        assert_eq!(q.daily_change_pct, Some(rust_decimal::Decimal::new(100, 2)));
     }
 
     #[test]

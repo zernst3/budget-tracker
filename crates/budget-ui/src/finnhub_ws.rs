@@ -1,0 +1,312 @@
+//! Server-side Finnhub free WebSocket hub (`wss://ws.finnhub.io`) +
+//! authenticated SSE fan-out (`GET /api/quotes/stream`) + quiet `/_dioxus`
+//! debug WebSocket handler (`BUDGET-AUTH-GATE-1`, `BUDGET-MONEY-1`).
+//!
+//! Keeps `FINNHUB_API_KEY` strictly on the server while streaming live US
+//! equity/ETF trade ticks (up to Finnhub's 50-symbol free cap, always including
+//! `SPY` for S&P 500 proxy estimation) to any authenticated `/portfolio` tab.
+
+use std::collections::{BTreeSet, HashMap};
+use std::convert::Infallible;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use axum::Extension;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use budget_domain::money::Money;
+use chrono::{DateTime, Utc};
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::Message;
+use tower_sessions::Session;
+
+/// Maximum symbols subscribed on Finnhub's free WebSocket tier.
+const MAX_FREE_WS_SYMBOLS: usize = 50;
+
+/// Latest live trade tick received from Finnhub WebSocket.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveTick {
+    /// Trade price in exact [`Money`] (`BUDGET-MONEY-1`).
+    pub price: Money,
+    /// UTC trade timestamp.
+    pub as_of: DateTime<Utc>,
+}
+
+/// Shared live-quote hub mounted as an Axum `Extension` and on `PortfolioState`.
+pub struct FinnhubLiveHub {
+    latest: RwLock<HashMap<String, LiveTick>>,
+    subscribed: RwLock<BTreeSet<String>>,
+    sub_tx: mpsc::UnboundedSender<String>,
+    tick_tx: broadcast::Sender<String>,
+    enabled: bool,
+}
+
+impl FinnhubLiveHub {
+    /// Create a disabled/offline hub (used under `AI_MODE=mock` or when
+    /// `FINNHUB_API_KEY` is unset).
+    #[must_use]
+    pub fn disabled() -> Arc<Self> {
+        let (sub_tx, _sub_rx) = mpsc::unbounded_channel();
+        let (tick_tx, _tick_rx) = broadcast::channel(64);
+        Arc::new(Self {
+            latest: RwLock::new(HashMap::new()),
+            subscribed: RwLock::new(BTreeSet::new()),
+            sub_tx,
+            tick_tx,
+            enabled: false,
+        })
+    }
+
+    /// Spawn the background Finnhub WebSocket client and return the shared hub.
+    #[must_use]
+    pub fn spawn(api_key: String) -> Arc<Self> {
+        let (sub_tx, sub_rx) = mpsc::unbounded_channel();
+        let (tick_tx, _tick_rx) = broadcast::channel(128);
+        let mut initial = BTreeSet::new();
+        initial.insert("SPY".to_owned());
+
+        let hub = Arc::new(Self {
+            latest: RwLock::new(HashMap::new()),
+            subscribed: RwLock::new(initial),
+            sub_tx,
+            tick_tx,
+            enabled: true,
+        });
+
+        let bg = Arc::clone(&hub);
+        tokio::spawn(async move {
+            run_finnhub_ws_loop(bg, api_key, sub_rx).await;
+        });
+
+        hub
+    }
+
+    /// Whether the live WebSocket stream is active.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Ensure each ticker (up to Finnhub's 50-symbol free cap) is subscribed on
+    /// the live WebSocket. Always keeps `"SPY"` subscribed for S&P 500 proxy scaling.
+    pub fn ensure_subscribed(&self, tickers: &[String]) {
+        if !self.enabled {
+            return;
+        }
+        let mut guard = self
+            .subscribed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for raw in tickers {
+            if guard.len() >= MAX_FREE_WS_SYMBOLS {
+                break;
+            }
+            let sym = raw.trim().to_ascii_uppercase();
+            if sym.is_empty()
+                || sym.len() > 6
+                || !sym.chars().all(|c| c.is_ascii_uppercase() || c == '.')
+            {
+                continue;
+            }
+            if guard.insert(sym.clone()) {
+                let _ = self.sub_tx.send(sym);
+            }
+        }
+    }
+
+    /// Read the latest live WebSocket tick for `ticker`, if one has arrived.
+    #[must_use]
+    pub fn latest_tick(&self, ticker: &str) -> Option<LiveTick> {
+        self.latest
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(ticker)
+            .copied()
+    }
+
+    /// Subscribe to live trade tick notifications (for SSE fan-out).
+    #[must_use]
+    pub fn subscribe_ticks(&self) -> broadcast::Receiver<String> {
+        self.tick_tx.subscribe()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FinnhubWsEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    data: Vec<FinnhubWsTrade>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FinnhubWsTrade {
+    s: String,
+    p: f64,
+    t: i64,
+}
+
+async fn run_finnhub_ws_loop(
+    hub: Arc<FinnhubLiveHub>,
+    api_key: String,
+    mut sub_rx: mpsc::UnboundedReceiver<String>,
+) {
+    let url = format!("wss://ws.finnhub.io?token={api_key}");
+    let mut backoff_secs = 2u64;
+
+    loop {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((ws_stream, _)) => {
+                tracing::info!("Finnhub live WebSocket connected");
+                backoff_secs = 2;
+                let (mut write, mut read) = ws_stream.split();
+
+                // Subscribe to all currently registered symbols.
+                let symbols: Vec<String> = hub
+                    .subscribed
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .cloned()
+                    .collect();
+                for sym in symbols {
+                    let payload = format!(r#"{{"type":"subscribe","symbol":"{sym}"}}"#);
+                    if write.send(Message::Text(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
+
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+                loop {
+                    tokio::select! {
+                        maybe_sym = sub_rx.recv() => {
+                            if let Some(sym) = maybe_sym {
+                                let payload = format!(r#"{{"type":"subscribe","symbol":"{sym}"}}"#);
+                                if write.send(Message::Text(payload.into())).await.is_err() {
+                                    break;
+                                }
+                            } else {
+                                return;
+                            }
+                        }
+                        _ = ping_interval.tick() => {
+                            if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_msg = read.next() => {
+                            match maybe_msg {
+                                Some(Ok(Message::Text(txt))) => {
+                                    if let Ok(env) = serde_json::from_str::<FinnhubWsEnvelope>(&txt)
+                                        && env.kind == "trade"
+                                        && !env.data.is_empty()
+                                    {
+                                        let mut updated_any = false;
+                                        {
+                                            let mut guard = hub
+                                                .latest
+                                                .write()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            for trade in env.data {
+                                                if trade.p > 0.0
+                                                    && trade.p.is_finite()
+                                                    && let Ok(price) = Money::try_parse(
+                                                        "finnhub_ws_price",
+                                                        &trade.p.to_string(),
+                                                    )
+                                                {
+                                                    let as_of = DateTime::from_timestamp_millis(trade.t)
+                                                        .unwrap_or_else(Utc::now);
+                                                    guard.insert(trade.s, LiveTick { price, as_of });
+                                                    updated_any = true;
+                                                }
+                                            }
+                                        }
+                                        if updated_any {
+                                            let _ = hub.tick_tx.send("tick".to_owned());
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    let _ = write.send(Message::Pong(payload)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Err(e)) => {
+                                    tracing::warn!("Finnhub WebSocket read error: {e}");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    backoff_secs,
+                    "Finnhub WebSocket connect failed; retrying: {e}"
+                );
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+/// Authenticated Server-Sent Events endpoint (`GET /api/quotes/stream`) that
+/// pushes throttled live-quote notifications to `/portfolio` (`BUDGET-AUTH-GATE-1`).
+pub async fn sse_quotes_handler(
+    session: Session,
+    Extension(hub): Extension<Arc<FinnhubLiveHub>>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let authed: Option<serde_json::Value> = session
+        .get(crate::services::gate::SESSION_USER_ID_KEY)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if authed.is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let stream = async_stream_ticks(hub);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
+}
+
+fn async_stream_ticks(
+    hub: Arc<FinnhubLiveHub>,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> {
+    let rx = hub.subscribe_ticks();
+    let is_live = hub.is_enabled();
+    futures::stream::unfold((rx, false), move |(mut rx, sent_hello)| async move {
+        if !sent_hello {
+            let status = if is_live { "live" } else { "polling" };
+            let ev = Event::default().event("status").data(status);
+            return Some((Ok(ev), (rx, true)));
+        }
+        match rx.recv().await {
+            Ok(_) => {
+                // Coalesce bursty trade ticks to at most 1 browser refresh every 3s.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                while rx.try_recv().is_ok() {}
+                let ev = Event::default().event("tick").data("updated");
+                Some((Ok(ev), (rx, true)))
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let ev = Event::default().event("tick").data("updated");
+                Some((Ok(ev), (rx, true)))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    })
+}
+
+/// Quiet handler for Dioxus's debug hot-reload WebSocket (`/_dioxus`) when
+/// running the standalone compiled `debug` server binary, eliminating red
+/// retry-spam errors in browser DevTools.
+pub async fn noop_dev_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
+}
