@@ -159,7 +159,7 @@ async fn run_finnhub_ws_loop(
     // present in the workspace dependency graph (rustls 0.23 requirement).
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let url = format!("wss://ws.finnhub.io?token={api_key}");
+    let url = format!("wss://ws.finnhub.io/?token={api_key}");
     let mut backoff_secs = 2u64;
 
     loop {
