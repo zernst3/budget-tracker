@@ -74,6 +74,23 @@ pub struct PendingRowDto {
     /// user to confirm. SUGGESTION ONLY — never auto-applied (the server never sets
     /// `income_kind` from it).
     pub suggested_income: bool,
+    /// `true` when this inbox row is an unposted `Pending` bank charge (vs a
+    /// closed `Settled` transaction), so `/pending` can badge it clearly.
+    pub is_pending: bool,
+}
+
+/// Summary returned after extracting and importing pasted bank/email pending
+/// transactions directly into the `/pending` triage inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastePendingResultDto {
+    /// Number of newly imported pending transactions added to `/pending`.
+    pub imported: usize,
+    /// Number of rows skipped because matching open pending rows already exist.
+    pub skipped_duplicates: usize,
+    /// Gemini model id used for extraction (`"mock-heuristic"` in mock mode).
+    pub model_used: String,
+    /// Optional clarification note when the pasted text contained no extractable items.
+    pub note: Option<String>,
 }
 
 /// One selectable fund for the triage treatment pickers (`SPEC §4.9`). Surfaced
@@ -293,8 +310,200 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
             suggested_transfer: p.suggested_transfer,
             // SPEC §4.12: likewise pass the income suggestion through (never auto-applied).
             suggested_income: p.suggested_income,
+            is_pending: p.is_pending,
         })
         .collect())
+}
+
+/// Parse raw pasted Bank of America / Synchrony pending tables or order emails
+/// via Gemini (with 503 retry + model fallback) and insert each extracted row
+/// into the `/pending` triage inbox as `status = Pending, category_id = None`
+/// so the user can Auto-Fill and triage them identically to closed CSV items
+/// (`BUDGET-AUTH-GATE-1`, `BUDGET-STATUS-DRIVES-INCLUSION-1`).
+///
+/// # Errors
+/// HTTP 401 when unauthenticated; HTTP 400 on blank/oversized paste; HTTP 503/429
+/// when Gemini is temporarily unavailable across all configured models; HTTP 500
+/// on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn import_pasted_pending(
+    raw_text: String,
+) -> Result<PastePendingResultDto, dioxus::prelude::ServerFnError> {
+    use std::collections::{HashMap, HashSet};
+
+    use budget_domain::enums::{TransactionSource, TransactionStatus};
+    use budget_domain::ids::{MonthId, TransactionId};
+    use budget_domain::transaction::Transaction;
+    use budget_infrastructure::{AssistantAction, normalize_merchant_key};
+    use chrono::{NaiveDate, Utc};
+
+    use crate::server_state::{MonthViewState, PortfolioState, TriageState};
+    use crate::services::assistant::{
+        consume_existing_pending_dup, load_assistant_context, resolve_open_month_for_write,
+        run_assistant_proposer,
+    };
+    use crate::services::gate::require_authed_user;
+
+    const MAX_PASTE_CHARS: usize = 8_000;
+
+    let user = require_authed_user().await?;
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request("paste at least one pending transaction"));
+    }
+    if trimmed.chars().count() > MAX_PASTE_CHARS {
+        return Err(bad_request(
+            "pasted text exceeds 8,000 characters; paste a smaller batch",
+        ));
+    }
+
+    let month_view = MonthViewState::extract().await?;
+    let triage_state = TriageState::extract().await?;
+    let portfolio = PortfolioState::extract().await?;
+    let today = home_today();
+    let scrubbed = budget_app_services::strip_sensitive_account_info(trimmed);
+    let instruction = format!(
+        "Extract ALL pending transactions from the following pasted bank table or order email:\n\n{scrubbed}"
+    );
+
+    let ctx = load_assistant_context(user.id(), today, &month_view, &triage_state).await?;
+    let (proposal, model_used) =
+        run_assistant_proposer(&portfolio.advisor_mode, &instruction, &ctx).await?;
+
+    let extracted: Vec<(NaiveDate, Money, String, Option<String>)> = match proposal.action {
+        AssistantAction::CreateExpectedPlaceholders { items } => items
+            .into_iter()
+            .map(|it| (it.date, it.amount, it.description, it.comment))
+            .collect(),
+        AssistantAction::CreateExpectedPlaceholder {
+            date,
+            amount,
+            description,
+            comment,
+            ..
+        } => vec![(date, amount, description, comment)],
+        AssistantAction::Clarify { question } => {
+            return Ok(PastePendingResultDto {
+                imported: 0,
+                skipped_duplicates: 0,
+                model_used,
+                note: Some(question),
+            });
+        }
+        _ => {
+            return Ok(PastePendingResultDto {
+                imported: 0,
+                skipped_duplicates: 0,
+                model_used,
+                note: Some(
+                    "Could not extract pending transactions from that text. Paste the bank's Pending table or order email directly.".to_owned(),
+                ),
+            });
+        }
+    };
+
+    let now = Utc::now();
+    let mut existing_counts: HashMap<(MonthId, Money, String), usize> = HashMap::new();
+    let mut loaded_months: HashSet<MonthId> = HashSet::new();
+    let mut to_save: Vec<Transaction> = Vec::with_capacity(extracted.len());
+    let mut skipped_duplicates: usize = 0;
+
+    for (parsed_date, amount, raw_desc, raw_comment) in extracted {
+        let pos_amount = amount.round_to_cents();
+        if !pos_amount.is_positive() {
+            continue;
+        }
+        let desc = budget_app_services::strip_sensitive_account_info(raw_desc.trim());
+        if desc.is_empty() {
+            continue;
+        }
+
+        let month = resolve_open_month_for_write(
+            user.id(),
+            parsed_date,
+            user.user().tracking_start_date,
+            &month_view,
+        )
+        .await?;
+
+        if loaded_months.insert(month.id) {
+            let existing = month_view
+                .transactions
+                .list_for_month(month.id)
+                .await
+                .map_err(|e| dioxus::prelude::ServerFnError::ServerError {
+                    message: e.to_string(),
+                    code: 500,
+                    details: None,
+                })?;
+            for t in existing {
+                if t.status == TransactionStatus::Pending
+                    || (t.status == TransactionStatus::Expected && !t.is_matched_placeholder())
+                {
+                    let key = (month.id, t.amount, normalize_merchant_key(&t.description));
+                    *existing_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let dedup_key = (month.id, -pos_amount, normalize_merchant_key(&desc));
+        if consume_existing_pending_dup(&mut existing_counts, &dedup_key) {
+            skipped_duplicates += 1;
+            continue;
+        }
+
+        let clean_comment = raw_comment
+            .map(|c| {
+                budget_app_services::strip_sensitive_account_info(c.trim())
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            })
+            .filter(|c| !c.is_empty());
+
+        to_save.push(Transaction {
+            id: TransactionId::generate(),
+            user_id: user.id(),
+            month_id: month.id,
+            // Deliberately uncategorized so the row lands in the /pending Triage Inbox!
+            category_id: None,
+            account_id: None,
+            date: parsed_date,
+            amount: -pos_amount,
+            description: desc,
+            source: TransactionSource::Manual,
+            plaid_transaction_id: None,
+            status: TransactionStatus::Pending,
+            income_kind: None,
+            is_rollover: false,
+            is_fund_draw: false,
+            matched_transaction_id: None,
+            comment: clean_comment,
+            is_transfer: false,
+            plaid_category: None,
+            created_at: now,
+            updated_at: now,
+        });
+    }
+
+    let imported = to_save.len();
+    for txn in &to_save {
+        month_view.transactions.save(txn, None).await.map_err(|e| {
+            dioxus::prelude::ServerFnError::ServerError {
+                message: e.to_string(),
+                code: 500,
+                details: None,
+            }
+        })?;
+    }
+
+    Ok(PastePendingResultDto {
+        imported,
+        skipped_duplicates,
+        model_used,
+        note: None,
+    })
 }
 
 /// List the authenticated user's funds (`SPEC §4.9`), gated by session auth

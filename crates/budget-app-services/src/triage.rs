@@ -88,6 +88,9 @@ pub struct PendingTransaction {
     /// Plaid tag matched both, the UI treats transfer as the safer default and the user
     /// still confirms.
     pub suggested_income: bool,
+    /// `true` when this inbox row is an unposted `Pending` bank charge (vs a
+    /// closed `Settled` transaction), so the UI can badge it clearly.
+    pub is_pending: bool,
 }
 
 impl From<&Transaction> for PendingTransaction {
@@ -112,6 +115,7 @@ impl From<&Transaction> for PendingTransaction {
                 .plaid_category
                 .as_deref()
                 .is_some_and(budget_domain::plaid_category_suggests_income),
+            is_pending: t.status == budget_domain::enums::TransactionStatus::Pending,
         }
     }
 }
@@ -313,9 +317,13 @@ impl TriageService {
             .ok_or_else(|| {
                 DomainError::Invariant(format!("transaction {} not found", input.transaction_id))
             })?;
-        if txn.status != budget_domain::enums::TransactionStatus::Settled {
+        if !matches!(
+            txn.status,
+            budget_domain::enums::TransactionStatus::Settled
+                | budget_domain::enums::TransactionStatus::Pending
+        ) {
             return Err(DomainError::IllegalState(
-                "only a settled transaction can be triaged (a Plaid `pending` charge is excluded, SPEC §4.4)"
+                "only a settled or pending transaction can be triaged (manual expected placeholders are managed on the ledger)"
                     .to_owned(),
             ));
         }

@@ -276,7 +276,10 @@ impl TransactionRepository for FakeTransactionRepo {
             .iter()
             .filter(|t| {
                 t.user_id == user_id
-                    && t.status == TransactionStatus::Settled
+                    && matches!(
+                        t.status,
+                        TransactionStatus::Settled | TransactionStatus::Pending
+                    )
                     && t.category_id.is_none()
                     && !t.is_transfer
                     && t.income_kind.is_none()
@@ -776,7 +779,9 @@ async fn plaid_pending_charge_never_enters_the_inbox() {
     let settled_id = settled.id;
     h.transactions.insert(settled);
 
-    // A Plaid `pending` charge (status='pending'): excluded from the inbox by §4.4.
+    // An uncategorized `Pending` charge (pasted or API-synced): included in
+    // the triage inbox with `is_pending = true` so the user can triage it just
+    // like a closed transaction (BUDGET-STATUS-DRIVES-INCLUSION-1).
     let mut pending = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-9_999));
     pending.status = TransactionStatus::Pending;
     pending.plaid_transaction_id = Some("plaid-pending".to_owned());
@@ -784,42 +789,72 @@ async fn plaid_pending_charge_never_enters_the_inbox() {
     h.transactions.insert(pending);
 
     let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
-    let ids: Vec<TransactionId> = inbox.iter().map(|p| p.id).collect();
-    assert!(ids.contains(&settled_id), "settled row IS in the inbox");
-    assert!(
-        !ids.contains(&pending_id),
-        "Plaid pending charge is NOT in the inbox (§4.4)"
-    );
-    assert_eq!(inbox.len(), 1);
+    let settled_row = inbox
+        .iter()
+        .find(|p| p.id == settled_id)
+        .expect("settled row IS in the inbox");
+    assert!(!settled_row.is_pending);
+    let pending_row = inbox
+        .iter()
+        .find(|p| p.id == pending_id)
+        .expect("pending charge IS in the inbox");
+    assert!(pending_row.is_pending);
+    assert_eq!(inbox.len(), 2);
 }
 
 #[tokio::test]
-async fn triaging_a_plaid_pending_charge_is_rejected_and_never_mutates() {
+async fn triaging_a_pending_charge_categorizes_it_and_preserves_pending_status() {
     let h = harness();
     let mut pending = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-5_000));
     pending.status = TransactionStatus::Pending;
     let pending_id = pending.id;
     h.transactions.insert(pending);
 
+    let cat_id = CategoryId::generate();
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: pending_id,
+                category_id: Some(cat_id),
+                comment: Some("Amazon order".to_owned()),
+                treatment: Treatment::PayDirectly,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("triaging a pending charge succeeds");
+
+    // Categorized and leaves the inbox while keeping status = Pending.
+    let after = h.transactions.get(pending_id);
+    assert_eq!(after.status, TransactionStatus::Pending);
+    assert_eq!(after.category_id, Some(cat_id));
+    assert!(
+        h.triage
+            .pending_inbox(h.user_id)
+            .await
+            .expect("inbox")
+            .is_empty()
+    );
+
+    // Manual `Expected` placeholders are still rejected by triage.
+    let mut expected = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-3_000));
+    expected.status = TransactionStatus::Expected;
+    let expected_id = expected.id;
+    h.transactions.insert(expected);
     let err = h
         .triage
         .triage(
             TriageInput {
-                transaction_id: pending_id,
-                category_id: Some(CategoryId::generate()),
+                transaction_id: expected_id,
+                category_id: Some(cat_id),
                 comment: None,
                 treatment: Treatment::PayDirectly,
             },
             Utc::now(),
         )
         .await
-        .expect_err("triaging a pending charge must be rejected");
+        .expect_err("expected placeholder must be rejected by triage");
     assert!(matches!(err, DomainError::IllegalState(_)));
-
-    // Unmutated: still pending, still uncategorized.
-    let after = h.transactions.get(pending_id);
-    assert_eq!(after.status, TransactionStatus::Pending);
-    assert!(after.category_id.is_none());
 }
 
 // ---------------------------------------------------------------------------

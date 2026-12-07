@@ -77,7 +77,7 @@ pub use portfolio_review::{
     scan_portfolio_csv_folder, set_account_drip_enabled, upsert_cash_balance,
 };
 pub use triage::{
-    AutoFillTriageResultDto, FundDto, PendingRowDto, PullResultDto, TreatmentDto, TriageRequestDto,
-    TriageResultDto, TriageSuggestionDto, get_pending_inbox, list_funds, pull,
-    suggest_pending_triage, triage_transaction,
+    AutoFillTriageResultDto, FundDto, PastePendingResultDto, PendingRowDto, PullResultDto,
+    TreatmentDto, TriageRequestDto, TriageResultDto, TriageSuggestionDto, get_pending_inbox,
+    import_pasted_pending, list_funds, pull, suggest_pending_triage, triage_transaction,
 };

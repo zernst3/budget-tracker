@@ -153,18 +153,16 @@ impl TransactionRepository for PostgresTransactionRepository {
         &self,
         user_id: UserId,
     ) -> Result<Vec<Transaction>, RepositoryError> {
-        // The triage inbox (SPEC §7 / §4.11): settled + uncategorized + NOT a
-        // transfer. The `Settled` status filter is what keeps Plaid `pending`
-        // charges (status='pending') out of the inbox (SPEC §4.4) — they are
-        // excluded by construction, not by a separate guard. The `is_transfer =
-        // false` filter (BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 D10) is what lets a
-        // triaged transfer LEAVE the inbox without a category: the Transfer treatment
-        // sets is_transfer=true (not a category), so the inbox predicate is
-        // `status='settled' AND category_id IS NULL AND is_transfer = false`. Scoped
-        // to user_id (SPEC §9.1).
+        // The triage inbox (SPEC §7 / §4.11 / BUDGET-STATUS-DRIVES-INCLUSION-1):
+        // settled OR pending + uncategorized + NOT a transfer + NOT income.
+        // Allowing `Pending` rows lets users triage both API-synced and pasted
+        // bank pending charges through the same inbox before they settle.
         let models = transactions::Entity::find()
             .filter(transactions::Column::UserId.eq(user_id.value()))
-            .filter(transactions::Column::Status.eq(transactions::TransactionStatus::Settled))
+            .filter(transactions::Column::Status.is_in([
+                transactions::TransactionStatus::Settled,
+                transactions::TransactionStatus::Pending,
+            ]))
             .filter(transactions::Column::CategoryId.is_null())
             .filter(transactions::Column::IsTransfer.eq(false))
             // BUDGET-POINTS-INCOME-1 / SPEC §4.12: a row triaged as income leaves the

@@ -71,6 +71,7 @@ use crate::services::{
 };
 use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
 use crate::views::ledger::fmt_currency;
+use crate::views::paste_pending_dialog::{PastePendingDialog, format_paste_pending_summary};
 
 // ---------------------------------------------------------------------------
 // Per-row draft state
@@ -202,6 +203,7 @@ pub fn PendingView() -> Element {
     // Pull / CSV import status line (None = no import or pull yet).
     let pull_status = use_signal(|| Option::<Result<String, String>>::None);
     let mut show_import_dialog = use_signal(|| false);
+    let mut show_paste_pending_dialog = use_signal(|| false);
 
     // Fetches: inbox (re-runs on refresh), funds, categories.
     let inbox = use_resource(move || {
@@ -359,6 +361,12 @@ pub fn PendingView() -> Element {
                     button {
                         r#type: "button",
                         class: "pull-btn",
+                        onclick: move |_| show_paste_pending_dialog.set(true),
+                        "Paste Pending"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "pull-btn",
                         disabled: *auto_filling.read() || !inbox_has_rows,
                         onclick: on_auto_fill,
                         if *auto_filling.read() { "Auto-Filling…" } else { "Auto-Fill with Gemini" }
@@ -396,6 +404,16 @@ pub fn PendingView() -> Element {
                     open: *show_import_dialog.read(),
                     on_close: move |()| show_import_dialog.set(false),
                     on_imported: on_csv_imported,
+                }
+                PastePendingDialog {
+                    open: *show_paste_pending_dialog.read(),
+                    on_close: move |()| show_paste_pending_dialog.set(false),
+                    on_imported: move |res| {
+                        show_paste_pending_dialog.set(false);
+                        let mut st = pull_status;
+                        st.set(Some(Ok(format_paste_pending_summary(&res))));
+                        refresh.set(refresh() + 1);
+                    },
                 }
 
                 // -- The inbox --
@@ -580,10 +598,13 @@ fn PendingRowCard(
 
     rsx! {
         div { class: "inbox-card",
-            // -- Read-only header: date / amount / description --
+            // -- Read-only header: date / amount / pending badge / description --
             div { class: "inbox-card__header",
                 span { class: "inbox-card__date", "{row.date}" }
                 span { class: "{amount_class}", "{fmt_currency(row.amount)}" }
+                if row.is_pending {
+                    span { class: "badge--pending", "Pending" }
+                }
                 span { class: "inbox-card__desc", "{row.description}" }
             }
 
@@ -1101,6 +1122,7 @@ mod tests {
             account_id: None,
             suggested_transfer: true,
             suggested_income: false,
+            is_pending: false,
         };
         let draft = default_draft_for_row(&row);
         let (cat, treatment, _) = validate_draft(&draft).expect("pre-selected transfer validates");

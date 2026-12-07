@@ -208,7 +208,7 @@ pub async fn confirm_budget_action(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "server")]
-async fn load_assistant_context(
+pub(crate) async fn load_assistant_context(
     user_id: budget_domain::ids::UserId,
     today: chrono::NaiveDate,
     month_view: &crate::server_state::MonthViewState,
@@ -371,7 +371,7 @@ fn partition_month_txns(
 }
 
 #[cfg(feature = "server")]
-async fn run_assistant_proposer(
+pub(crate) async fn run_assistant_proposer(
     advisor_mode: &crate::server_state::PortfolioAdvisorMode,
     instruction: &str,
     ctx: &budget_infrastructure::AssistantContext,
@@ -766,7 +766,7 @@ async fn exec_create_placeholder(
 /// distinct same-amount/same-merchant charges in one paste are BOTH preserved while
 /// re-pasting the same bank table later skips already-open rows.
 #[cfg(feature = "server")]
-fn consume_existing_pending_dup(
+pub(crate) fn consume_existing_pending_dup(
     existing_counts: &mut std::collections::HashMap<
         (budget_domain::ids::MonthId, Money, String),
         usize,
@@ -1161,7 +1161,7 @@ async fn require_owned_fund(
 /// on a future date (which would prematurely lock intermediate rollovers —
 /// `BUDGET-ROLLOVER-INTEGRITY-1`, `BUDGET-CUTOVER-1`).
 #[cfg(feature = "server")]
-async fn resolve_open_month_for_write(
+pub(crate) async fn resolve_open_month_for_write(
     user_id: budget_domain::ids::UserId,
     date: chrono::NaiveDate,
     tracking_start_date: chrono::NaiveDate,
