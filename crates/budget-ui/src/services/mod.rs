@@ -26,6 +26,7 @@ pub mod ledger;
 pub mod ledger_edit;
 pub mod month_view;
 pub mod passkey;
+pub mod portfolio_assistant;
 pub mod portfolio_csv;
 pub mod portfolio_intake;
 pub mod portfolio_payroll;
@@ -67,6 +68,10 @@ pub use month_view::ensure_month;
 pub use passkey::{
     finish_passkey_authentication, finish_passkey_registration, start_passkey_authentication,
     start_passkey_registration,
+};
+pub use portfolio_assistant::{
+    PortfolioActionDto, PortfolioAssistantConfirmDto, PortfolioAssistantProposalDto,
+    confirm_portfolio_action, propose_portfolio_action,
 };
 pub use portfolio_intake::{
     ApplyTradeResultDto, BaselineDiffRowDto, BaselineProposalDto, PortfolioBatchUploadResultDto,

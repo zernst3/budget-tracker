@@ -133,6 +133,85 @@ pub(crate) async fn post_gemini_json_with_retry(
     }
 }
 
+/// Call Gemini's `generateContent` endpoint with JSON output, retrying on
+/// transient `429`/`5xx` errors and automatically falling back across `models`.
+///
+/// Keeps HTTP transport (`reqwest`) inside `budget-infrastructure`
+/// (`ARCH-STRICT-LAYERING-1`) so UI server functions never depend on `reqwest`.
+///
+/// # Errors
+/// Returns [`budget_domain::portfolio::AdvisorError`] if the API key is missing,
+/// `models` is empty, or every allow-listed model fails.
+pub async fn generate_gemini_json(
+    vault: &dyn budget_domain::auth::SecretVault,
+    models: &[String],
+    op_label: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<(String, String), budget_domain::portfolio::AdvisorError> {
+    use budget_domain::portfolio::AdvisorError;
+
+    if models.is_empty() {
+        return Err(AdvisorError::Unavailable(
+            "no Gemini models configured in GEMINI_MODEL_IDS".to_owned(),
+        ));
+    }
+
+    let api_key = vault
+        .get_secret("gemini-api-key")
+        .await
+        .map_err(|e| AdvisorError::Unavailable(format!("gemini-api-key unavailable: {e}")))?;
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(35))
+        .build()
+        .map_err(|e| AdvisorError::Unavailable(format!("http client init failed: {e}")))?;
+
+    let body = serde_json::json!({
+        "system_instruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": user_prompt }]
+        }],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json"
+        }
+    });
+
+    let mut last_err = AdvisorError::Unavailable("no Gemini model attempted".to_owned());
+    for model_id in models {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+        );
+        match post_gemini_json_with_retry(&http, &url, api_key.as_str(), model_id, op_label, &body)
+            .await
+        {
+            Ok(raw_body) => {
+                let envelope: serde_json::Value = serde_json::from_str(&raw_body)
+                    .map_err(|e| AdvisorError::Parse(format!("gemini envelope json: {e}")))?;
+                let text = envelope["candidates"][0]["content"]["parts"][0]["text"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        AdvisorError::Parse(
+                            "gemini response missing candidates[0].content.parts[0].text"
+                                .to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                return Ok((model_id.clone(), text));
+            }
+            Err(e @ (AdvisorError::RateLimited(_) | AdvisorError::Unavailable(_))) => {
+                last_err = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
+
 fn redact_key(raw: &str, api_key: &str) -> String {
     if api_key.is_empty() {
         raw.to_owned()

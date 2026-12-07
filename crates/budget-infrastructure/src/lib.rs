@@ -97,9 +97,9 @@ pub use advisor::{
     GeminiAdvisor, GeminiBudgetAssistant, GeminiTradeIntake, GeminiTriageSuggester, MOCK_MODEL_ID,
     MockInvestmentAdvisor, MockMode, ParsedTradeAction, PendingPlaceholderItem, SuggestedTreatment,
     TradeConfirmationProposal, TradeEventKind, TriageLearnedExample, TriagePromptCategory,
-    TriagePromptFund, TriagePromptRow, TriageSuggestion, normalize_merchant_key,
-    parse_trade_confirmation_heuristic, propose_budget_action_heuristic, suggest_triage_heuristic,
-    suggest_triage_heuristic_with_history,
+    TriagePromptFund, TriagePromptRow, TriageSuggestion, generate_gemini_json,
+    normalize_merchant_key, parse_trade_confirmation_heuristic, propose_budget_action_heuristic,
+    suggest_triage_heuristic, suggest_triage_heuristic_with_history,
 };
 
 // Plaid integration (build step 8, SPEC §6): the reqwest HTTP client + the

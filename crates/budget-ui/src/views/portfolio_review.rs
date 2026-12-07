@@ -36,6 +36,10 @@ use rust_decimal::Decimal;
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
+use crate::services::portfolio_assistant::{
+    PortfolioActionDto, PortfolioAssistantProposalDto, confirm_portfolio_action,
+    propose_portfolio_action,
+};
 use crate::services::portfolio_payroll::{
     AccountConfigUpdateDto, BrokerageConnectionDto, PayrollContributionSettingDto,
     apply_pending_payroll_contributions, get_brokerage_connections,
@@ -300,6 +304,14 @@ pub fn PortfolioReviewView() -> Element {
                 }
             }
 
+            // Agentic Portfolio Assistant (Propose -> Confirm, mirrors /budget).
+            PortfolioAssistantBar {
+                positions,
+                balances,
+                snapshot,
+                payroll_settings,
+            }
+
             // Single unified table for the entire /portfolio page with 3 view-switcher buttons.
             section { class: "portfolio-card portfolio-main-table-card",
                 div { class: "portfolio-view-toolbar",
@@ -367,6 +379,217 @@ pub fn PortfolioReviewView() -> Element {
                 }
             }
         }
+    }
+}
+
+/// Natural-language agentic Portfolio Assistant bar (Propose -> Confirm).
+///
+/// Mirrors the `/budget` assistant: lets the user rename accounts, adjust cash
+/// balances / reserved flags, remove stale duplicates, update holdings, or edit
+/// 401(k)/DRIP configs in plain English — asking clarifying questions whenever
+/// something is missing or ambiguous, and always confirming before mutating DB.
+#[component]
+fn PortfolioAssistantBar(
+    positions: Resource<Result<Vec<PositionDto>, ServerFnError>>,
+    balances: Resource<Result<Vec<CashBalanceDto>, ServerFnError>>,
+    snapshot: Resource<Result<PortfolioSnapshotDto, ServerFnError>>,
+    payroll_settings: Resource<Result<Vec<PayrollContributionSettingDto>, ServerFnError>>,
+) -> Element {
+    let mut prompt = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut proposal = use_signal(|| None::<PortfolioAssistantProposalDto>);
+    let mut feedback = use_signal(|| None::<Result<String, String>>);
+
+    let on_ask = move |_| {
+        if *busy.read() {
+            return;
+        }
+        let text = prompt.read().clone();
+        if text.trim().is_empty() {
+            return;
+        }
+        busy.set(true);
+        feedback.set(None);
+        proposal.set(None);
+        spawn(async move {
+            match propose_portfolio_action(text).await {
+                Ok(prop) => proposal.set(Some(prop)),
+                Err(e) => feedback.set(Some(Err(format!("{e}")))),
+            }
+            busy.set(false);
+        });
+    };
+
+    let on_confirm = move |_| {
+        if *busy.read() {
+            return;
+        }
+        let Some(prop) = proposal.read().clone() else {
+            return;
+        };
+        busy.set(true);
+        feedback.set(None);
+        let mut pos_res = positions;
+        let mut bal_res = balances;
+        let mut snap_res = snapshot;
+        let mut ps_res = payroll_settings;
+        spawn(async move {
+            match confirm_portfolio_action(prop.actions).await {
+                Ok(res) => {
+                    proposal.set(None);
+                    prompt.set(String::new());
+                    feedback.set(Some(Ok(res.message)));
+                    pos_res.restart();
+                    bal_res.restart();
+                    snap_res.restart();
+                    ps_res.restart();
+                }
+                Err(e) => feedback.set(Some(Err(format!("{e}")))),
+            }
+            busy.set(false);
+        });
+    };
+
+    let prop_opt = proposal.read().clone();
+    let has_mutations = prop_opt.as_ref().is_some_and(|p| {
+        p.actions.iter().any(|a| {
+            !matches!(
+                a,
+                PortfolioActionDto::AskClarification { .. }
+                    | PortfolioActionDto::AnswerQuestion { .. }
+            )
+        })
+    });
+
+    rsx! {
+        section { class: "portfolio-card assistant-card",
+            div { class: "assistant-input-row",
+                textarea {
+                    class: "assistant-textarea",
+                    rows: "2",
+                    placeholder: "Ask Portfolio Assistant — e.g. \"Rename Chase to Bank of America ••••9428\" or \"Mark Bank of America ••••7009 as Reserved\"",
+                    value: "{prompt}",
+                    disabled: *busy.read(),
+                    oninput: move |e| prompt.set(e.value()),
+                }
+                button {
+                    r#type: "button",
+                    class: "btn btn--primary",
+                    disabled: *busy.read() || prompt.read().trim().is_empty(),
+                    onclick: on_ask,
+                    if *busy.read() { "Thinking…" } else { "Ask Assistant" }
+                }
+            }
+
+            if let Some(prop) = prop_opt {
+                div { class: "assistant-proposal",
+                    p { class: "assistant-proposal__summary",
+                        strong { "{prop.summary}" }
+                        span { class: "muted-text", " ({prop.model_used})" }
+                    }
+                    ul { class: "assistant-proposal__list",
+                        for (idx, act) in prop.actions.iter().enumerate() {
+                            li { key: "pa-{idx}", {describe_portfolio_action(act)} }
+                        }
+                    }
+                    div { class: "assistant-proposal__actions",
+                        if has_mutations {
+                            button {
+                                r#type: "button",
+                                class: "btn btn--primary btn--sm",
+                                disabled: *busy.read(),
+                                onclick: on_confirm,
+                                if *busy.read() { "Applying…" } else { "Confirm & Apply" }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "btn btn--ghost btn--sm",
+                            disabled: *busy.read(),
+                            onclick: move |_| proposal.set(None),
+                            if has_mutations { "Cancel" } else { "Dismiss" }
+                        }
+                    }
+                }
+            }
+
+            match feedback.read().clone() {
+                Some(Ok(msg)) => rsx! { p { class: "status-text", "{msg}" } },
+                Some(Err(err)) => rsx! { p { class: "error-text", role: "alert", "{err}" } },
+                None => rsx! {},
+            }
+        }
+    }
+}
+
+#[must_use]
+fn describe_portfolio_action(action: &PortfolioActionDto) -> String {
+    match action {
+        PortfolioActionDto::RenameAccount {
+            old_label,
+            new_label,
+        } => format!("Rename account '{old_label}' → '{new_label}'"),
+        PortfolioActionDto::UpsertCashBalance {
+            account_label,
+            balance,
+            reserved,
+        } => format!(
+            "Set cash balance for '{account_label}' to {balance}{}",
+            if *reserved { " (Reserved)" } else { "" }
+        ),
+        PortfolioActionDto::DeleteCashBalance { account_label } => {
+            format!("Remove cash account '{account_label}'")
+        }
+        PortfolioActionDto::DeleteAccountPositions { account_label } => {
+            format!("Remove all holdings for account '{account_label}'")
+        }
+        PortfolioActionDto::UpsertHolding {
+            account_label,
+            ticker,
+            shares,
+            cost_basis,
+            drip_enabled,
+        } => format!(
+            "Upsert {ticker} in '{account_label}': {shares} sh{}{}",
+            cost_basis
+                .map(|c| format!(", cost basis {c}"))
+                .unwrap_or_default(),
+            drip_enabled
+                .map(|d| format!(", DRIP {}", if d { "on" } else { "off" }))
+                .unwrap_or_default()
+        ),
+        PortfolioActionDto::DeleteHolding {
+            account_label,
+            ticker,
+        } => format!("Delete holding {ticker} from '{account_label}'"),
+        PortfolioActionDto::UpdateAccountConfig {
+            account_label,
+            api_managed,
+            drip_enabled,
+            auto_payroll_enabled,
+            per_paycheck_amount,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(api) = api_managed {
+                parts.push(if *api {
+                    "Source: Via API".to_owned()
+                } else {
+                    "Source: Local CSV / Estimation".to_owned()
+                });
+            }
+            if let Some(d) = drip_enabled {
+                parts.push(format!("Account DRIP: {}", if *d { "on" } else { "off" }));
+            }
+            if let Some(ap) = auto_payroll_enabled {
+                parts.push(format!("Auto 401(k): {}", if *ap { "on" } else { "off" }));
+            }
+            if let Some(amt) = per_paycheck_amount {
+                parts.push(format!("Per paycheck: {amt}"));
+            }
+            format!("Update config for '{account_label}': {}", parts.join(", "))
+        }
+        PortfolioActionDto::AskClarification { question } => format!("Question: {question}"),
+        PortfolioActionDto::AnswerQuestion { answer } => answer.clone(),
     }
 }
 
