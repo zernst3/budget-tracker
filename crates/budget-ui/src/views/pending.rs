@@ -65,10 +65,11 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
-    EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
+    CsvScanResultDto, EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
     TriageSuggestionDto, get_envelope_summary, get_pending_inbox, list_funds, logout, pull,
     scan_bank_csv_folder, suggest_pending_triage, triage_transaction,
 };
+use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
 use crate::views::ledger::fmt_currency;
 
 // ---------------------------------------------------------------------------
@@ -198,8 +199,9 @@ pub fn PendingView() -> Element {
     // fetch (after a Pull or a successful triage).
     let mut refresh = use_signal(|| 0_u32);
 
-    // Pull status line (None = no pull yet).
+    // Pull / CSV import status line (None = no import or pull yet).
     let pull_status = use_signal(|| Option::<Result<String, String>>::None);
+    let mut show_import_dialog = use_signal(|| false);
 
     // Fetches: inbox (re-runs on refresh), funds, categories.
     let inbox = use_resource(move || {
@@ -319,6 +321,13 @@ pub fn PendingView() -> Element {
         });
     };
 
+    let mut import_status_w = pull_status;
+    let on_csv_imported = move |result: CsvScanResultDto| {
+        show_import_dialog.set(false);
+        import_status_w.set(Some(format_upload_summary(&result)));
+        refresh.set(refresh() + 1);
+    };
+
     let inbox_has_rows = matches!(&*inbox.read(), Some(Ok(rows)) if !rows.is_empty());
 
     // Derive the category + fund option lists once per render.
@@ -339,21 +348,30 @@ pub fn PendingView() -> Element {
             main { class: "page-content",
                 h1 { class: "page-title", "Pending triage" }
 
-                // -- CSV folder scan + Gemini Auto-Fill + Plaid Pull bar --
+                // -- Import Bank CSV dialog + Gemini Auto-Fill + secondary Folder/Plaid actions --
                 div { class: "pull-bar",
                     button {
+                        r#type: "button",
                         class: "pull-btn",
-                        disabled: *scanning_csv.read(),
-                        onclick: on_scan_csv,
-                        if *scanning_csv.read() { "Scanning…" } else { "Scan Bank CSV Folder" }
+                        onclick: move |_| show_import_dialog.set(true),
+                        "Import Bank CSV"
                     }
                     button {
+                        r#type: "button",
                         class: "pull-btn",
                         disabled: *auto_filling.read() || !inbox_has_rows,
                         onclick: on_auto_fill,
                         if *auto_filling.read() { "Auto-Filling…" } else { "Auto-Fill with Gemini" }
                     }
                     button {
+                        r#type: "button",
+                        class: "btn--ghost",
+                        disabled: *scanning_csv.read(),
+                        onclick: on_scan_csv,
+                        if *scanning_csv.read() { "Scanning…" } else { "Scan Folder" }
+                    }
+                    button {
+                        r#type: "button",
                         class: "btn--ghost",
                         onclick: on_pull,
                         "Pull from bank (Plaid)"
@@ -362,7 +380,7 @@ pub fn PendingView() -> Element {
                         match &*pull_status.read() {
                             None => rsx! {
                                 span { class: "pull-status",
-                                    "Drop bank/card CSVs into ./imports/bank/ and click Scan (auto-deduplicated)." }
+                                    "Click Import Bank CSV to upload bank/card CSV statements (auto-deduplicated)." }
                             },
                             Some(Ok(msg)) => rsx! {
                                 span { class: "pull-status pull-status--ok", role: "status", "{msg}" }
@@ -372,6 +390,12 @@ pub fn PendingView() -> Element {
                             },
                         }
                     }
+                }
+
+                CsvImportDialog {
+                    open: *show_import_dialog.read(),
+                    on_close: move |()| show_import_dialog.set(false),
+                    on_imported: on_csv_imported,
                 }
 
                 // -- The inbox --

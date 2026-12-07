@@ -174,7 +174,13 @@ impl ColumnMap {
                 {
                     map.date = Some(idx);
                 }
-                "description" | "merchant" | "payee" | "name" | "original description"
+                "description"
+                | "merchant"
+                | "merchant name"
+                | "payee"
+                | "payee name"
+                | "name"
+                | "original description"
                     if map.description.is_none() =>
                 {
                     map.description = Some(idx);
@@ -927,5 +933,42 @@ Account Number,Date,Description,Amount
         // must still be redacted as potential account numbers.
         let fake_date = strip_sensitive_account_info("ref 2026-99-99");
         assert!(!fake_date.contains("2026-99-99"));
+    }
+
+    #[test]
+    fn parses_synchrony_merchant_name_and_bofa_preamble_formats() {
+        let synchrony_csv = "\
+Transaction Date,Post Date,Reference Number,Merchant Name,Category,Type,Amount
+12/02/2026,12/03/2026,REF998877,TRADER JOES #540,Groceries,Sale,-64.25
+12/04/2026,12/05/2026,REF998878,ONLINE PAYMENT THANK YOU,,Payment,250.00
+";
+        let report = parse_bank_csv(synchrony_csv, "bank");
+        assert_eq!(report.rows.len(), 2);
+        assert_eq!(report.rows[0].amount, Money::from_minor(-6_425));
+        assert!(report.rows[0].description.contains("TRADER JOES"));
+        assert_eq!(report.rows[1].amount, Money::from_minor(25_000));
+        assert_eq!(
+            report.rows[1].suggested_category_hint.as_deref(),
+            Some("TRANSFER_OUT")
+        );
+
+        let bofa_checking_csv = "\
+Description,,Summary Amt.
+Beginning balance as of 12/01/2026,,\"5,100.00\"
+
+Date,Description,Amount,Running Bal.
+12/01/2026,Beginning balance as of 12/01/2026,,\"5,100.00\"
+12/02/2026,CON EDISON BILL PAY,\"-142.80\",\"4,957.20\"
+";
+        let bofa_report = parse_bank_csv(bofa_checking_csv, "bank");
+        assert_eq!(bofa_report.rows.len(), 1);
+        assert_eq!(bofa_report.rows[0].amount, Money::from_minor(-14_280));
+        assert_eq!(bofa_report.rows[0].description, "CON EDISON BILL PAY");
+
+        let payee_name_csv = "Posted Date,Payee Name,Amount\n12/03/2026,SPOTIFY USA,-18.99\n";
+        let payee_report = parse_bank_csv(payee_name_csv, "bank");
+        assert_eq!(payee_report.rows.len(), 1);
+        assert_eq!(payee_report.rows[0].amount, Money::from_minor(-1_899));
+        assert_eq!(payee_report.rows[0].description, "SPOTIFY USA");
     }
 }

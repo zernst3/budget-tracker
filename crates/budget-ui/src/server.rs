@@ -391,6 +391,10 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         )
         // Dioxus fullstack app: SSR HTML + client bundle + server functions
         .serve_dioxus_application(config, crate::App)
+        // Body limit (ARCH-MIDDLEWARE-FIRST-1, ARCH-BOUNDARY-VALIDATION-1):
+        // Axum's 2 MiB default would silently reject multi-file CSV uploads
+        // up to our 10 MiB combined limit (+ JSON escaping overhead).
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         // Layer order: session layer first (populates `Session` extension),
         // then state extensions. All three extensions are visible to server-
         // function handlers downstream.

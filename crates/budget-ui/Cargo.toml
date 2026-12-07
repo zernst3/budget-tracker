@@ -103,6 +103,12 @@ path = "tests/auth_gate.rs"
 name = "triage_fund_ownership"
 path = "tests/triage_fund_ownership.rs"
 
+# Integration test for `upload_bank_csv` (BUDGET-AUTH-GATE-1,
+# ARCH-BOUNDARY-VALIDATION-1, BUDGET-CUTOVER-1, ORCH-NEW-PATH-TESTS-1).
+[[test]]
+name = "csv_upload"
+path = "tests/csv_upload.rs"
+
 [dependencies]
 # Dioxus fullstack: the `macro`/`html`/`hooks`/`signals`/`router`/`fullstack`
 # features are target-agnostic and always compiled. The `server` feature is

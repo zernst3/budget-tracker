@@ -19,6 +19,7 @@ pub mod assistant;
 pub mod auth;
 pub mod backup;
 pub mod budget_settings;
+pub mod csv_import;
 mod health;
 pub mod ledger;
 pub mod ledger_edit;
@@ -50,6 +51,7 @@ pub use budget_settings::{
     get_budget_settings, restore_category, retire_category, save_category_setting,
     save_monthly_income, start_new_budget_version,
 };
+pub use csv_import::{CsvScanResultDto, UploadedCsvFileDto, scan_bank_csv_folder, upload_bank_csv};
 pub use health::health;
 pub use ledger::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, LedgerTransactionDto, MonthLedgerDto,
@@ -74,7 +76,7 @@ pub use portfolio_review::{
     scan_portfolio_csv_folder, set_account_drip_enabled, upsert_cash_balance,
 };
 pub use triage::{
-    AutoFillTriageResultDto, CsvScanResultDto, FundDto, PendingRowDto, PullResultDto, TreatmentDto,
-    TriageRequestDto, TriageResultDto, TriageSuggestionDto, get_pending_inbox, list_funds, pull,
-    scan_bank_csv_folder, suggest_pending_triage, triage_transaction,
+    AutoFillTriageResultDto, FundDto, PendingRowDto, PullResultDto, TreatmentDto, TriageRequestDto,
+    TriageResultDto, TriageSuggestionDto, get_pending_inbox, list_funds, pull,
+    suggest_pending_triage, triage_transaction,
 };
