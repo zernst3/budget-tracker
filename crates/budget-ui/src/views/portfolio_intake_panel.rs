@@ -53,56 +53,175 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
     let mut trade_proposal = use_signal(|| None::<TradeProposalDto>);
     let mut file_input_key = use_signal(|| 1_u64);
 
+    let positions_res = props.positions;
+    let balances_res = props.balances;
+    let snapshot_res = props.snapshot;
+
     let on_upload_csv_file = move |evt: FormEvent| {
         let files = evt.files();
-        let Some(file) = files.into_iter().next() else {
+        if files.is_empty() {
             return;
-        };
-        let filename = file.name();
+        }
         busy.set(true);
         message.set(None);
         baseline_proposal.set(None);
-        spawn(async move {
-            match file.read_string().await {
-                Ok(content) if !content.trim().is_empty() => {
-                    let (inst, mask) =
-                        budget_domain::account::detect_institution_and_mask(&filename, &content);
-                    if let Some(label) = budget_domain::account::format_institution_mask_label(
-                        inst.as_deref(),
-                        mask.as_deref(),
-                    ) {
-                        account_label.set(label);
-                    }
-                    raw_text.set(content);
-                    tab.set(IntakeTab::Baseline);
-                    let acct = account_label.read().clone();
-                    let ty = account_type.read().clone();
-                    let text = raw_text.read().clone();
-                    match propose_account_baseline(acct, ty, text).await {
-                        Ok(prop) => {
-                            apply_cash_with_baseline.set(prop.proposed_cash_balance.is_some());
-                            baseline_proposal.set(Some(prop));
-                            message.set(Some(Ok(format!(
-                                "Loaded '{filename}' — review the diff below and click Confirm."
-                            ))));
+        let default_ty = account_type.read().clone();
+        let default_acct = account_label.read().clone();
+        let mut pos = positions_res;
+        let mut bal = balances_res;
+        let mut snap = snapshot_res;
+
+        if files.len() == 1 {
+            let Some(file) = files.into_iter().next() else {
+                busy.set(false);
+                return;
+            };
+            let filename = file.name();
+            spawn(async move {
+                match file.read_string().await {
+                    Ok(content) if !content.trim().is_empty() => {
+                        let (inst, mask) = budget_domain::account::detect_institution_and_mask(
+                            &filename, &content,
+                        );
+                        if let Some(label) = budget_domain::account::format_institution_mask_label(
+                            inst.as_deref(),
+                            mask.as_deref(),
+                        ) {
+                            account_label.set(label);
                         }
-                        Err(e) => message.set(Some(Err(format!(
-                            "Loaded '{filename}', but baseline preview failed: {e}"
-                        )))),
+                        raw_text.set(content);
+                        tab.set(IntakeTab::Baseline);
+                        let acct = account_label.read().clone();
+                        let ty = account_type.read().clone();
+                        let text = raw_text.read().clone();
+                        match propose_account_baseline(acct, ty, text).await {
+                            Ok(prop) => {
+                                apply_cash_with_baseline.set(prop.proposed_cash_balance.is_some());
+                                baseline_proposal.set(Some(prop));
+                                message.set(Some(Ok(format!(
+                                    "Loaded '{filename}' — review the diff below and click Confirm."
+                                ))));
+                            }
+                            Err(e) => message.set(Some(Err(format!(
+                                "Loaded '{filename}', but baseline preview failed: {e}"
+                            )))),
+                        }
                     }
+                    Ok(_) => message.set(Some(Err(format!("'{filename}' is empty.")))),
+                    Err(e) => message.set(Some(Err(format!("Could not read '{filename}': {e}")))),
                 }
-                Ok(_) => message.set(Some(Err(format!("'{filename}' is empty.")))),
-                Err(e) => message.set(Some(Err(format!("Could not read '{filename}': {e}")))),
+                let next_key = *file_input_key.read() + 1;
+                file_input_key.set(next_key);
+                busy.set(false);
+            });
+            return;
+        }
+
+        // Multi-file upload: parse & reconcile each selected CSV sequentially,
+        // auto-detecting institution & 3–5 digit account mask per file so
+        // holdings stay separated by account.
+        spawn(async move {
+            let mut uploaded_accounts: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut files_ok = 0usize;
+
+            for file in files {
+                let filename = file.name();
+                let content = match file.read_string().await {
+                    Ok(c) if !c.trim().is_empty() => c,
+                    Ok(_) => {
+                        errors.push(format!("{filename}: empty file"));
+                        continue;
+                    }
+                    Err(e) => {
+                        errors.push(format!("{filename}: read error ({e})"));
+                        continue;
+                    }
+                };
+
+                let (inst, mask) =
+                    budget_domain::account::detect_institution_and_mask(&filename, &content);
+                let acct = budget_domain::account::format_institution_mask_label(
+                    inst.as_deref(),
+                    mask.as_deref(),
+                )
+                .unwrap_or_else(|| {
+                    let stem = filename
+                        .rsplit_once('.')
+                        .map_or(filename.as_str(), |(s, _)| s)
+                        .replace(['_', '-'], " ");
+                    let trimmed = stem.trim();
+                    if trimmed.is_empty() {
+                        default_acct.clone()
+                    } else {
+                        trimmed.to_owned()
+                    }
+                });
+
+                let prop = match propose_account_baseline(acct.clone(), default_ty.clone(), content)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(format!("{filename}: {e}"));
+                        continue;
+                    }
+                };
+
+                let payload = AccountUploadDto {
+                    account_label: prop.account_label.clone(),
+                    account_type: prop.account_type.clone(),
+                    positions: prop.positions_to_upload,
+                };
+                match upload_account_positions(payload).await {
+                    Ok(_) => {
+                        if let Some(cash_str) = prop.proposed_cash_balance {
+                            let cb = CashBalanceDto {
+                                id: None,
+                                account_label: prop.account_label.clone(),
+                                balance: cash_str,
+                                reserved: false,
+                            };
+                            if let Err(e) = upsert_cash_balance(cb).await {
+                                errors.push(format!("{} cash: {e}", prop.account_label));
+                            }
+                        }
+                        if !uploaded_accounts.contains(&prop.account_label) {
+                            uploaded_accounts.push(prop.account_label);
+                        }
+                        files_ok += 1;
+                    }
+                    Err(e) => errors.push(format!("{filename}: {e}")),
+                }
             }
+
+            if files_ok > 0 {
+                pos.restart();
+                bal.restart();
+                snap.restart();
+            }
+
+            let acct_summary = if uploaded_accounts.is_empty() {
+                "none".to_owned()
+            } else {
+                uploaded_accounts.join(", ")
+            };
+            if errors.is_empty() {
+                message.set(Some(Ok(format!(
+                    "Uploaded {files_ok} CSV file(s) across [{acct_summary}]."
+                ))));
+            } else {
+                message.set(Some(Err(format!(
+                    "Uploaded {files_ok} CSV file(s) across [{acct_summary}]. Errors: {}",
+                    errors.join(" | ")
+                ))));
+            }
+
             let next_key = *file_input_key.read() + 1;
             file_input_key.set(next_key);
             busy.set(false);
         });
     };
-
-    let positions_res = props.positions;
-    let balances_res = props.balances;
-    let snapshot_res = props.snapshot;
 
     let on_scan_folder = move |_| {
         if *busy.read() {
@@ -278,11 +397,12 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
                 label {
                     class: "pull-btn",
                     style: "cursor: pointer; display: inline-flex; align-items: center;",
-                    "Upload Holdings CSV"
+                    "Upload Holdings CSV(s)"
                     input {
                         key: "{file_input_key}",
                         r#type: "file",
                         accept: ".csv,.txt",
+                        multiple: true,
                         style: "display: none;",
                         disabled: *busy.read(),
                         onchange: on_upload_csv_file,
@@ -295,7 +415,7 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
                     "Scan Folder"
                 }
                 span { class: "pull-status",
-                    "Upload a brokerage CSV (auto-detects institution & last-4 from filename/header so per-account DRIP & holdings stay separated)."
+                    "Upload one or more brokerage CSVs (auto-detects institution & 3–5 digit account mask from filename/header so per-account DRIP & holdings stay separated)."
                 }
             }
 
