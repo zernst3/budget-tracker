@@ -328,6 +328,9 @@ pub struct CachedMarketDataProvider {
     inner: Arc<dyn budget_domain::portfolio::MarketDataProvider>,
     hub: Arc<FinnhubLiveHub>,
     cache: RwLock<HashMap<String, (budget_domain::portfolio::PriceQuote, DateTime<Utc>)>>,
+    /// Pace upstream REST quote calls (max 3 concurrent + short spacing) so
+    /// multi-tab loads or 25-holding portfolios never trip Finnhub's burst 429.
+    fetch_gate: tokio::sync::Semaphore,
     ttl_secs: i64,
 }
 
@@ -342,8 +345,23 @@ impl CachedMarketDataProvider {
             inner,
             hub,
             cache: RwLock::new(HashMap::new()),
+            fetch_gate: tokio::sync::Semaphore::new(3),
             ttl_secs: 600,
         }
+    }
+
+    fn ws_only_quote(&self, ticker: &str) -> Option<budget_domain::portfolio::PriceQuote> {
+        self.hub
+            .latest_tick(ticker)
+            .map(|tick| budget_domain::portfolio::PriceQuote {
+                price: tick.price,
+                provenance: budget_domain::portfolio::PriceProvenance::Market {
+                    source: "finnhub_ws".to_owned(),
+                },
+                as_of: tick.as_of,
+                daily_change: None,
+                daily_change_pct: None,
+            })
     }
 
     fn overlay_ws_tick(
@@ -397,8 +415,27 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
             return Ok(Some(self.overlay_ws_tick(sym, quote.clone())));
         }
 
-        // Cache miss or expired: fetch once from REST; on failure/None, keep
-        // stale cache rather than zeroing out the user's portfolio.
+        // Acquire a paced concurrency slot and re-check the cache (coalesces
+        // duplicate tickers like VOO/DGRO across accounts or simultaneous tabs).
+        let _permit = self.fetch_gate.acquire().await;
+        let now_after = Utc::now();
+        let cached_after = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(sym)
+            .cloned();
+        if let Some((quote, fetched_at)) = &cached_after
+            && (now_after - *fetched_at).num_seconds() < self.ttl_secs
+        {
+            return Ok(Some(self.overlay_ws_tick(sym, quote.clone())));
+        }
+
+        // Gentle 60ms spacing keeps peak burst well under Finnhub's per-second cap.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Cache miss or expired: fetch once from REST; on failure/None, fall back
+        // to stale cache OR live WebSocket tick rather than zeroing out holdings.
         match self.inner.quote(ticker).await {
             Ok(Some(fresh)) => {
                 {
@@ -406,18 +443,23 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
                         .cache
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.insert(sym.to_owned(), (fresh.clone(), now));
+                    guard.insert(sym.to_owned(), (fresh.clone(), Utc::now()));
                 }
                 Ok(Some(self.overlay_ws_tick(sym, fresh)))
             }
-            Ok(None) => Ok(cached_entry.map(|(q, _)| self.overlay_ws_tick(sym, q))),
+            Ok(None) => Ok(cached_after
+                .map(|(q, _)| self.overlay_ws_tick(sym, q))
+                .or_else(|| self.ws_only_quote(sym))),
             Err(e) => {
-                if let Some((stale, _)) = cached_entry {
+                if let Some((stale, _)) = cached_after {
                     tracing::warn!(
                         ticker = sym,
                         "serving cached quote after upstream error: {e}"
                     );
                     Ok(Some(self.overlay_ws_tick(sym, stale)))
+                } else if let Some(ws_q) = self.ws_only_quote(sym) {
+                    tracing::warn!(ticker = sym, "serving live WS tick after REST error: {e}");
+                    Ok(Some(ws_q))
                 } else {
                     Err(e)
                 }

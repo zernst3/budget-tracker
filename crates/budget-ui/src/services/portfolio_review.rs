@@ -816,9 +816,11 @@ pub fn compute_account_summaries(
 
             let (est_annual_div, current_yield_pct) = if acc.has_div {
                 let div = acc.est_annual_div.round_dp(2);
-                let yld = if total_mv > Decimal::ZERO {
+                // Only compute yield when holdings have resolved market value
+                // (never divide annual stock dividends by cash-only balance).
+                let yld = if acc.holdings_mv > Decimal::ZERO {
                     Some(
-                        ((div / total_mv) * Decimal::from(100))
+                        ((div / acc.holdings_mv) * Decimal::from(100))
                             .round_dp(2)
                             .to_string(),
                     )
