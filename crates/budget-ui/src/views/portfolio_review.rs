@@ -85,11 +85,21 @@ pub fn PortfolioReviewView() -> Element {
     let mut show_ai_review = use_signal(|| false);
     #[allow(unused_mut)]
     let mut live_stream_active = use_signal(|| false);
+    let mut live_paused = use_signal(|| false);
+    let mut cached_snapshot = use_signal(|| None::<PortfolioSnapshotDto>);
     let mut reauth_notice = use_signal(|| None::<String>);
+
+    // Keep the most recent resolved snapshot in state so 1-second live refreshes
+    // update numbers smoothly in-place without flashing "Loading…".
+    use_effect(move || {
+        if let Some(Ok(fresh)) = &*snapshot.read() {
+            cached_snapshot.set(Some(fresh.clone()));
+        }
+    });
 
     // Continuous live quote updates via authenticated SSE (`/api/quotes/stream`,
     // backed by the server-side Finnhub WebSocket) with a 60s fallback refresh
-    // when markets are closed. Automatically closed when navigating away.
+    // when markets are closed. Respects the user's Pause Live toggle.
     #[cfg(target_arch = "wasm32")]
     use_future(move || async move {
         let mut ev = dioxus::document::eval(
@@ -113,7 +123,11 @@ pub fn PortfolioReviewView() -> Element {
             match msg.as_str() {
                 "status:live" => live_stream_active.set(true),
                 "status:polling" => live_stream_active.set(false),
-                "tick" | "poll" => snapshot.restart(),
+                "tick" | "poll" => {
+                    if !*live_paused.read() {
+                        snapshot.restart();
+                    }
+                }
                 _ => {}
             }
         }
@@ -137,10 +151,14 @@ pub fn PortfolioReviewView() -> Element {
         _ => Vec::new(),
     };
     let cash_summary = summarize_cash_balances_split(&cash_rows, &pos_rows);
-    let snap_opt: Option<PortfolioSnapshotDto> = match &*snapshot.read() {
-        Some(Ok(s)) => Some(s.clone()),
-        _ => None,
-    };
+    let snap_opt: Option<PortfolioSnapshotDto> =
+        cached_snapshot
+            .read()
+            .clone()
+            .or_else(|| match &*snapshot.read() {
+                Some(Ok(s)) => Some(s.clone()),
+                _ => None,
+            });
     let settings_rows: Vec<PayrollContributionSettingDto> = match &*payroll_settings.read() {
         Some(Ok(s)) => s.clone(),
         _ => Vec::new(),
@@ -179,15 +197,33 @@ pub fn PortfolioReviewView() -> Element {
             div { class: "portfolio-header-row",
                 div { class: "portfolio-title-group",
                     h1 { class: "page-title", "Portfolio Insights" }
-                    if *live_stream_active.read() {
+                    if *live_paused.read() {
+                        span {
+                            class: "badge-mini badge-mini--est",
+                            title: "Live updates paused — click Resume Live to fetch current prices",
+                            "⏸ Paused"
+                        }
+                    } else if *live_stream_active.read() {
                         span {
                             class: "live-pill",
-                            title: "Connected to server-side Finnhub WebSocket for continuous live market-hours updates",
+                            title: "Connected to server-side Finnhub WebSocket (live 1s updates during US market hours 9:30a–4:00p ET)",
                             "● Live"
                         }
                     }
                 }
                 div { class: "portfolio-header-actions",
+                    button {
+                        r#type: "button",
+                        class: if *live_paused.read() { "btn btn--primary" } else { "btn btn--ghost" },
+                        onclick: move |_| {
+                            let next_paused = !*live_paused.read();
+                            live_paused.set(next_paused);
+                            if !next_paused {
+                                snapshot.restart();
+                            }
+                        },
+                        if *live_paused.read() { "Resume Live" } else { "Pause Live" }
+                    }
                     button {
                         r#type: "button",
                         class: "btn btn--ghost",
@@ -356,26 +392,39 @@ pub fn PortfolioReviewView() -> Element {
 
                 match cur_view {
                     PortfolioTableView::Aggregate => rsx! {
-                        match &*snapshot.read() {
-                            None => rsx! { p { class: "loading-text", "Loading account summary…" } },
-                            Some(Err(_)) => rsx! { p { class: "error-text", "Could not load portfolio snapshot." } },
-                            Some(Ok(snap)) => rsx! {
-                                AggregateAccountTable {
-                                    summaries: snap.account_summaries.clone(),
-                                    on_select_account: move |()| active_view.set(PortfolioTableView::Holdings),
-                                }
-                            },
+                        if let Some(snap) = snap_opt.clone() {
+                            AggregateAccountTable {
+                                summaries: snap.account_summaries,
+                                on_select_account: move |()| active_view.set(PortfolioTableView::Holdings),
+                            }
+                        } else {
+                            match &*snapshot.read() {
+                                None => rsx! { p { class: "loading-text", "Loading account summary…" } },
+                                Some(Err(_)) => rsx! { p { class: "error-text", "Could not load portfolio snapshot." } },
+                                Some(Ok(snap)) => rsx! {
+                                    AggregateAccountTable {
+                                        summaries: snap.account_summaries.clone(),
+                                        on_select_account: move |()| active_view.set(PortfolioTableView::Holdings),
+                                    }
+                                },
+                            }
                         }
                     },
                     PortfolioTableView::Holdings => rsx! {
-                        match &*snapshot.read() {
-                            None => rsx! { p { class: "loading-text", "Loading holdings…" } },
-                            Some(Err(_)) => rsx! { p { class: "error-text", "Could not load holdings snapshot." } },
-                            Some(Ok(snap)) => rsx! {
-                                HoldingsDetailTable {
-                                    rows: snap.positions.clone(),
-                                }
-                            },
+                        if let Some(snap) = snap_opt.clone() {
+                            HoldingsDetailTable {
+                                rows: snap.positions,
+                            }
+                        } else {
+                            match &*snapshot.read() {
+                                None => rsx! { p { class: "loading-text", "Loading holdings…" } },
+                                Some(Err(_)) => rsx! { p { class: "error-text", "Could not load holdings snapshot." } },
+                                Some(Ok(snap)) => rsx! {
+                                    HoldingsDetailTable {
+                                        rows: snap.positions.clone(),
+                                    }
+                                },
+                            }
                         }
                     },
                     PortfolioTableView::Configurations => rsx! {

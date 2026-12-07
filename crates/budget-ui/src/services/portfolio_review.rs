@@ -1854,43 +1854,53 @@ async fn load_unpaid_committed_liabilities(
     user_id: budget_domain::ids::UserId,
 ) -> budget_domain::money::Money {
     use budget_domain::money::Money;
+    use chrono::Datelike;
     use rust_decimal::Decimal;
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
+    // 1. Current open month's unpaid committed = |Committed| - |Actual (Closed)|
+    //    from `get_envelope_summary` (includes Assumed Fixed bills like Rent,
+    //    plus all open Pending/Expected charges — matching `/budget` to the penny).
+    let today = chrono::Utc::now().date_naive();
+    let unpaid_this_month = match crate::services::ledger::get_envelope_summary(
+        today.year(),
+        i32::try_from(today.month()).unwrap_or(1),
+    )
+    .await
+    {
+        Ok(env) => {
+            let diff = env.actual_spent.as_decimal() - env.month_expenses.as_decimal();
+            if diff > Decimal::ZERO {
+                Money::from_decimal(diff).round_to_cents()
+            } else {
+                Money::ZERO
+            }
+        }
+        Err(_) => Money::ZERO,
+    };
+
+    // 2. Remaining unpaid balance on active spread-payment obligations (future months).
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r"
-        SELECT
-            COALESCE((
-                SELECT SUM(ABS(t.amount))
-                FROM transactions t
-                JOIN months m ON m.id = t.month_id
-                WHERE m.user_id = $1
-                  AND m.status = 'open'
-                  AND t.status IN ('pending', 'expected')
-                  AND t.matched_transaction_id IS NULL
-                  AND t.is_transfer = false
-                  AND t.income_kind IS NULL
-                  AND t.amount < 0
-            ), 0)
-            +
-            COALESCE((
-                SELECT SUM(ro.remaining_amount)
-                FROM repayment_obligations ro
-                WHERE ro.user_id = $1
-                  AND ro.status = 'active'
-                  AND ro.remaining_amount > 0
-            ), 0) AS unpaid_committed
+        SELECT COALESCE(SUM(ro.remaining_amount), 0) AS rem
+        FROM repayment_obligations ro
+        WHERE ro.user_id = $1
+          AND ro.status = 'active'
+          AND ro.remaining_amount > 0
         ",
         vec![user_id.value().into()],
     );
-    if let Ok(Some(row)) = db.query_one(stmt).await
-        && let Ok(dec) = row.try_get::<Decimal>("", "unpaid_committed")
-        && dec > Decimal::ZERO
-    {
-        return Money::from_decimal(dec).round_to_cents();
-    }
-    Money::ZERO
+    let obligations_remaining = match db.query_one(stmt).await {
+        Ok(Some(row)) => row
+            .try_get::<Decimal>("", "rem")
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+            .map_or(Money::ZERO, |d| Money::from_decimal(d).round_to_cents()),
+        _ => Money::ZERO,
+    };
+
+    unpaid_this_month + obligations_remaining
 }
 
 #[cfg(feature = "server")]
