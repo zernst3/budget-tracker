@@ -157,12 +157,32 @@ fn ProposalPreview(
     let is_clarify = matches!(proposal.action, BudgetActionDto::Clarify { .. });
     let details = format_action_details(&proposal.action);
 
+    let batch_items = match &proposal.action {
+        BudgetActionDto::CreateExpectedPlaceholders { items } => Some(items.as_slice()),
+        _ => None,
+    };
+
     rsx! {
         div { class: "assistant-proposal",
             div { class: "assistant-proposal__body",
                 p { class: "assistant-proposal__summary", "{proposal.summary}" }
                 p { class: "assistant-proposal__meta",
                     "{details} · model: {proposal.model_used}"
+                }
+                if let Some(items) = batch_items {
+                    ul { class: "assistant-batch-list",
+                        for (idx, item) in items.iter().enumerate() {
+                            li { key: "{idx}-{item.date}-{item.description}",
+                                span { class: "assistant-batch-list__date", "{item.date}" }
+                                " · "
+                                span { class: "assistant-batch-list__desc", "{item.description}" }
+                                " · "
+                                span { class: "assistant-batch-list__cat", "{item.category_name}" }
+                                " · "
+                                span { class: "amount--negative", "-{fmt_currency(item.amount)}" }
+                            }
+                        }
+                    }
                 }
             }
             div { class: "assistant-proposal__actions",
@@ -197,9 +217,17 @@ fn format_action_details(action: &BudgetActionDto) -> String {
             category_name,
             ..
         } => format!(
-            "Placeholder · {date} · -{} · {category_name} · \"{description}\"",
+            "Pending expense · {date} · -{} · {category_name} · \"{description}\"",
             fmt_currency(*amount)
         ),
+        BudgetActionDto::CreateExpectedPlaceholders { items } => {
+            let total: budget_domain::Money = items.iter().map(|i| i.amount).sum();
+            format!(
+                "Batch pending expenses · {} item(s) · -{} total (duplicates already pending are auto-skipped)",
+                items.len(),
+                fmt_currency(total)
+            )
+        }
         BudgetActionDto::RecordLargePurchaseSpread {
             date,
             amount,

@@ -23,7 +23,7 @@ use budget_domain::money::Money;
 use budget_domain::portfolio::AdvisorError;
 
 use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET, redact, summarize_gemini_error};
-use super::triage::{TriagePromptCategory, TriagePromptFund};
+use super::triage::{TriageLearnedExample, TriagePromptCategory, TriagePromptFund};
 use super::wire::GeminiResponse;
 
 /// Compact transaction summary passed into the assistant prompt so the user
@@ -56,6 +56,24 @@ pub struct AssistantContext {
     pub open_placeholders: Vec<AssistantTxnRef>,
     /// Recent settled transactions eligible to match against placeholders.
     pub recent_settled: Vec<AssistantTxnRef>,
+    /// User-confirmed / manually-corrected merchant classifications learned
+    /// from settled history so pasted orders pick the user's preferred category.
+    pub learned_examples: Vec<TriageLearnedExample>,
+}
+
+/// One validated pending/expected expense inside a batch paste proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPlaceholderItem {
+    /// Target date (`YYYY-MM-DD`).
+    pub date: NaiveDate,
+    /// Positive magnitude (`Money`, exact Decimal).
+    pub amount: Money,
+    /// Scrubbed merchant/item description.
+    pub description: String,
+    /// Validated category id.
+    pub category_id: String,
+    /// Optional free-text comment.
+    pub comment: Option<String>,
 }
 
 /// One validated budget action proposed by the assistant.
@@ -73,6 +91,12 @@ pub enum AssistantAction {
         category_id: String,
         /// Optional free-text comment.
         comment: Option<String>,
+    },
+    /// Reserve a batch of unposted/pending expenses pasted from Bank of America,
+    /// Synchrony, or order emails in one confirmation (`status='expected'`).
+    CreateExpectedPlaceholders {
+        /// Non-empty list of validated pending expenses.
+        items: Vec<PendingPlaceholderItem>,
     },
     /// Record a large purchase financed from a buffer fund and repaid over N
     /// monthly installments (`SPEC §4.9` D7).
@@ -213,6 +237,21 @@ impl GeminiBudgetAssistant {
     }
 }
 
+/// One wire pending expense inside a `create_expected_placeholders` batch.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct WirePendingItem {
+    #[serde(default)]
+    pub(crate) date: Option<String>,
+    #[serde(default)]
+    pub(crate) amount: Option<String>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) category_id: Option<String>,
+    #[serde(default)]
+    pub(crate) comment: Option<String>,
+}
+
 /// Wire JSON shape emitted by Gemini for a single budget-assistant proposal.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct WireAssistantProposal {
@@ -241,6 +280,8 @@ pub(crate) struct WireAssistantProposal {
     pub(crate) real_transaction_id: Option<String>,
     #[serde(default)]
     pub(crate) question: Option<String>,
+    #[serde(default)]
+    pub(crate) items: Vec<WirePendingItem>,
 }
 
 #[must_use]
@@ -252,6 +293,7 @@ fn assistant_response_schema() -> serde_json::Value {
                 "type": "string",
                 "enum": [
                     "create_expected_placeholder",
+                    "create_expected_placeholders",
                     "record_large_purchase_spread",
                     "contribute_to_fund",
                     "create_savings_fund",
@@ -276,7 +318,22 @@ fn assistant_response_schema() -> serde_json::Value {
             "comment": { "type": "string" },
             "placeholder_id": { "type": "string" },
             "real_transaction_id": { "type": "string" },
-            "question": { "type": "string" }
+            "question": { "type": "string" },
+            "items": {
+                "type": "array",
+                "description": "List of pending expenses for create_expected_placeholders.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "date": { "type": "string", "description": "ISO YYYY-MM-DD date; use today if Pending/omitted." },
+                        "amount": { "type": "string", "description": "Positive decimal dollar amount string, e.g. \"29.30\". Never use the running balance column." },
+                        "description": { "type": "string", "description": "Clean merchant name (strip 'Expand transaction', 'Pending', 'Type Temporary Transactions')." },
+                        "category_id": { "type": "string", "description": "Exact category id from CATEGORIES (prefer LEARNED MERCHANT HISTORY match)." },
+                        "comment": { "type": "string" }
+                    },
+                    "required": ["amount", "description", "category_id"]
+                }
+            }
         },
         "required": ["action_type", "summary"]
     })
@@ -287,20 +344,24 @@ fn assistant_response_schema() -> serde_json::Value {
 pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> String {
     let mut out = String::new();
     out.push_str(
-        "You are a personal budget assistant. Convert the user's plain-English request \
-         or pasted order confirmation email into ONE structured proposal using ONLY exact IDs from the context below.\n\
+        "You are a personal budget assistant. Convert the user's plain-English request, \
+         pasted order confirmation email, or pasted bank pending-transactions table \
+         into ONE structured proposal using ONLY exact IDs from the context below.\n\
          Actions:\n\
-         - `create_expected_placeholder`: Reserve an upcoming planned expense OR an unposted/pending purchase (including pasted Amazon or store order confirmation emails, or requests to 'add as a pending payment'). Needs date, positive amount (the grand order total), concise merchant/item description, and category_id.\n\
+         - `create_expected_placeholder`: Reserve ONE upcoming planned expense or single pending purchase (needs date, positive amount, description, category_id).\n\
+         - `create_expected_placeholders`: Reserve MULTIPLE pending/unposted transactions at once (e.g. pasted Bank of America or Synchrony pending tables, or a list of pending purchases). Populate `items` with every pending transaction.\n\
          - `record_large_purchase_spread`: Record a large purchase financed from a buffer fund (is_buffer=true) and repaid over N months (2-24).\n\
          - `contribute_to_fund`: Front-load money into an existing savings/buffer fund from rolling Other (needs date, positive amount, fund_id).\n\
          - `create_savings_fund`: Create a new $0-balance savings fund (needs fund_name).\n\
          - `match_placeholder`: Link an open expected placeholder to a settled transaction (needs placeholder_id, real_transaction_id).\n\
-         - `clarify`: Use when required info (like amount or target fund) is missing or ambiguous.\n\
+         - `clarify`: Use ONLY when required info (like amount or target fund) is genuinely missing.\n\
          Rules:\n\
-         1. Format `amount` as an exact positive decimal string like \"3000.00\" (no $ sign).\n\
-         2. Format `date` as ISO YYYY-MM-DD using `today` below to resolve relative dates or when an email omits the order date.\n\
-         3. For pasted order emails, extract the Grand Total / Order Total (not individual line subtotals unless there is only one amount), pick the best-matching category (or the rollover Other bucket if unsure), and write a short clean description (e.g. \"Amazon order — USB-C hub\").\n\
-         4. Never invent IDs. If a requested savings fund does not exist yet, propose `create_savings_fund` or `clarify`.\n\n",
+         1. Format `amount` as an exact positive decimal string like \"29.30\" (no $ sign).\n\
+         2. Format `date` as ISO YYYY-MM-DD using `today` below whenever a row says \"Pending\" or omits the date.\n\
+         3. For pasted Bank of America / Synchrony pending tables: extract EVERY transaction into `create_expected_placeholders.items`. Use the transaction Amount column, NEVER the running Balance column. Clean up UI noise like 'Expand transaction', 'Pending', 'Type Temporary Transactions', or column headers.\n\
+         4. For pasted order emails, extract the Grand Total / Order Total (not individual line subtotals unless there is only one amount).\n\
+         5. HIGHEST PRIORITY for `category_id`: match against LEARNED MERCHANT HISTORY first, otherwise pick the best-matching category (or the rollover Other bucket if unsure). Never ask for clarification just because there are multiple pending transactions — extract all of them!\n\
+         6. Never invent IDs. If a requested savings fund does not exist yet, propose `create_savings_fund` or `clarify`.\n\n",
     );
 
     out.push_str(&format!("today: {}\n\n=== CATEGORIES ===\n", ctx.today));
@@ -313,6 +374,24 @@ pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> Str
             c.is_rollover,
             c.monthly_budget.as_decimal()
         ));
+    }
+
+    if !ctx.learned_examples.is_empty() {
+        out.push_str("\n=== LEARNED MERCHANT HISTORY (USER-CONFIRMED) ===\n");
+        for ex in &ctx.learned_examples {
+            let cat_str = ex
+                .category_name
+                .as_deref()
+                .map_or("(none)".to_owned(), clean_field);
+            let cat_id_str = ex.category_id.as_deref().unwrap_or("none");
+            out.push_str(&format!(
+                "- merchant=\"{}\" -> category=\"{}\" (id={}) treatment={}\n",
+                clean_field(&ex.description),
+                cat_str,
+                cat_id_str,
+                ex.treatment
+            ));
+        }
     }
 
     out.push_str("\n=== FUNDS ===\n");
@@ -422,6 +501,7 @@ pub(crate) fn validate_and_normalize_proposal(
         "create_expected_placeholder" => {
             normalize_placeholder(&wire, date, amount, &cat_by_id, ctx)
         }
+        "create_expected_placeholders" => normalize_placeholders(&wire, &cat_by_id, ctx),
         "record_large_purchase_spread" => normalize_spread(&wire, date, amount, &fund_by_id, ctx),
         "contribute_to_fund" => normalize_contribute(&wire, date, amount, &fund_by_id),
         "create_savings_fund" => normalize_create_fund(&wire),
@@ -476,6 +556,92 @@ fn normalize_placeholder(
             category_id: cat.id.clone(),
             comment: non_empty_opt(wire.comment.as_deref()),
         },
+    }
+}
+
+/// Maximum pending items allowed in a single batch paste confirmation.
+const MAX_BATCH_PENDING_ITEMS: usize = 50;
+
+fn normalize_placeholders(
+    wire: &WireAssistantProposal,
+    cat_by_id: &HashMap<&str, &TriagePromptCategory>,
+    ctx: &AssistantContext,
+) -> AssistantProposal {
+    let fallback_cat = ctx
+        .categories
+        .iter()
+        .find(|c| c.is_rollover)
+        .or_else(|| ctx.categories.first());
+    let Some(fallback) = fallback_cat else {
+        return clarify("No budget categories exist yet — set up a budget first.".to_owned());
+    };
+
+    let mut items = Vec::new();
+    let mut total = Money::ZERO;
+    for raw in wire.items.iter().take(MAX_BATCH_PENDING_ITEMS) {
+        let Some(amount) = raw.amount.as_deref().and_then(parse_positive_money) else {
+            continue;
+        };
+        let description = non_empty_opt(raw.description.as_deref())
+            .unwrap_or_else(|| "Pending expense".to_owned());
+        let date = raw
+            .date
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .unwrap_or(ctx.today);
+        let cat = raw
+            .category_id
+            .as_deref()
+            .map(str::trim)
+            .and_then(|id| cat_by_id.get(id).copied())
+            .unwrap_or(fallback);
+        total += amount;
+        items.push(PendingPlaceholderItem {
+            date,
+            amount,
+            description,
+            category_id: cat.id.clone(),
+            comment: non_empty_opt(raw.comment.as_deref()),
+        });
+    }
+
+    if items.is_empty() {
+        return clarify(
+            "Could not extract any pending transactions with positive dollar amounts.".to_owned(),
+        );
+    }
+    if items.len() == 1 {
+        let single = items.remove(0);
+        let cat_name = cat_by_id
+            .get(single.category_id.as_str())
+            .map_or(fallback.name.as_str(), |c| c.name.as_str());
+        let summary = format!(
+            "Add pending expense '${}' for '{}' in {} on {}",
+            single.amount.as_decimal(),
+            single.description,
+            cat_name,
+            single.date
+        );
+        return AssistantProposal {
+            summary,
+            action: AssistantAction::CreateExpectedPlaceholder {
+                date: single.date,
+                amount: single.amount,
+                description: single.description,
+                category_id: single.category_id,
+                comment: single.comment,
+            },
+        };
+    }
+
+    let summary = format!(
+        "Add {} pending transactions totaling '${}'",
+        items.len(),
+        total.as_decimal()
+    );
+    AssistantProposal {
+        summary,
+        action: AssistantAction::CreateExpectedPlaceholders { items },
     }
 }
 
@@ -638,6 +804,7 @@ fn empty_wire(action_type: &str) -> WireAssistantProposal {
         placeholder_id: None,
         real_transaction_id: None,
         question: None,
+        items: Vec::new(),
     }
 }
 
@@ -893,6 +1060,7 @@ mod tests {
                 description: "SWEETWATER DIGITAL PIANO".to_owned(),
                 category_name: None,
             }],
+            learned_examples: Vec::new(),
         }
     }
 
@@ -986,6 +1154,7 @@ mod tests {
                 placeholder_id: None,
                 real_transaction_id: None,
                 question: None,
+                items: Vec::new(),
             },
             &ctx,
         );
@@ -1017,6 +1186,7 @@ mod tests {
                 placeholder_id: None,
                 real_transaction_id: None,
                 question: None,
+                items: Vec::new(),
             },
             &ctx,
         );
@@ -1057,5 +1227,39 @@ mod tests {
             "expected CreateExpectedPlaceholder for $48.20 Order Total, got {:?}",
             proposal.action
         );
+    }
+
+    #[test]
+    fn batch_pending_placeholders_normalize_multiple_items_and_fallback_unknown_category() {
+        let ctx = sample_ctx();
+        let mut wire = empty_wire("create_expected_placeholders");
+        wire.items = vec![
+            WirePendingItem {
+                date: Some("2026-12-05".to_owned()),
+                amount: Some("29.24".to_owned()),
+                description: Some("SHOPRITE".to_owned()),
+                category_id: Some("cat-groceries".to_owned()),
+                comment: None,
+            },
+            WirePendingItem {
+                date: None, // defaults to today
+                amount: Some("16.65".to_owned()),
+                description: Some("AMAZON MARKETPLACE".to_owned()),
+                category_id: Some("cat-hallucinated".to_owned()), // falls back to Other
+                comment: None,
+            },
+        ];
+        let proposal = validate_and_normalize_proposal(wire, &ctx);
+        assert!(proposal.summary.contains("2 pending transactions"));
+        assert!(proposal.summary.contains("45.89"));
+        match proposal.action {
+            AssistantAction::CreateExpectedPlaceholders { items } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].category_id, "cat-groceries");
+                assert_eq!(items[1].category_id, "cat-other");
+                assert_eq!(items[1].date, ctx.today);
+            }
+            other => panic!("expected CreateExpectedPlaceholders, got {other:?}"),
+        }
     }
 }

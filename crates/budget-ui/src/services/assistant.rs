@@ -15,6 +15,24 @@ use serde::{Deserialize, Serialize};
 
 use budget_domain::Money;
 
+/// One pending/expected expense item inside a batch assistant proposal
+/// (`ARCH-API-DTOS-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPlaceholderItemDto {
+    /// ISO `YYYY-MM-DD` date.
+    pub date: String,
+    /// Positive exact amount (`Money`).
+    pub amount: Money,
+    /// Scrubbed merchant/item description.
+    pub description: String,
+    /// Category id (UUID string).
+    pub category_id: String,
+    /// Display name of the category for human review.
+    pub category_name: String,
+    /// Optional free-text comment.
+    pub comment: Option<String>,
+}
+
 /// One validated budget action proposed by the assistant (WASM-clean wire DTO).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BudgetActionDto {
@@ -32,6 +50,12 @@ pub enum BudgetActionDto {
         category_name: String,
         /// Optional free-text comment.
         comment: Option<String>,
+    },
+    /// Reserve a batch of pending/unposted expenses (e.g., pasted from Bank of
+    /// America or Synchrony web tables) as `status='expected'` in one click.
+    CreateExpectedPlaceholders {
+        /// Validated pending expenses to add.
+        items: Vec<PendingPlaceholderItemDto>,
     },
     /// Record a large purchase financed from a buffer fund and repaid over N
     /// monthly installments (`SPEC §4.9` D7).
@@ -262,6 +286,13 @@ async fn load_assistant_context(
         (Vec::new(), Vec::new())
     };
 
+    let learned_examples = crate::services::triage::collect_learned_merchant_examples(
+        user_id,
+        &categories,
+        month_view,
+    )
+    .await;
+
     Ok(AssistantContext {
         today,
         categories: categories
@@ -285,6 +316,7 @@ async fn load_assistant_context(
             .collect(),
         open_placeholders,
         recent_settled,
+        learned_examples,
     })
 }
 
@@ -415,6 +447,27 @@ fn proposal_to_dto(
                 comment,
             }
         }
+        AssistantAction::CreateExpectedPlaceholders { items } => {
+            let dto_items = items
+                .into_iter()
+                .map(|item| {
+                    let category_name = ctx
+                        .categories
+                        .iter()
+                        .find(|c| c.id == item.category_id)
+                        .map_or_else(|| "Category".to_owned(), |c| c.name.clone());
+                    PendingPlaceholderItemDto {
+                        date: item.date.to_string(),
+                        amount: item.amount,
+                        description: item.description,
+                        category_id: item.category_id,
+                        category_name,
+                        comment: item.comment,
+                    }
+                })
+                .collect();
+            BudgetActionDto::CreateExpectedPlaceholders { items: dto_items }
+        }
         AssistantAction::RecordLargePurchaseSpread {
             date,
             amount,
@@ -518,6 +571,9 @@ async fn execute_confirmed_action(
                 month_view,
             )
             .await
+        }
+        BudgetActionDto::CreateExpectedPlaceholders { items } => {
+            exec_create_placeholders(user_id, tracking_start_date, items, now, month_view).await
         }
         BudgetActionDto::RecordLargePurchaseSpread {
             date,
@@ -655,11 +711,188 @@ async fn exec_create_placeholder(
         .await
         .map_err(|e| internal_error(&e.to_string()))?;
 
-    Ok(format!(
-        "Added expected placeholder '{desc}' (-${}) in {} on {parsed_date}.",
-        amount.as_decimal(),
-        cat.name
-    ))
+    let eff_date = budget_domain::effective_pending_month_date(parsed_date);
+    if eff_date != parsed_date {
+        use chrono::Datelike;
+        Ok(format!(
+            "Added pending expense '{desc}' (-${}) in {} dated {parsed_date} — carried into {:04}-{:02} Pending because {parsed_date} is on/after the last business day of the month.",
+            amount.as_decimal(),
+            cat.name,
+            eff_date.year(),
+            eff_date.month()
+        ))
+    } else {
+        Ok(format!(
+            "Added pending expense '{desc}' (-${}) in {} on {parsed_date}.",
+            amount.as_decimal(),
+            cat.name
+        ))
+    }
+}
+
+/// Consume one pre-existing open-placeholder slot if present.
+///
+/// Only counts populated from already-persisted DB `expected` rows are decremented
+/// (never incremented for items newly created in the same batch), so two genuinely
+/// distinct same-amount/same-merchant charges in one paste are BOTH preserved while
+/// re-pasting the same bank table later skips already-open rows.
+#[cfg(feature = "server")]
+fn consume_existing_pending_dup(
+    existing_counts: &mut std::collections::HashMap<
+        (budget_domain::ids::MonthId, Money, String),
+        usize,
+    >,
+    key: &(budget_domain::ids::MonthId, Money, String),
+) -> bool {
+    if let Some(count) = existing_counts.get_mut(key)
+        && *count > 0
+    {
+        *count -= 1;
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "server")]
+async fn exec_create_placeholders(
+    user_id: budget_domain::ids::UserId,
+    tracking_start_date: chrono::NaiveDate,
+    items: Vec<PendingPlaceholderItemDto>,
+    now: chrono::DateTime<chrono::Utc>,
+    month_view: &crate::server_state::MonthViewState,
+) -> Result<String, dioxus::prelude::ServerFnError> {
+    use std::collections::{HashMap, HashSet};
+
+    use budget_domain::enums::{TransactionSource, TransactionStatus};
+    use budget_domain::ids::{BudgetId, CategoryId, MonthId, TransactionId};
+    use budget_domain::transaction::Transaction;
+    use budget_infrastructure::normalize_merchant_key;
+
+    if items.is_empty() {
+        return Err(bad_request("no pending transactions to add"));
+    }
+    if items.len() > 50 {
+        return Err(bad_request("at most 50 pending transactions per batch"));
+    }
+
+    // Phase 1: pre-validate every item and cache per-month open placeholders &
+    // per-budget categories BEFORE writing any row (no N+1, no partial batch writes).
+    let mut existing_counts: HashMap<(MonthId, Money, String), usize> = HashMap::new();
+    let mut loaded_months: HashSet<MonthId> = HashSet::new();
+    let mut budget_categories: HashMap<BudgetId, HashSet<CategoryId>> = HashMap::new();
+    let mut to_save: Vec<Transaction> = Vec::with_capacity(items.len());
+    let mut skipped_dups: usize = 0;
+    let mut deferred_next_month: usize = 0;
+
+    for item in items {
+        let amount = validate_positive_cents(item.amount, "placeholder amount")?;
+        let parsed_date = parse_iso_date(&item.date)?;
+        let cat_id = CategoryId::new(parse_uuid(&item.category_id, "category_id")?);
+        let month =
+            resolve_open_month_for_write(user_id, parsed_date, tracking_start_date, month_view)
+                .await?;
+
+        if loaded_months.insert(month.id) {
+            let existing = month_view
+                .transactions
+                .list_for_month(month.id)
+                .await
+                .map_err(|e| internal_error(&e.to_string()))?;
+            for t in existing {
+                if t.status == TransactionStatus::Expected && !t.is_matched_placeholder() {
+                    let key = (month.id, t.amount, normalize_merchant_key(&t.description));
+                    *existing_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            budget_categories.entry(month.budget_id)
+        {
+            let cats = month_view
+                .budgets
+                .list_categories(month.budget_id)
+                .await
+                .map_err(|e| internal_error(&e.to_string()))?;
+            entry.insert(cats.into_iter().map(|c| c.id).collect());
+        }
+        let valid_cat = budget_categories
+            .get(&month.budget_id)
+            .is_some_and(|set| set.contains(&cat_id));
+        if !valid_cat {
+            return Err(bad_request(
+                "category does not belong to your active budget",
+            ));
+        }
+
+        let desc = budget_app_services::strip_sensitive_account_info(item.description.trim());
+        if desc.is_empty() {
+            continue;
+        }
+        let dedup_key = (month.id, -amount, normalize_merchant_key(&desc));
+        if consume_existing_pending_dup(&mut existing_counts, &dedup_key) {
+            skipped_dups += 1;
+            continue;
+        }
+
+        let clean_comment = item
+            .comment
+            .map(|c| {
+                budget_app_services::strip_sensitive_account_info(c.trim())
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            })
+            .filter(|c| !c.is_empty());
+
+        if budget_domain::effective_pending_month_date(parsed_date) != parsed_date {
+            deferred_next_month += 1;
+        }
+        to_save.push(Transaction {
+            id: TransactionId::generate(),
+            user_id,
+            month_id: month.id,
+            category_id: Some(cat_id),
+            account_id: None,
+            date: parsed_date,
+            amount: -amount,
+            description: desc,
+            source: TransactionSource::Manual,
+            plaid_transaction_id: None,
+            status: TransactionStatus::Expected,
+            income_kind: None,
+            is_rollover: false,
+            is_fund_draw: false,
+            matched_transaction_id: None,
+            comment: clean_comment,
+            is_transfer: false,
+            plaid_category: None,
+            created_at: now,
+            updated_at: now,
+        });
+    }
+
+    // Phase 2: persist the fully-validated batch.
+    let added = to_save.len();
+    for txn in &to_save {
+        month_view
+            .transactions
+            .save(txn, None)
+            .await
+            .map_err(|e| internal_error(&e.to_string()))?;
+    }
+
+    let mut msg = format!("Added {added} pending transaction(s)");
+    if skipped_dups > 0 {
+        msg.push_str(&format!(" ({skipped_dups} already pending skipped)"));
+    }
+    if deferred_next_month > 0 {
+        msg.push_str(&format!(
+            "; {deferred_next_month} carried into next month's Pending (last business day rule)"
+        ));
+    }
+    msg.push('.');
+    Ok(msg)
 }
 
 #[cfg(feature = "server")]
@@ -1209,5 +1442,29 @@ mod tests {
         );
         let over_limit = "a".repeat(MAX_ASSISTANT_INSTRUCTION_CHARS + 1);
         assert!(validate_assistant_instruction(&over_limit).is_err());
+    }
+
+    #[test]
+    fn consume_existing_pending_dup_preserves_same_batch_duplicate_amounts() {
+        use std::collections::HashMap;
+
+        let month_id = MonthId::generate();
+        let key = (
+            month_id,
+            Money::from_minor(-1_500),
+            "amazon marketplace".to_owned(),
+        );
+
+        // Fresh paste of two distinct $15.00 Amazon orders when DB has 0 open rows:
+        // BOTH must pass through (neither is dropped).
+        let mut counts = HashMap::new();
+        assert!(!consume_existing_pending_dup(&mut counts, &key));
+        assert!(!consume_existing_pending_dup(&mut counts, &key));
+
+        // Next day: DB already has 1 open $15.00 Amazon row, user pastes 2:
+        // first matches existing (skipped), second is kept!
+        counts.insert(key.clone(), 1);
+        assert!(consume_existing_pending_dup(&mut counts, &key));
+        assert!(!consume_existing_pending_dup(&mut counts, &key));
     }
 }

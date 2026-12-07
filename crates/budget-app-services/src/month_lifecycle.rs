@@ -451,7 +451,15 @@ impl MonthLifecycleService {
         let expected_income = self
             .income
             .expected_income(month.user_id, month.year, month.month);
-        let expense_remaining = expense_remaining_sum(&txns, &fund_ids, &buffer_financed_txn_ids);
+        // Exclude open unposted `expected` rows initiated on or after the last
+        // business day of `month`: they belong to the next month's Pending row
+        // and must not reduce this month's closing rollover.
+        let in_month_txns: Vec<Transaction> = txns
+            .into_iter()
+            .filter(|t| !is_pending_deferred_past_month(t, month.year, month.month))
+            .collect();
+        let expense_remaining =
+            expense_remaining_sum(&in_month_txns, &fund_ids, &buffer_financed_txn_ids);
 
         Ok(net_leftover(
             actual_income,
@@ -459,6 +467,19 @@ impl MonthLifecycleService {
             expense_remaining,
         ))
     }
+}
+
+/// Returns `true` when an unmatched `expected` transaction was initiated on or
+/// after the last US bank business day of `(year, month)` so its effective
+/// pending month is the following month.
+#[must_use]
+fn is_pending_deferred_past_month(t: &Transaction, year: i32, month: i32) -> bool {
+    if t.status != TransactionStatus::Expected || t.is_matched_placeholder() {
+        return false;
+    }
+    let eff = budget_domain::effective_pending_month_date(t.date);
+    let eff_ym = (eff.year(), i32::try_from(eff.month()).unwrap_or(1));
+    eff_ym > (year, month)
 }
 
 /// Post a month's rollover transaction iff it is not already present

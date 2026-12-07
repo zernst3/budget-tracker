@@ -282,6 +282,58 @@ pub fn envelope_category_spent(category: &Category, counting_sum: Option<Money>)
     fixed_category_spent(settlement, placeholder, counting_sum.unwrap_or(Money::ZERO))
 }
 
+/// The last US bank business day (Mon–Fri, excluding Friday Dec 31 when Jan 1
+/// is a Saturday / observed New Year's Day bank holiday) of `(year, month)`.
+///
+/// Used to route pending/unposted charges initiated on or after the last
+/// business day of a month into the **next** month, since banks will not settle
+/// them before the month rolls over.
+#[must_use]
+pub fn last_business_day_of_month(year: i32, month: u32) -> chrono::NaiveDate {
+    use chrono::{Datelike, NaiveDate, Weekday};
+
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first_of_next = NaiveDate::from_ymd_opt(next_y, next_m, 1).unwrap_or(NaiveDate::MIN);
+    let mut day = first_of_next.pred_opt().unwrap_or(first_of_next);
+
+    while matches!(day.weekday(), Weekday::Sat | Weekday::Sun)
+        || (day.month() == 12 && day.day() == 31 && day.weekday() == Weekday::Fri)
+    {
+        day = day.pred_opt().unwrap_or(day);
+    }
+    day
+}
+
+/// Resolve the target budget-month date for a newly created pending (`expected`)
+/// charge given the date it started pending.
+///
+/// If `pending_start_date` is on or after [`last_business_day_of_month`] for
+/// its calendar month (e.g. Friday Jan 29 when Jan 31 is Sunday, or Saturday
+/// Jan 30 / Sunday Jan 31), returns the **1st of the following month** so the
+/// pending charge lands in next month's `Pending` row instead of the closing
+/// month. Otherwise returns `pending_start_date` unchanged.
+#[must_use]
+pub fn effective_pending_month_date(pending_start_date: chrono::NaiveDate) -> chrono::NaiveDate {
+    use chrono::{Datelike, NaiveDate};
+
+    let last_bday =
+        last_business_day_of_month(pending_start_date.year(), pending_start_date.month());
+    if pending_start_date >= last_bday {
+        let (next_y, next_m) = if pending_start_date.month() == 12 {
+            (pending_start_date.year() + 1, 1)
+        } else {
+            (pending_start_date.year(), pending_start_date.month() + 1)
+        };
+        NaiveDate::from_ymd_opt(next_y, next_m, 1).unwrap_or(pending_start_date)
+    } else {
+        pending_start_date
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,5 +838,36 @@ mod tests {
             envelope_category_spent(&cat, Some(other_balance)),
             other_balance
         );
+    }
+
+    #[test]
+    fn last_business_day_and_pending_next_month_rollover() {
+        use chrono::NaiveDate;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap_or_default();
+
+        // Jan 2027 ends Sunday Jan 31 -> last business day is Friday Jan 29.
+        assert_eq!(last_business_day_of_month(2027, 1), d(2027, 1, 29));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 28)), d(2027, 1, 28));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 29)), d(2027, 2, 1));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 30)), d(2027, 2, 1));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 31)), d(2027, 2, 1));
+
+        // Dec 2026 ends Thursday Dec 31 -> Dec 31 rolls into Jan 2027; Dec 30 stays in Dec.
+        assert_eq!(last_business_day_of_month(2026, 12), d(2026, 12, 31));
+        assert_eq!(
+            effective_pending_month_date(d(2026, 12, 30)),
+            d(2026, 12, 30)
+        );
+        assert_eq!(effective_pending_month_date(d(2026, 12, 31)), d(2027, 1, 1));
+
+        // Dec 2027: Fri Dec 31 is observed New Year's Day (Jan 1 2028 is Sat),
+        // so Thu Dec 30 is the last business day.
+        assert_eq!(last_business_day_of_month(2027, 12), d(2027, 12, 30));
+        assert_eq!(effective_pending_month_date(d(2027, 12, 30)), d(2028, 1, 1));
+
+        // Leap year Feb 2028 ends Tue Feb 29.
+        assert_eq!(last_business_day_of_month(2028, 2), d(2028, 2, 29));
+        assert_eq!(effective_pending_month_date(d(2028, 2, 28)), d(2028, 2, 28));
+        assert_eq!(effective_pending_month_date(d(2028, 2, 29)), d(2028, 3, 1));
     }
 }

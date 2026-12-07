@@ -27,7 +27,7 @@ pub(crate) mod wire;
 
 pub use assistant::{
     AssistantAction, AssistantContext, AssistantProposal, AssistantTxnRef, GeminiBudgetAssistant,
-    propose_budget_action_heuristic,
+    PendingPlaceholderItem, propose_budget_action_heuristic,
 };
 pub use gemini::{GEMINI_API_KEY_SECRET, GeminiAdvisor};
 pub use mock::{MOCK_MODEL_ID, MockInvestmentAdvisor, MockMode};
@@ -36,6 +36,7 @@ pub use trade_intake::{
     parse_gemini_trade_response, parse_trade_confirmation_heuristic,
 };
 pub use triage::{
-    GeminiTriageSuggester, SuggestedTreatment, TriagePromptCategory, TriagePromptFund,
-    TriagePromptRow, TriageSuggestion, suggest_triage_heuristic,
+    GeminiTriageSuggester, SuggestedTreatment, TriageLearnedExample, TriagePromptCategory,
+    TriagePromptFund, TriagePromptRow, TriageSuggestion, normalize_merchant_key,
+    suggest_triage_heuristic, suggest_triage_heuristic_with_history,
 };

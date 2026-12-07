@@ -192,11 +192,16 @@ pub struct EnvelopeCategoryDto {
     pub name: String,
     /// Budgeted amount (positive).
     pub budgeted: Money,
-    /// Spent this month (signed; negative = outflow), per
+    /// Actual closed (`settled`) spend this month (signed; negative = outflow).
+    /// Excludes unsettled fixed placeholders and open `expected`/`pending` rows.
+    pub actual_spent: Money,
+    /// `budgeted + actual_spent` (closed-only remaining).
+    pub actual_remaining: Money,
+    /// Committed spend this month (signed; negative = outflow), per
     /// `BUDGET-NO-DOUBLE-CHARGE-1` (settled ? sum : placeholder for fixed
-    /// categories; raw sum for discretionary; balance for the rollover bucket).
+    /// categories; settled + open expected for discretionary/Other).
     pub spent: Money,
-    /// `budgeted + spent` (signed; positive = under budget / remaining).
+    /// `budgeted + spent` — committed remaining (signed; positive = under budget).
     pub remaining: Money,
     /// `true` for the rollover ("Other") bucket category.
     pub is_rollover: bool,
@@ -251,42 +256,79 @@ pub async fn get_month_ledger(
         .await
         .map_err(|e| internal_error(&e))?
     else {
+        // Even before a future month opens on the 1st, surface any pending rows
+        // deferred from the prior month's last business day.
+        let prior_txns = load_prior_month_txns(&state, user.id(), year, month).await?;
+        let deferred = apply_pending_month_boundary(Vec::new(), prior_txns, year, month);
+        if deferred.is_empty() {
+            return Ok(MonthLedgerDto {
+                year,
+                month,
+                month_exists: false,
+                days: vec![],
+                month_total_expense: Money::ZERO,
+            });
+        }
+        let active_budget = state
+            .budgets
+            .find_current(user.id())
+            .await
+            .map_err(|e| internal_error(&e))?;
+        let name_by_id: HashMap<CategoryId, String> = match active_budget {
+            Some(b) => state
+                .budgets
+                .list_categories(b.id)
+                .await
+                .map_err(|e| internal_error(&e))?
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .collect(),
+            None => HashMap::new(),
+        };
+        let buffer_financed = state
+            .funds
+            .list_buffer_financed_transaction_ids(user.id())
+            .await
+            .map_err(|e| internal_error(&e))?;
+        let (days, month_total) =
+            build_days_with_pending(&deferred, &name_by_id, &buffer_financed, true);
         return Ok(MonthLedgerDto {
             year,
             month,
-            month_exists: false,
-            days: vec![],
-            month_total_expense: Money::ZERO,
+            month_exists: true,
+            days,
+            month_total_expense: month_total,
         });
     };
 
-    // Category-name lookup for the child-table grouping headers. Scoped to the
-    // month's budget version (the version the month references, SPEC §4.1).
-    let categories = state
-        .budgets
-        .list_categories(db_month.budget_id)
-        .await
-        .map_err(|e| internal_error(&e))?;
+    // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+    let (categories, raw_txns, prior_txns, buffer_financed) = tokio::try_join!(
+        async {
+            state
+                .budgets
+                .list_categories(db_month.budget_id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        async {
+            state
+                .transactions
+                .list_for_month(db_month.id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        load_prior_month_txns(&state, user.id(), year, month),
+        async {
+            state
+                .funds
+                .list_buffer_financed_transaction_ids(user.id())
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+    )?;
     let name_by_id: HashMap<CategoryId, String> =
         categories.iter().map(|c| (c.id, c.name.clone())).collect();
-
-    // Every transaction in the month (all statuses); the day-grouping core
-    // applies the inclusion predicate per row for the day-total decision.
-    let txns = state
-        .transactions
-        .list_for_month(db_month.id)
-        .await
-        .map_err(|e| internal_error(&e))?;
-
-    // The buffer-financed full-price tracking rows (SPEC §4.9 D7): post for
-    // TRACKING only and must NOT inflate the day/month expense totals (the budget
-    // effect is the installments). Same exclusion set the close-path netting uses,
-    // so the ledger totals match `counts_in_month_expense_remaining`.
-    let buffer_financed = state
-        .funds
-        .list_buffer_financed_transaction_ids(user.id())
-        .await
-        .map_err(|e| internal_error(&e))?;
+    let txns = apply_pending_month_boundary(raw_txns, prior_txns, year, month);
 
     let is_open = db_month.status == budget_domain::MonthStatus::Open;
     let (days, month_total) =
@@ -299,6 +341,78 @@ pub async fn get_month_ledger(
         days,
         month_total_expense: month_total,
     })
+}
+
+/// Immediately preceding `(year, month)`.
+#[cfg(feature = "server")]
+fn prev_year_month(year: i32, month: i32) -> (i32, i32) {
+    if month <= 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    }
+}
+
+/// Load transactions from the immediately preceding month (if it exists) so
+/// pending items initiated on/after its last business day can surface here.
+#[cfg(feature = "server")]
+async fn load_prior_month_txns(
+    state: &crate::server_state::MonthViewState,
+    user_id: budget_domain::ids::UserId,
+    year: i32,
+    month: i32,
+) -> Result<Vec<budget_domain::Transaction>, dioxus::prelude::ServerFnError> {
+    let (py, pm) = prev_year_month(year, month);
+    let Some(prior) = state
+        .months
+        .find_by_year_month(user_id, py, pm)
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Ok(Vec::new());
+    };
+    state
+        .transactions
+        .list_for_month(prior.id)
+        .await
+        .map_err(|e| internal_error(&e))
+}
+
+/// Enforce the last-business-day pending rollover rule for `(year, month)`:
+/// - Open unposted rows (`Pending`, or unmatched `Expected`) in `current_txns`
+///   whose `effective_pending_month_date(t.date)` is strictly after `(year, month)`
+///   are deferred OUT of this month.
+/// - Open unposted rows in `prior_txns` whose `effective_pending_month_date(t.date)`
+///   equals `(year, month)` are pulled INTO this month.
+#[cfg(feature = "server")]
+fn apply_pending_month_boundary(
+    current_txns: Vec<budget_domain::Transaction>,
+    prior_txns: Vec<budget_domain::Transaction>,
+    year: i32,
+    month: i32,
+) -> Vec<budget_domain::Transaction> {
+    use budget_domain::{TransactionStatus, effective_pending_month_date};
+    use chrono::Datelike;
+
+    let is_open_pending = |t: &budget_domain::Transaction| {
+        t.status == TransactionStatus::Pending
+            || (t.status == TransactionStatus::Expected && !t.is_matched_placeholder())
+    };
+    let eff_ym = |t: &budget_domain::Transaction| {
+        let eff = effective_pending_month_date(t.date);
+        (eff.year(), i32::try_from(eff.month()).unwrap_or(1))
+    };
+
+    let mut out: Vec<budget_domain::Transaction> = current_txns
+        .into_iter()
+        .filter(|t| !is_open_pending(t) || eff_ym(t) <= (year, month))
+        .collect();
+    for t in prior_txns {
+        if is_open_pending(&t) && eff_ym(&t) == (year, month) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 /// Pure day-grouping core (`SPEC §7`): group the month's transactions by
@@ -402,14 +516,6 @@ fn build_days_core(
 
     let mut days: Vec<DayLedgerDto> = Vec::with_capacity(by_day.len() + 1);
     let mut month_total = Money::ZERO;
-    if separate_pending && (is_open || !pending_rows.is_empty()) {
-        month_total += pending_total;
-        days.push(DayLedgerDto {
-            date: "Pending".to_owned(),
-            total_expense: pending_total,
-            transactions: pending_rows,
-        });
-    }
     for (date, transactions) in by_day {
         let total = day_total.get(&date).copied().unwrap_or(Money::ZERO);
         month_total += total;
@@ -417,6 +523,16 @@ fn build_days_core(
             date: date.to_string(),
             total_expense: total,
             transactions,
+        });
+    }
+    // Place the dedicated `"Pending"` row at the bottom of the Date column so
+    // closed calendar dates read chronologically top-to-bottom.
+    if separate_pending && (is_open || !pending_rows.is_empty()) {
+        month_total += pending_total;
+        days.push(DayLedgerDto {
+            date: "Pending".to_owned(),
+            total_expense: pending_total,
+            transactions: pending_rows,
         });
     }
 
@@ -450,10 +566,8 @@ pub async fn get_envelope_summary(
     year: i32,
     month: i32,
 ) -> Result<EnvelopeSummaryDto, dioxus::prelude::ServerFnError> {
-    use std::collections::HashMap;
-
     use budget_app_services::IncomeExpectation;
-    use budget_domain::{CategoryId, MonthStatus};
+    use budget_domain::MonthStatus;
 
     use crate::server_state::{MonthViewState, SettingsState};
     use crate::services::gate::require_authed_user;
@@ -468,67 +582,101 @@ pub async fn get_envelope_summary(
         None => Money::ZERO,
     };
 
-    let Some(db_month) = state
+    let (categories, month_txns, buffer_financed_ids, is_open) = match state
         .months
         .find_by_year_month(user.id(), year, month)
         .await
         .map_err(|e| internal_error(&e))?
-    else {
-        return Ok(EnvelopeSummaryDto {
-            year,
-            month,
-            month_exists: false,
-            is_open: false,
-            categories: vec![],
-            rolling_other: Money::ZERO,
-            expected_income,
-            budgeted_income_actual: Money::ZERO,
-            new_income_actual: Money::ZERO,
-            effective_income: expected_income,
-            actual_spent: Money::ZERO,
-            actual_remaining: expected_income,
-            pending_expenses: Money::ZERO,
-            month_expenses: Money::ZERO,
-            income_minus_expenses: expected_income,
-        });
+    {
+        Some(db_month) => {
+            // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+            let (categories, raw_month_txns, prior_txns, buffer_financed_ids) = tokio::try_join!(
+                async {
+                    state
+                        .budgets
+                        .list_categories(db_month.budget_id)
+                        .await
+                        .map_err(|e| internal_error(&e))
+                },
+                async {
+                    state
+                        .transactions
+                        .list_for_month(db_month.id)
+                        .await
+                        .map_err(|e| internal_error(&e))
+                },
+                load_prior_month_txns(&state, user.id(), year, month),
+                async {
+                    state
+                        .funds
+                        .list_buffer_financed_transaction_ids(user.id())
+                        .await
+                        .map_err(|e| internal_error(&e))
+                },
+            )?;
+            let month_txns = apply_pending_month_boundary(raw_month_txns, prior_txns, year, month);
+            (
+                categories,
+                month_txns,
+                buffer_financed_ids,
+                db_month.status == MonthStatus::Open,
+            )
+        }
+        None => {
+            // Even before the next month row is initialized on the 1st, pending
+            // charges initiated on/after the prior month's last business day
+            // surface here (read-only; never eager-creates a future `months` row).
+            let prior_txns = load_prior_month_txns(&state, user.id(), year, month).await?;
+            let deferred = apply_pending_month_boundary(Vec::new(), prior_txns, year, month);
+            if deferred.is_empty() {
+                return Ok(EnvelopeSummaryDto {
+                    year,
+                    month,
+                    month_exists: false,
+                    is_open: false,
+                    categories: vec![],
+                    rolling_other: Money::ZERO,
+                    expected_income,
+                    budgeted_income_actual: Money::ZERO,
+                    new_income_actual: Money::ZERO,
+                    effective_income: expected_income,
+                    actual_spent: Money::ZERO,
+                    actual_remaining: expected_income,
+                    pending_expenses: Money::ZERO,
+                    month_expenses: Money::ZERO,
+                    income_minus_expenses: expected_income,
+                });
+            }
+            let (current_budget, buffer_financed_ids) = tokio::try_join!(
+                async {
+                    state
+                        .budgets
+                        .find_current(user.id())
+                        .await
+                        .map_err(|e| internal_error(&e))
+                },
+                async {
+                    state
+                        .funds
+                        .list_buffer_financed_transaction_ids(user.id())
+                        .await
+                        .map_err(|e| internal_error(&e))
+                },
+            )?;
+            let categories = match current_budget {
+                Some(b) => state
+                    .budgets
+                    .list_categories(b.id)
+                    .await
+                    .map_err(|e| internal_error(&e))?,
+                None => Vec::new(),
+            };
+            (categories, deferred, buffer_financed_ids, true)
+        }
     };
 
-    // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
-    let (categories, spent_rows, month_txns, buffer_financed_ids) = tokio::try_join!(
-        async {
-            state
-                .budgets
-                .list_categories(db_month.budget_id)
-                .await
-                .map_err(|e| internal_error(&e))
-        },
-        async {
-            state
-                .transactions
-                .category_spent_for_month(db_month.id)
-                .await
-                .map_err(|e| internal_error(&e))
-        },
-        async {
-            state
-                .transactions
-                .list_for_month(db_month.id)
-                .await
-                .map_err(|e| internal_error(&e))
-        },
-        async {
-            state
-                .funds
-                .list_buffer_financed_transaction_ids(user.id())
-                .await
-                .map_err(|e| internal_error(&e))
-        },
-    )?;
-
-    let spent_map: HashMap<CategoryId, Money> = spent_rows
-        .into_iter()
-        .map(|cs| (cs.category_id, cs.spent))
-        .collect();
+    let (spent_map, actual_spent_map) =
+        build_category_spent_maps(&month_txns, &buffer_financed_ids);
 
     // Respect soft-delete `effective_until`: categories retired in a prior month
     // drop out of subsequent months unless they already carry non-zero spend in
@@ -541,8 +689,8 @@ pub async fn get_envelope_summary(
         })
         .collect();
 
-    let is_open = db_month.status == MonthStatus::Open;
-    let (rows, rolling_other) = build_envelope_rows(&active_categories, &spent_map);
+    let (rows, rolling_other) =
+        build_envelope_rows(&active_categories, &spent_map, &actual_spent_map);
     let flow = compute_month_income_and_expenses(
         &month_txns,
         &buffer_financed_ids,
@@ -671,18 +819,48 @@ fn compute_month_income_and_expenses(
     }
 }
 
+/// Compute per-category committed (`settled + open expected`) and actual-only
+/// (`settled`) maps from boundary-filtered transactions in one pass using the
+/// shared `counts_in_month_expense_remaining` predicate (`BUDGET-NO-DOUBLE-CHARGE-1`).
+#[cfg(feature = "server")]
+fn build_category_spent_maps(
+    transactions: &[budget_domain::Transaction],
+    buffer_financed_ids: &[budget_domain::TransactionId],
+) -> (
+    std::collections::HashMap<budget_domain::CategoryId, Money>,
+    std::collections::HashMap<budget_domain::CategoryId, Money>,
+) {
+    use std::collections::HashMap;
+
+    use budget_domain::{TransactionStatus, counts_in_month_expense_remaining};
+
+    let mut committed: HashMap<budget_domain::CategoryId, Money> = HashMap::new();
+    let mut actual: HashMap<budget_domain::CategoryId, Money> = HashMap::new();
+
+    for t in transactions {
+        let Some(cat_id) = t.category_id else {
+            continue;
+        };
+        if !counts_in_month_expense_remaining(t, &[], buffer_financed_ids) {
+            continue;
+        }
+        *committed.entry(cat_id).or_insert(Money::ZERO) += t.amount;
+        if t.status == TransactionStatus::Settled {
+            *actual.entry(cat_id).or_insert(Money::ZERO) += t.amount;
+        }
+    }
+
+    (committed, actual)
+}
+
 /// Pure envelope-row core (`SPEC §7` / `§4.5`): turn the categories + their
-/// per-category counting sums into the envelope rows + the rolling-Other balance.
-///
-/// Extracted from the server function so the `settled ? sum : placeholder`
-/// classification and the rolling-Other resolution are unit-tested directly. Each
-/// row's `spent` is `budget_domain::envelope_category_spent` (the single tested
-/// predicate); `remaining = budgeted + spent`. `rolling_other` is the rollover
-/// bucket category's spent (`SPEC §4.3`).
+/// per-category committed and closed-only counting sums into the envelope rows
+/// + the rolling-Other balance.
 #[cfg(feature = "server")]
 fn build_envelope_rows(
     categories: &[budget_domain::Category],
     spent_map: &std::collections::HashMap<budget_domain::CategoryId, Money>,
+    actual_spent_map: &std::collections::HashMap<budget_domain::CategoryId, Money>,
 ) -> (Vec<EnvelopeCategoryDto>, Money) {
     use budget_domain::envelope_category_spent;
 
@@ -698,6 +876,11 @@ fn build_envelope_rows(
         // BUDGET-NO-DOUBLE-CHARGE-1 / SPEC §4.5, in one tested domain predicate.
         let spent = envelope_category_spent(cat, counting_sum);
         let remaining = cat.amount + spent;
+        let actual_spent = actual_spent_map
+            .get(&cat.id)
+            .copied()
+            .unwrap_or(Money::ZERO);
+        let actual_remaining = cat.amount + actual_spent;
 
         if cat.is_rollover_bucket {
             rolling_other = spent;
@@ -707,6 +890,8 @@ fn build_envelope_rows(
             id: cat.id.to_string(),
             name: cat.name.clone(),
             budgeted: cat.amount,
+            actual_spent,
+            actual_remaining,
             spent,
             remaining,
             is_rollover: cat.is_rollover_bucket,
@@ -768,7 +953,8 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::{
-        build_days, build_days_with_pending, build_envelope_rows, compute_month_income_and_expenses,
+        apply_pending_month_boundary, build_days, build_days_with_pending, build_envelope_rows,
+        compute_month_income_and_expenses,
     };
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -1090,10 +1276,14 @@ mod tests {
         let mut spent_map: HashMap<CategoryId, Money> = HashMap::new();
         // rent unsettled (absent from the map).
         spent_map.insert(utilities.id, Money::from_minor(-14_500)); // settled $145
-        spent_map.insert(groceries.id, Money::from_minor(-31_277)); // $312.77
+        spent_map.insert(groceries.id, Money::from_minor(-31_277)); // $312.77 (includes pending)
+
+        let mut actual_spent_map: HashMap<CategoryId, Money> = HashMap::new();
+        actual_spent_map.insert(utilities.id, Money::from_minor(-14_500)); // settled $145
+        actual_spent_map.insert(groceries.id, Money::from_minor(-25_000)); // $250.00 closed only
 
         let cats = vec![rent.clone(), utilities.clone(), groceries.clone()];
-        let (rows, rolling) = build_envelope_rows(&cats, &spent_map);
+        let (rows, rolling) = build_envelope_rows(&cats, &spent_map, &actual_spent_map);
 
         assert_eq!(rolling, Money::ZERO, "no rollover bucket present");
 
@@ -1101,6 +1291,9 @@ mod tests {
         // Unsettled fixed -> placeholder (-$2000), provably not the (absent) sum.
         assert_eq!(rent_row.spent, oracle_fixed_spent(rent.amount, Money::ZERO));
         assert_eq!(rent_row.spent, Money::from_minor(-200_000));
+        // Actual (closed only) for unsettled fixed is $0.00; actual_remaining = +$2000.
+        assert_eq!(rent_row.actual_spent, Money::ZERO);
+        assert_eq!(rent_row.actual_remaining, Money::from_minor(200_000));
         // remaining = budgeted + spent = 2000 + (-2000) = 0.
         assert_eq!(rent_row.remaining, Money::ZERO);
 
@@ -1111,6 +1304,8 @@ mod tests {
             oracle_fixed_spent(utilities.amount, Money::from_minor(-14_500))
         );
         assert_eq!(util_row.spent, Money::from_minor(-14_500));
+        assert_eq!(util_row.actual_spent, Money::from_minor(-14_500));
+        assert_eq!(util_row.actual_remaining, Money::from_minor(500));
         assert_ne!(
             util_row.spent,
             Money::from_minor(-15_000) + Money::from_minor(-14_500),
@@ -1120,8 +1315,10 @@ mod tests {
         assert_eq!(util_row.remaining, Money::from_minor(500));
 
         let groc_row = &rows[2];
-        // Discretionary -> raw sum.
+        // Discretionary -> raw sum for committed vs closed-only for actual.
         assert_eq!(groc_row.spent, Money::from_minor(-31_277));
+        assert_eq!(groc_row.actual_spent, Money::from_minor(-25_000));
+        assert_eq!(groc_row.actual_remaining, Money::from_minor(25_000));
     }
 
     #[test]
@@ -1133,7 +1330,8 @@ mod tests {
         spent_map.insert(other.id, Money::from_minor(21_200)); // +$212 carryover
         spent_map.insert(groceries.id, Money::from_minor(-30_000));
 
-        let (rows, rolling) = build_envelope_rows(&[other.clone(), groceries], &spent_map);
+        let (rows, rolling) =
+            build_envelope_rows(&[other.clone(), groceries], &spent_map, &spent_map);
         // rolling_other == the rollover bucket category's spent, verbatim.
         assert_eq!(rolling, Money::from_minor(21_200));
         let other_row = rows.iter().find(|r| r.is_rollover).expect("rollover row");
@@ -1332,30 +1530,66 @@ mod tests {
             true,
         );
 
-        assert_eq!(days.len(), 2, "Pending row + 2026-12-02 closed day only");
-        assert_eq!(days[0].date, "Pending");
+        assert_eq!(days.len(), 2, "2026-12-02 closed day + Pending bottom row");
+        assert_eq!(days[0].date, "2026-12-02");
         assert_eq!(
             days[0].total_expense,
-            Money::from_minor(-4_820),
-            "only the ordinary expected Amazon order counts in Pending total"
-        );
-        assert_eq!(days[0].transactions.len(), 3);
-        assert_eq!(days[1].date, "2026-12-02");
-        assert_eq!(
-            days[1].total_expense,
             Money::from_minor(-3_500),
             "closed day total unaffected by excluded expected rows"
         );
+        assert_eq!(days[1].date, "Pending");
+        assert_eq!(
+            days[1].total_expense,
+            Money::from_minor(-4_820),
+            "only the ordinary expected Amazon order counts in Pending total"
+        );
+        assert_eq!(days[1].transactions.len(), 3);
 
         let summed: Money = days.iter().map(|d| d.total_expense).sum();
         assert_eq!(summed, month_total);
         assert_eq!(month_total, Money::from_minor(-8_320));
 
-        // Open month with zero pending rows still surfaces Pending ($0.00) at top.
+        // Open month with zero pending rows still surfaces Pending ($0.00) at bottom.
         let (empty_open, empty_total) = build_days_with_pending(&[], &names, &[], true);
         assert_eq!(empty_open.len(), 1);
         assert_eq!(empty_open[0].date, "Pending");
         assert_eq!(empty_open[0].total_expense, Money::ZERO);
         assert_eq!(empty_total, Money::ZERO);
+    }
+
+    #[test]
+    fn apply_pending_month_boundary_defers_last_business_day_pending_to_next_month() {
+        let cat = CategoryId::generate();
+
+        // Dec 2026: Thu Dec 31 is the last business day (Jan 1 2027 is Friday).
+        let mut early_pending = txn(day(2026, 12, 30), Some(cat), Money::from_minor(-2_000));
+        early_pending.status = TransactionStatus::Expected;
+
+        let mut last_bday_pending = txn(day(2026, 12, 31), Some(cat), Money::from_minor(-5_500));
+        last_bday_pending.status = TransactionStatus::Expected;
+
+        // Settled Dec 31 charge MUST remain in December (boundary only applies to pending).
+        let settled_dec31 = txn(day(2026, 12, 31), Some(cat), Money::from_minor(-1_200));
+
+        let dec_txns = vec![
+            early_pending.clone(),
+            last_bday_pending.clone(),
+            settled_dec31.clone(),
+        ];
+
+        // Viewing Dec 2026: Dec 31 expected charge is deferred out; Dec 30 expected & Dec 31 settled stay.
+        let dec_effective = apply_pending_month_boundary(dec_txns.clone(), Vec::new(), 2026, 12);
+        assert_eq!(dec_effective.len(), 2);
+        assert!(dec_effective.iter().any(|t| t.id == early_pending.id));
+        assert!(dec_effective.iter().any(|t| t.id == settled_dec31.id));
+        assert!(
+            !dec_effective.iter().any(|t| t.id == last_bday_pending.id),
+            "pending charge starting on last business day must NOT show in closing month"
+        );
+
+        // Viewing Jan 2027: Dec 31 expected charge is pulled in from prior month!
+        let jan_effective = apply_pending_month_boundary(Vec::new(), dec_txns, 2027, 1);
+        assert_eq!(jan_effective.len(), 1);
+        assert_eq!(jan_effective[0].id, last_bday_pending.id);
     }
 }

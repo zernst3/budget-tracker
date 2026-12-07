@@ -578,8 +578,17 @@ pub async fn suggest_pending_triage()
         None => Vec::new(),
     };
 
-    let (suggestions, model_used) =
-        run_triage_suggester(&portfolio.advisor_mode, inbox, categories, funds).await?;
+    let learned_examples =
+        collect_learned_merchant_examples(user.id(), &categories, &month_view).await;
+
+    let (suggestions, model_used) = run_triage_suggester(
+        &portfolio.advisor_mode,
+        inbox,
+        categories,
+        funds,
+        &learned_examples,
+    )
+    .await?;
 
     Ok(AutoFillTriageResultDto {
         suggestions: suggestions.into_iter().map(suggestion_to_dto).collect(),
@@ -641,6 +650,117 @@ fn plaid_error(e: &budget_domain::plaid_api::PlaidError) -> dioxus::prelude::Ser
     }
 }
 
+/// Collect up to 60 user-confirmed / manually-corrected merchant examples from
+/// the user's recent months (most recent `updated_at` wins so manual edits on
+/// `/budget` immediately override prior AI mistakes). Non-fatal: returns empty
+/// on transient read failure so auto-fill still works.
+#[cfg(feature = "server")]
+pub(crate) async fn collect_learned_merchant_examples(
+    user_id: budget_domain::ids::UserId,
+    active_categories: &[budget_domain::Category],
+    month_view: &crate::server_state::MonthViewState,
+) -> Vec<budget_infrastructure::TriageLearnedExample> {
+    use std::collections::HashMap;
+
+    const MAX_MONTHS_LOOKBACK: usize = 6;
+    const MAX_LEARNED_EXAMPLES: usize = 60;
+
+    let Ok(mut months) = month_view.months.list_for_user(user_id).await else {
+        return Vec::new();
+    };
+    months.sort_by_key(|b| std::cmp::Reverse((b.year, b.month)));
+    months.truncate(MAX_MONTHS_LOOKBACK);
+
+    // Fetch recent months concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+    let futs = months
+        .iter()
+        .map(|m| month_view.transactions.list_for_month(m.id));
+    let Ok(per_month) = futures::future::try_join_all(futs).await else {
+        return Vec::new();
+    };
+    let all_txns: Vec<budget_domain::Transaction> = per_month.into_iter().flatten().collect();
+
+    let active_cat_names: HashMap<budget_domain::ids::CategoryId, String> = active_categories
+        .iter()
+        .map(|c| (c.id, c.name.clone()))
+        .collect();
+    extract_learned_examples(&all_txns, &active_cat_names, MAX_LEARNED_EXAMPLES)
+}
+
+/// Pure extractor turning settled, triaged transactions into deduplicated
+/// [`budget_infrastructure::TriageLearnedExample`] rows (newest `updated_at`
+/// wins per normalized merchant key so manual category edits take precedence).
+#[cfg(feature = "server")]
+pub(crate) fn extract_learned_examples(
+    txns: &[budget_domain::Transaction],
+    active_cat_names: &std::collections::HashMap<budget_domain::ids::CategoryId, String>,
+    max_examples: usize,
+) -> Vec<budget_infrastructure::TriageLearnedExample> {
+    use std::collections::HashSet;
+
+    use budget_domain::enums::{IncomeKind, TransactionStatus};
+    use budget_infrastructure::{TriageLearnedExample, normalize_merchant_key};
+
+    let mut settled: Vec<&budget_domain::Transaction> = txns
+        .iter()
+        .filter(|t| {
+            t.status == TransactionStatus::Settled
+                && !t.is_rollover
+                && !t.description.starts_with("Opening ")
+        })
+        .collect();
+    // Most recently updated first so manual inline edits on /budget always win.
+    settled.sort_by_key(|b| std::cmp::Reverse((b.updated_at, b.date)));
+
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for t in settled {
+        if out.len() >= max_examples {
+            break;
+        }
+        let scrubbed = budget_app_services::strip_sensitive_account_info(&t.description);
+        let key = normalize_merchant_key(&scrubbed);
+        if key.is_empty() || seen_keys.contains(&key) {
+            continue;
+        }
+        let example = if t.is_transfer {
+            Some(TriageLearnedExample {
+                description: scrubbed,
+                category_id: None,
+                category_name: None,
+                treatment: "transfer".to_owned(),
+            })
+        } else if let Some(kind) = t.income_kind {
+            let treatment = match kind {
+                IncomeKind::Budgeted => "budgeted_income",
+                IncomeKind::New => "count_as_income",
+            };
+            Some(TriageLearnedExample {
+                description: scrubbed,
+                category_id: None,
+                category_name: None,
+                treatment: treatment.to_owned(),
+            })
+        } else if let Some(cat_id) = t.category_id
+            && let Some(cat_name) = active_cat_names.get(&cat_id)
+        {
+            Some(TriageLearnedExample {
+                description: scrubbed,
+                category_id: Some(cat_id.to_string()),
+                category_name: Some(cat_name.clone()),
+                treatment: "pay_directly".to_owned(),
+            })
+        } else {
+            None
+        };
+        if let Some(ex) = example {
+            seen_keys.insert(key);
+            out.push(ex);
+        }
+    }
+    out
+}
+
 /// Scrub pending descriptions and run either the offline heuristic or live
 /// Gemini triage suggester, returning validated suggestions + model id.
 #[cfg(feature = "server")]
@@ -649,6 +769,7 @@ async fn run_triage_suggester(
     inbox: Vec<budget_app_services::PendingTransaction>,
     categories: Vec<budget_domain::Category>,
     funds: Vec<budget_domain::Fund>,
+    learned_examples: &[budget_infrastructure::TriageLearnedExample],
 ) -> Result<(Vec<budget_infrastructure::TriageSuggestion>, String), dioxus::prelude::ServerFnError>
 {
     use std::sync::Arc;
@@ -657,7 +778,7 @@ async fn run_triage_suggester(
     use budget_domain::enums::CategoryGrp;
     use budget_infrastructure::{
         GeminiTriageSuggester, TriagePromptCategory, TriagePromptFund, TriagePromptRow,
-        suggest_triage_heuristic,
+        suggest_triage_heuristic_with_history,
     };
 
     use crate::server_state::PortfolioAdvisorMode;
@@ -700,7 +821,12 @@ async fn run_triage_suggester(
 
     match advisor_mode {
         PortfolioAdvisorMode::Mock => Ok((
-            suggest_triage_heuristic(&prompt_rows, &prompt_cats, &prompt_funds),
+            suggest_triage_heuristic_with_history(
+                &prompt_rows,
+                &prompt_cats,
+                &prompt_funds,
+                learned_examples,
+            ),
             "mock-heuristic".to_owned(),
         )),
         PortfolioAdvisorMode::Real { vault } => {
@@ -715,7 +841,7 @@ async fn run_triage_suggester(
             };
             let suggester = GeminiTriageSuggester::new(Arc::clone(vault), model_id.clone());
             let out = suggester
-                .suggest(&prompt_rows, &prompt_cats, &prompt_funds)
+                .suggest_with_history(&prompt_rows, &prompt_cats, &prompt_funds, learned_examples)
                 .await
                 .map_err(|e| {
                     let code = match e {
@@ -855,5 +981,67 @@ mod tests {
             reason: None,
         });
         assert_eq!(incomplete.treatment, TreatmentDto::PayDirectly);
+    }
+
+    #[test]
+    fn extract_learned_examples_prefers_latest_manual_edit_for_same_merchant() {
+        use std::collections::HashMap;
+
+        use budget_domain::Transaction;
+        use budget_domain::enums::{TransactionSource, TransactionStatus};
+        use budget_domain::ids::{CategoryId, MonthId, TransactionId, UserId};
+        use budget_domain::money::Money;
+        use chrono::{Duration, NaiveDate, Utc};
+
+        let user_id = UserId::generate();
+        let month_id = MonthId::generate();
+        let cat_other = CategoryId::generate();
+        let cat_groceries = CategoryId::generate();
+
+        let mut names = HashMap::new();
+        names.insert(cat_other, "Other".to_owned());
+        names.insert(cat_groceries, "Groceries".to_owned());
+
+        let now = Utc::now();
+        let older_ai = Transaction {
+            id: TransactionId::generate(),
+            user_id,
+            month_id,
+            account_id: None,
+            category_id: Some(cat_other),
+            date: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap_or_default(),
+            description: "SHOPRITEGREATERMORRIST S1 1234".to_owned(),
+            amount: Money::from_minor(-4_250),
+            status: TransactionStatus::Settled,
+            source: TransactionSource::Manual,
+            is_transfer: false,
+            is_rollover: false,
+            is_fund_draw: false,
+            income_kind: None,
+            plaid_transaction_id: None,
+            matched_transaction_id: None,
+            plaid_category: None,
+            comment: None,
+            created_at: now - Duration::hours(5),
+            updated_at: now - Duration::hours(5),
+        };
+
+        let mut manual_correction = older_ai.clone();
+        manual_correction.id = TransactionId::generate();
+        manual_correction.category_id = Some(cat_groceries);
+        manual_correction.description = "SHOPRITEGREATERMORRIST S1 9876".to_owned();
+        manual_correction.updated_at = now;
+
+        let examples = extract_learned_examples(&[older_ai, manual_correction], &names, 20);
+        assert_eq!(
+            examples.len(),
+            1,
+            "same normalized merchant must deduplicate to one learned rule"
+        );
+        assert_eq!(examples[0].category_name.as_deref(), Some("Groceries"));
+        assert_eq!(
+            examples[0].category_id.as_deref(),
+            Some(cat_groceries.to_string().as_str())
+        );
     }
 }

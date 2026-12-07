@@ -596,16 +596,21 @@ fn EnvelopeSummary(
     } else {
         "envelope-rolling-value"
     };
+    let cat_count = dto.categories.len();
     rsx! {
         div { class: "envelope-header",
-            // -- Collapse toggle bar + rolling Other --
+            // -- Collapse toggle bar (collapses category rows only; header + totals stay visible) --
             div {
                 class: "envelope-toggle",
                 onclick: move |_| on_toggle.call(()),
                 div { class: "envelope-toggle__left",
                     span { class: "envelope-toggle__title", "Envelope summary" }
                     span { class: "envelope-toggle__hint",
-                        if is_open { "(click to collapse)" } else { "(click to expand)" }
+                        if is_open {
+                            "(hide {cat_count} categories)"
+                        } else {
+                            "(show {cat_count} categories)"
+                        }
                     }
                 }
                 div { class: "envelope-toggle__right",
@@ -614,77 +619,80 @@ fn EnvelopeSummary(
                 }
             }
 
-            // -- Per-category rows --
-            if is_open {
-                if !dto.month_exists {
-                    div { class: "banner--warn",
-                        "Month not yet initialised. Navigate to the current month to trigger set-up."
-                    }
-                } else if dto.categories.is_empty() {
-                    div { style: "padding: 0.75rem 1rem;", class: "text-muted",
-                        "No categories for this month."
-                    }
-                } else {
-                    div { class: "envelope-table-wrap",
-                        table { class: "envelope-table",
-                            thead {
-                                tr {
-                                    th { "Category" }
-                                    th { "Budgeted" }
-                                    th { "Spent" }
-                                    th { "Remaining" }
-                                }
+            if !dto.month_exists {
+                div { class: "banner--warn",
+                    "Month not yet initialised. Navigate to the current month to trigger set-up."
+                }
+            } else if dto.categories.is_empty() {
+                div { style: "padding: 0.75rem 1rem;", class: "text-muted",
+                    "No categories for this month."
+                }
+            } else {
+                div { class: "envelope-table-wrap",
+                    table { class: "envelope-table",
+                        thead {
+                            tr {
+                                th { "Category" }
+                                th { "Budgeted" }
+                                th { "Actual (Closed)" }
+                                th { "Committed" }
+                                th { "Remaining" }
                             }
+                        }
+                        if is_open {
                             tbody {
                                 for cat in dto.categories.iter() {
                                     EnvelopeRow { cat: cat.clone() }
                                 }
                             }
-                            {
-                                let (tot_budgeted, tot_spent, tot_remaining) =
-                                    compute_envelope_totals(&dto.categories);
-                                let rem_class = if tot_remaining.is_negative() {
-                                    "amount amount--negative"
-                                } else {
-                                    "amount amount--positive"
-                                };
-                                let actual_rem_class = if dto.actual_remaining.is_negative() {
-                                    "amount amount--negative"
-                                } else {
-                                    "amount amount--positive"
-                                };
-                                let net_class = if dto.income_minus_expenses.is_negative() {
-                                    "amount amount--negative"
-                                } else {
-                                    "amount amount--positive"
-                                };
-                                let received_total =
-                                    dto.budgeted_income_actual + dto.new_income_actual;
-                                rsx! {
-                                    tfoot {
-                                        tr { class: "envelope-row--total",
-                                            td { "Category total (excl. Other)" }
-                                            td { class: "amount", "{fmt_currency(tot_budgeted)}" }
-                                            td { class: "amount", "{fmt_currency(tot_spent)}" }
-                                            td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
-                                        }
-                                        tr { class: "envelope-row--total",
-                                            td { "Actual (Closed Only)" }
-                                            td { class: "amount", "{fmt_currency(dto.effective_income)}" }
-                                            td { class: "amount", "{fmt_currency(dto.actual_spent)}" }
-                                            td { class: "{actual_rem_class}", "{fmt_currency(dto.actual_remaining)}" }
-                                        }
-                                        tr { class: "envelope-row--cashflow",
-                                            td {
-                                                "Committed (Spent + Assumed + Pending) "
-                                                span { class: "envelope-toggle__hint",
-                                                    "(received {fmt_currency(received_total)})"
-                                                }
+                        }
+                        {
+                            let (tot_budgeted, tot_actual, tot_spent, tot_remaining) =
+                                compute_envelope_totals(&dto.categories);
+                            let rem_class = if tot_remaining.is_negative() {
+                                "amount amount--negative"
+                            } else {
+                                "amount amount--positive"
+                            };
+                            let actual_rem_class = if dto.actual_remaining.is_negative() {
+                                "amount amount--negative"
+                            } else {
+                                "amount amount--positive"
+                            };
+                            let net_class = if dto.income_minus_expenses.is_negative() {
+                                "amount amount--negative"
+                            } else {
+                                "amount amount--positive"
+                            };
+                            let received_total =
+                                dto.budgeted_income_actual + dto.new_income_actual;
+                            rsx! {
+                                tfoot {
+                                    tr { class: "envelope-row--total",
+                                        td { "Category total (excl. Other)" }
+                                        td { class: "amount", "{fmt_currency(tot_budgeted)}" }
+                                        td { class: "amount", "{fmt_currency(tot_actual)}" }
+                                        td { class: "amount", "{fmt_currency(tot_spent)}" }
+                                        td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
+                                    }
+                                    tr { class: "envelope-row--total",
+                                        td { "Actual (Closed Only)" }
+                                        td { class: "amount", "{fmt_currency(dto.effective_income)}" }
+                                        td { class: "amount", "{fmt_currency(dto.actual_spent)}" }
+                                        td { class: "amount text-muted", "—" }
+                                        td { class: "{actual_rem_class}", "{fmt_currency(dto.actual_remaining)}" }
+                                    }
+                                    tr { class: "envelope-row--cashflow",
+                                        td {
+                                            "Committed (Spent + Assumed + Pending) "
+                                            span { class: "envelope-toggle__hint",
+                                                "(received {fmt_currency(received_total)})"
                                             }
-                                            td { class: "amount", "{fmt_currency(dto.effective_income)}" }
-                                            td { class: "amount", "{fmt_currency(dto.month_expenses)}" }
-                                            td { class: "{net_class}", "{fmt_currency(dto.income_minus_expenses)}" }
                                         }
+                                        td { class: "amount", "{fmt_currency(dto.effective_income)}" }
+                                        td { class: "amount text-muted", "—" }
+                                        td { class: "amount", "{fmt_currency(dto.month_expenses)}" }
+                                        td { class: "{net_class}", "{fmt_currency(dto.income_minus_expenses)}" }
                                     }
                                 }
                             }
@@ -698,8 +706,6 @@ fn EnvelopeSummary(
 
 #[component]
 fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
-    // Remaining < 0 = over-budget (red); > 0 = under-budget (green).
-    // TODO(visual-polish): add a filled progress bar within each row.
     let remaining_class =
         if cat.remaining.as_decimal().is_sign_negative() && !cat.remaining.as_decimal().is_zero() {
             "amount amount--negative"
@@ -711,6 +717,7 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
     } else {
         ""
     };
+    let show_closed_sub = cat.actual_remaining != cat.remaining;
     rsx! {
         tr { class: "{row_class}",
             td {
@@ -723,8 +730,16 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
                 }
             }
             td { class: "amount", "{fmt_currency(cat.budgeted)}" }
+            td { class: "amount", "{fmt_currency(cat.actual_spent)}" }
             td { class: "amount", "{fmt_currency(cat.spent)}" }
-            td { class: "{remaining_class}", "{fmt_currency(cat.remaining)}" }
+            td { class: "{remaining_class}",
+                "{fmt_currency(cat.remaining)}"
+                if show_closed_sub {
+                    span { class: "envelope-rem-sub",
+                        " ({fmt_currency(cat.actual_remaining)} closed)"
+                    }
+                }
+            }
         }
     }
 }
@@ -965,8 +980,10 @@ fn compute_envelope_totals(
     budget_domain::Money,
     budget_domain::Money,
     budget_domain::Money,
+    budget_domain::Money,
 ) {
     let mut budgeted = budget_domain::Money::ZERO;
+    let mut actual_spent = budget_domain::Money::ZERO;
     let mut spent = budget_domain::Money::ZERO;
     let mut remaining = budget_domain::Money::ZERO;
     for cat in categories {
@@ -974,10 +991,11 @@ fn compute_envelope_totals(
             continue;
         }
         budgeted += cat.budgeted;
+        actual_spent += cat.actual_spent;
         spent += cat.spent;
         remaining += cat.remaining;
     }
-    (budgeted, spent, remaining)
+    (budgeted, actual_spent, spent, remaining)
 }
 
 /// Deterministic FNV-1a fingerprint for `LedgerTable`'s Dioxus `key`.
@@ -1086,6 +1104,8 @@ mod inline_edit_tests {
                 id: "1".to_owned(),
                 name: "Rent".to_owned(),
                 budgeted: m("3000.00"),
+                actual_spent: m("0.00"),
+                actual_remaining: m("3000.00"),
                 spent: m("-3000.00"),
                 remaining: m("0.00"),
                 is_rollover: false,
@@ -1095,6 +1115,8 @@ mod inline_edit_tests {
                 id: "2".to_owned(),
                 name: "Groceries".to_owned(),
                 budgeted: m("500.00"),
+                actual_spent: m("-362.35"),
+                actual_remaining: m("137.65"),
                 spent: m("-412.35"),
                 remaining: m("87.65"),
                 is_rollover: false,
@@ -1106,14 +1128,17 @@ mod inline_edit_tests {
                 id: "3".to_owned(),
                 name: "Other".to_owned(),
                 budgeted: m("400.00"),
+                actual_spent: m("500.00"),
+                actual_remaining: m("900.00"),
                 spent: m("500.00"),
                 remaining: m("900.00"),
                 is_rollover: true,
                 is_assumed_expense: false,
             },
         ];
-        let (budgeted, spent, remaining) = compute_envelope_totals(&rows);
+        let (budgeted, actual, spent, remaining) = compute_envelope_totals(&rows);
         assert_eq!(budgeted, m("3500.00"));
+        assert_eq!(actual, m("-362.35"));
         assert_eq!(spent, m("-3412.35"));
         assert_eq!(remaining, m("87.65"));
     }

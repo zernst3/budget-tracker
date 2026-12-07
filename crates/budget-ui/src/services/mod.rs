@@ -38,8 +38,8 @@ pub mod gate;
 
 pub use account::{TotpEnrollmentDto, totp_enrollment};
 pub use assistant::{
-    AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, confirm_budget_action,
-    propose_budget_action,
+    AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,
+    confirm_budget_action, propose_budget_action,
 };
 pub use auth::{LoginRequest, current_user, login, logout};
 pub use backup::{

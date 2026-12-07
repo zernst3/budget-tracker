@@ -80,8 +80,9 @@ pub use portfolio::{
     ReviewTerminalState, ShareProvenance, Ticker, UnverifiedReason, ValidationOutcome,
 };
 pub use predicates::{
-    FixedSettlement, counts_in_budget, counts_in_month_expense_remaining, envelope_category_spent,
-    fixed_category_spent, plaid_category_suggests_income, plaid_category_suggests_transfer,
+    FixedSettlement, counts_in_budget, counts_in_month_expense_remaining,
+    effective_pending_month_date, envelope_category_spent, fixed_category_spent,
+    last_business_day_of_month, plaid_category_suggests_income, plaid_category_suggests_transfer,
 };
 pub use projections::{CategorySpent, MonthNet};
 pub use repayment_obligation::RepaymentObligation;

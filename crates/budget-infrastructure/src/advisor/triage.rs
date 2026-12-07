@@ -93,6 +93,43 @@ pub struct TriagePromptFund {
     pub balance: Money,
 }
 
+/// One user-confirmed or manually-corrected merchant classification learned
+/// from the user's own settled transaction history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageLearnedExample {
+    /// Scrubbed merchant/bank description.
+    pub description: String,
+    /// Confirmed category id (`None` for transfer / income).
+    pub category_id: Option<String>,
+    /// Confirmed category display name (`None` for transfer / income).
+    pub category_name: Option<String>,
+    /// Confirmed treatment label (`pay_directly`, `transfer`, `count_as_income`, `budgeted_income`).
+    pub treatment: String,
+}
+
+/// Normalize a scrubbed merchant/bank description into a stable matching key
+/// so recurring charges with varying confirmation numbers or store numbers
+/// (e.g. `"Zelle payment to Singing Teacher Conf# btd7i9"` vs
+/// `"Zelle payment to Singing Teacher Conf# x9k2m1"`) match reliably.
+#[must_use]
+pub fn normalize_merchant_key(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let without_conf = lower
+        .split("conf#")
+        .next()
+        .unwrap_or(&lower)
+        .split("ref#")
+        .next()
+        .unwrap_or(&lower);
+    let cleaned = without_conf.replace("[redacted]", " ");
+    let words: Vec<String> = cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty() && !tok.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_owned)
+        .collect();
+    words.join(" ")
+}
+
 /// Normalized triage treatment suggested for a pending row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuggestedTreatment {
@@ -165,6 +202,24 @@ impl GeminiTriageSuggester {
         categories: &[TriagePromptCategory],
         funds: &[TriagePromptFund],
     ) -> Result<Vec<TriageSuggestion>, AdvisorError> {
+        self.suggest_with_history(rows, categories, funds, &[])
+            .await
+    }
+
+    /// Ask Gemini to suggest categories and treatments for `rows`, grounded by
+    /// the user's previously confirmed/manually-corrected merchant history, then
+    /// apply deterministic Rust guardrails before returning.
+    ///
+    /// # Errors
+    /// Returns [`AdvisorError`] on vault, network, HTTP, rate-limit, or JSON
+    /// decode failure. Never includes the API key in any error string.
+    pub async fn suggest_with_history(
+        &self,
+        rows: &[TriagePromptRow],
+        categories: &[TriagePromptCategory],
+        funds: &[TriagePromptFund],
+        learned_examples: &[TriageLearnedExample],
+    ) -> Result<Vec<TriageSuggestion>, AdvisorError> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -177,7 +232,8 @@ impl GeminiTriageSuggester {
 
         let mut all_suggestions = Vec::with_capacity(rows.len());
         for batch in rows.chunks(MAX_ROWS_PER_BATCH) {
-            let prompt = render_triage_prompt(batch, categories, funds);
+            let prompt =
+                render_triage_prompt_with_history(batch, categories, funds, learned_examples);
             let raw_suggestions = self.call_gemini_batch(&api_key, &prompt).await?;
             let normalized =
                 validate_and_normalize_suggestions(raw_suggestions, batch, categories, funds);
@@ -321,6 +377,19 @@ pub fn render_triage_prompt(
     categories: &[TriagePromptCategory],
     funds: &[TriagePromptFund],
 ) -> String {
+    render_triage_prompt_with_history(rows, categories, funds, &[])
+}
+
+/// Render the grounding prompt for a batch of pending transactions, including
+/// user-confirmed merchant history so past manual corrections guide future
+/// categorizations.
+#[must_use]
+pub fn render_triage_prompt_with_history(
+    rows: &[TriagePromptRow],
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+    learned_examples: &[TriageLearnedExample],
+) -> String {
     let mut out = String::new();
     out.push_str(
         "You are a personal budget triage assistant. Classify each pending bank/card \
@@ -343,7 +412,10 @@ pub fn render_triage_prompt(
          6. NEVER suggest `spread_over_months` or `pay_from_savings` for Rent, Mortgage, \
             HOA, or regular fixed housing bills — those MUST be `pay_directly`.\n\
          7. Only use exact IDs from CATEGORIES and FUNDS. Never invent IDs.\n\
-         8. Keep `reason` under 100 characters.\n\n",
+         8. HIGHEST PRIORITY: If a pending transaction matches a merchant/payee in \
+            LEARNED MERCHANT HISTORY below, follow the user's confirmed category and \
+            treatment unless the amount clearly indicates a different one-off event.\n\
+         9. Keep `reason` under 100 characters.\n\n",
     );
 
     out.push_str("=== CATEGORIES ===\n");
@@ -356,6 +428,24 @@ pub fn render_triage_prompt(
             cat.is_rollover,
             cat.monthly_budget.as_decimal()
         ));
+    }
+
+    if !learned_examples.is_empty() {
+        out.push_str("\n=== LEARNED MERCHANT HISTORY (USER-CONFIRMED) ===\n");
+        for ex in learned_examples {
+            let cat_str = ex
+                .category_name
+                .as_deref()
+                .map_or("(none)".to_owned(), sanitize_prompt_field);
+            let cat_id_str = ex.category_id.as_deref().unwrap_or("none");
+            out.push_str(&format!(
+                "- merchant=\"{}\" -> category=\"{}\" (id={}) treatment={}\n",
+                sanitize_prompt_field(&ex.description),
+                cat_str,
+                cat_id_str,
+                ex.treatment
+            ));
+        }
     }
 
     out.push_str("\n=== FUNDS ===\n");
@@ -442,9 +532,42 @@ pub fn suggest_triage_heuristic(
     categories: &[TriagePromptCategory],
     funds: &[TriagePromptFund],
 ) -> Vec<TriageSuggestion> {
+    suggest_triage_heuristic_with_history(rows, categories, funds, &[])
+}
+
+/// Deterministic offline heuristic suggester grounded by the user's confirmed
+/// merchant history (`TriageLearnedExample`).
+#[must_use]
+pub fn suggest_triage_heuristic_with_history(
+    rows: &[TriagePromptRow],
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+    learned_examples: &[TriageLearnedExample],
+) -> Vec<TriageSuggestion> {
+    let mut learned_map: HashMap<String, &TriageLearnedExample> = HashMap::new();
+    for ex in learned_examples {
+        let key = normalize_merchant_key(&ex.description);
+        if !key.is_empty() {
+            learned_map.entry(key).or_insert(ex);
+        }
+    }
     let wire: Vec<WireTriageSuggestion> = rows
         .iter()
-        .map(|row| heuristic_for_row(row, categories, funds))
+        .map(|row| {
+            let key = normalize_merchant_key(&row.description);
+            if let Some(ex) = learned_map.get(&key) {
+                return WireTriageSuggestion {
+                    transaction_id: row.id.clone(),
+                    category_id: ex.category_id.clone(),
+                    treatment: ex.treatment.clone(),
+                    fund_id: None,
+                    months: None,
+                    comment: None,
+                    reason: Some("Matched your previous category for this merchant".to_owned()),
+                };
+            }
+            heuristic_for_row(row, categories, funds)
+        })
         .collect();
     validate_and_normalize_suggestions(wire, rows, categories, funds)
 }
@@ -1433,5 +1556,38 @@ mod tests {
         assert_eq!(out[0].treatment, SuggestedTreatment::BudgetedIncome);
         assert!(out[0].category_id.is_none());
         assert_eq!(out[1].treatment, SuggestedTreatment::PayDirectly);
+    }
+
+    #[test]
+    fn learned_merchant_history_overrides_generic_guess_and_ignores_conf_numbers() {
+        assert_eq!(
+            normalize_merchant_key("Zelle payment to Singing Teacher Conf# btd7i9"),
+            normalize_merchant_key("Zelle payment to Singing Teacher Conf# x9k2m1")
+        );
+
+        let cats = sample_categories();
+        let funds = sample_funds("0.00");
+        let learned = vec![TriageLearnedExample {
+            description: "Zelle payment to Singing Teacher Conf# btd7i9".to_owned(),
+            category_id: Some("cat-groceries".to_owned()),
+            category_name: Some("Groceries".to_owned()),
+            treatment: "pay_directly".to_owned(),
+        }];
+        let rows = vec![TriagePromptRow {
+            id: "tx-sing".to_owned(),
+            date: "2026-12-08".to_owned(),
+            amount: money("-60.00"),
+            description: "Zelle payment to Singing Teacher Conf# q8w9e0".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+
+        let prompt = render_triage_prompt_with_history(&rows, &cats, &funds, &learned);
+        assert!(prompt.contains("LEARNED MERCHANT HISTORY"));
+        assert!(prompt.contains("Singing Teacher"));
+
+        let out = suggest_triage_heuristic_with_history(&rows, &cats, &funds, &learned);
+        assert_eq!(out[0].category_id.as_deref(), Some("cat-groceries"));
+        assert_eq!(out[0].treatment, SuggestedTreatment::PayDirectly);
     }
 }

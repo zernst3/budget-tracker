@@ -83,10 +83,11 @@ pub use dividend_sources::{
 pub use advisor::{
     AssistantAction, AssistantContext, AssistantProposal, AssistantTxnRef, GEMINI_API_KEY_SECRET,
     GeminiAdvisor, GeminiBudgetAssistant, GeminiTradeIntake, GeminiTriageSuggester, MOCK_MODEL_ID,
-    MockInvestmentAdvisor, MockMode, ParsedTradeAction, SuggestedTreatment,
-    TradeConfirmationProposal, TradeEventKind, TriagePromptCategory, TriagePromptFund,
-    TriagePromptRow, TriageSuggestion, parse_trade_confirmation_heuristic,
-    propose_budget_action_heuristic, suggest_triage_heuristic,
+    MockInvestmentAdvisor, MockMode, ParsedTradeAction, PendingPlaceholderItem, SuggestedTreatment,
+    TradeConfirmationProposal, TradeEventKind, TriageLearnedExample, TriagePromptCategory,
+    TriagePromptFund, TriagePromptRow, TriageSuggestion, normalize_merchant_key,
+    parse_trade_confirmation_heuristic, propose_budget_action_heuristic, suggest_triage_heuristic,
+    suggest_triage_heuristic_with_history,
 };
 
 // Plaid integration (build step 8, SPEC §6): the reqwest HTTP client + the

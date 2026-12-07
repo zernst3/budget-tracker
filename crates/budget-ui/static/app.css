@@ -350,6 +350,36 @@ body {
   min-height: 2.75rem;
 }
 
+.assistant-batch-list {
+  margin: 0.5rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.82rem;
+  color: #1e293b;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.assistant-batch-list__date {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #64748b;
+}
+
+.assistant-batch-list__desc {
+  font-weight: 600;
+}
+
+.assistant-batch-list__cat {
+  color: #475569;
+}
+
+.envelope-rem-sub {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 400;
+  color: #64748b;
+}
+
 /* ----- Budget & income settings ----- */
 .settings-income-row {
   display: flex;
