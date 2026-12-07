@@ -323,6 +323,101 @@ pub fn PendingView() -> Element {
         });
     };
 
+    let mut triaging_all = use_signal(|| false);
+    let mut drafts_all_w = drafts;
+    let mut all_status_w = pull_status;
+    let on_triage_all = move |_| {
+        if *triaging_all.read() || *auto_filling.read() {
+            return;
+        }
+        let rows: Vec<PendingRowDto> = match &*inbox.read() {
+            Some(Ok(r)) => r.clone(),
+            _ => return,
+        };
+        if rows.is_empty() {
+            return;
+        }
+
+        // Validate every row's current draft (or default draft) before submitting.
+        let mut ready: Vec<(String, TriageRequestDto)> = Vec::new();
+        let mut incomplete: usize = 0;
+        {
+            let mut map = drafts_all_w.write();
+            for row in &rows {
+                let draft = map
+                    .entry(row.id.clone())
+                    .or_insert_with(|| default_draft_for_row(row));
+                if draft.submitting {
+                    continue;
+                }
+                match validate_draft(draft) {
+                    Some((cat_id, treatment, comment)) => {
+                        draft.submitting = true;
+                        draft.error = None;
+                        ready.push((
+                            row.id.clone(),
+                            TriageRequestDto {
+                                transaction_id: row.id.clone(),
+                                category_id: cat_id,
+                                comment,
+                                treatment,
+                            },
+                        ));
+                    }
+                    None => {
+                        draft.error = Some(
+                            "Choose a category (or fund / months) before triaging.".to_owned(),
+                        );
+                        incomplete += 1;
+                    }
+                }
+            }
+        }
+
+        if ready.is_empty() {
+            all_status_w.set(Some(Err(format!(
+                "{incomplete} row(s) still need a category or fund before triaging."
+            ))));
+            return;
+        }
+
+        triaging_all.set(true);
+        let mut refresh_w = refresh;
+        spawn(async move {
+            let mut succeeded: usize = 0;
+            let mut failed: usize = 0;
+            for (id, req) in ready {
+                match triage_transaction(req).await {
+                    Ok(_) => {
+                        drafts_all_w.write().remove(&id);
+                        succeeded += 1;
+                    }
+                    Err(e) => {
+                        let mut map = drafts_all_w.write();
+                        let d = map.entry(id).or_default();
+                        d.submitting = false;
+                        d.error = Some(format!("Triage failed: {e}"));
+                        failed += 1;
+                    }
+                }
+            }
+            if succeeded > 0 {
+                refresh_w.set(refresh_w() + 1);
+            }
+            let summary = match (failed, incomplete) {
+                (0, 0) => Ok(format!("Triaged all {succeeded} transaction(s).")),
+                (0, inc) => Ok(format!(
+                    "Triaged {succeeded} transaction(s); {inc} row(s) still need a category or fund."
+                )),
+                (fail, inc) => Err(format!(
+                    "Triaged {succeeded} transaction(s); {fail} failed, {inc} incomplete."
+                )),
+            };
+            all_status_w.set(Some(summary));
+            triaging_all.set(false);
+        });
+    };
+
     let mut import_status_w = pull_status;
     let on_csv_imported = move |result: CsvScanResultDto| {
         show_import_dialog.set(false);
@@ -367,9 +462,16 @@ pub fn PendingView() -> Element {
                     button {
                         r#type: "button",
                         class: "pull-btn",
-                        disabled: *auto_filling.read() || !inbox_has_rows,
+                        disabled: *auto_filling.read() || *triaging_all.read() || !inbox_has_rows,
                         onclick: on_auto_fill,
                         if *auto_filling.read() { "Auto-Filling…" } else { "Auto-Fill with Gemini" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "triage-btn",
+                        disabled: *triaging_all.read() || *auto_filling.read() || !inbox_has_rows,
+                        onclick: on_triage_all,
+                        if *triaging_all.read() { "Triaging All…" } else { "Triage All" }
                     }
                     button {
                         r#type: "button",
