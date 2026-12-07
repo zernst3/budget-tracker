@@ -63,7 +63,7 @@ The Budget Assistant understands both **questions about how the app works** (it 
 
 ## 4. Portfolio & Available Cash (`/portfolio`)
 
-- **Unified Single-Table View:** `/portfolio` uses one central table with 3 view-switcher buttons plus a compact **Net Worth / Invested / Total Cash / Available Cash** KPI strip at the top:
+- **Unified Single-Table View:** `/portfolio` uses one central table with 3 view-switcher buttons plus a compact **Net Worth / Invested Holdings / Total Cash / Cash Split** KPI strip at the top (showing **Total Cash** alongside **Personal (Checking/Savings)** vs. **Investment Accounts** cash). Uploading checking/savings CSVs on `/pending` automatically extracts the ending/running cash balance (skipping credit cards) and updates your Personal Cash & Net Worth on `/portfolio` without affecting monthly budget math.
   1. **Aggregate Account Summary:** One row per account (plus a Portfolio Total footer) showing Market Value, Today's Change (`$` / `%`), Unrealized Gain/Loss (`$` / `%`), Adjusted Cost, Est. Annual Dividend, and Current Yield (Quantity omitted).
   2. **Holdings:** Collapsible per-account sections with Morgan Stanley-style holding columns — Symbol, Market Value, Today's Change, Last ($) / As Of, Quantity (with an `Est.` badge if DRIP/payroll-estimated), Unrealized Gain/Loss, Adjusted Cost, Div. / Share ($), and Current Yield.
   3. **Configurations:** One row per account with a **Source Mode** toggle (**Local CSV / Estimation** vs. **Via API**), **Account DRIP**, and **Auto 401(k) / Payroll** (`$` per paycheck + Last Synced) saved with a single **Save Configurations** button (plus **Sync Paychecks to 401(k)**).

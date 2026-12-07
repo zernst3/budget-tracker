@@ -1808,3 +1808,26 @@ body {
   font-size: 0.82rem;
   color: #78350f;
 }
+
+.cash-breakdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.2rem;
+}
+
+.cash-breakdown-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.83rem;
+  color: #475569;
+}
+
+.cash-breakdown-row--total {
+  font-size: 0.95rem;
+  color: #0f172a;
+  padding-bottom: 0.2rem;
+  border-bottom: 1px solid #f1f5f9;
+}

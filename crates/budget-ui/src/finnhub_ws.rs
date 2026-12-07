@@ -314,3 +314,114 @@ fn async_stream_ticks(
 pub async fn noop_dev_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
 }
+
+/// Caching + live-WebSocket-overlaid wrapper around any [`MarketDataProvider`].
+///
+/// Prevents live WebSocket ticks (every ~3s) or repeated page refreshes from
+/// re-calling Finnhub REST `/quote` and hitting the 60 calls/min rate limit:
+/// - Calls the inner REST provider at most once every 10 minutes per ticker.
+/// - Immediately overlays any fresher live trade tick from [`FinnhubLiveHub`]
+///   (recomputing `daily_change` / `daily_change_pct` against `previous_close`).
+/// - On a transient REST error or `429`, returns the last-known cached quote
+///   instead of degrading the portfolio to `$0.00`.
+pub struct CachedMarketDataProvider {
+    inner: Arc<dyn budget_domain::portfolio::MarketDataProvider>,
+    hub: Arc<FinnhubLiveHub>,
+    cache: RwLock<HashMap<String, (budget_domain::portfolio::PriceQuote, DateTime<Utc>)>>,
+    ttl_secs: i64,
+}
+
+impl CachedMarketDataProvider {
+    /// Wrap `inner` with a 10-minute REST cache and live WebSocket overlay.
+    #[must_use]
+    pub fn new(
+        inner: Arc<dyn budget_domain::portfolio::MarketDataProvider>,
+        hub: Arc<FinnhubLiveHub>,
+    ) -> Self {
+        Self {
+            inner,
+            hub,
+            cache: RwLock::new(HashMap::new()),
+            ttl_secs: 600,
+        }
+    }
+
+    fn overlay_ws_tick(
+        &self,
+        ticker: &str,
+        mut quote: budget_domain::portfolio::PriceQuote,
+    ) -> budget_domain::portfolio::PriceQuote {
+        use rust_decimal::Decimal;
+        if let Some(tick) = self.hub.latest_tick(ticker)
+            && tick.as_of >= quote.as_of
+        {
+            if let Some(old_d) = quote.daily_change {
+                let prev_close = quote.price.as_decimal() - old_d.as_decimal();
+                if prev_close > Decimal::ZERO {
+                    let new_d = tick.price.as_decimal() - prev_close;
+                    quote.daily_change = Some(Money::from_decimal(new_d).round_to_cents());
+                    quote.daily_change_pct =
+                        Some(((new_d / prev_close) * Decimal::from(100)).round_dp(2));
+                }
+            }
+            quote.price = tick.price;
+            quote.as_of = tick.as_of;
+        }
+        quote
+    }
+}
+
+#[async_trait::async_trait]
+impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
+    async fn quote(
+        &self,
+        ticker: &budget_domain::portfolio::Ticker,
+    ) -> Result<
+        Option<budget_domain::portfolio::PriceQuote>,
+        budget_domain::portfolio::MarketDataError,
+    > {
+        let sym = ticker.as_str();
+        let now = Utc::now();
+
+        let cached_entry = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(sym)
+            .cloned();
+
+        // Serve from cache + live WS tick if within TTL (0 REST calls!).
+        if let Some((quote, fetched_at)) = &cached_entry
+            && (now - *fetched_at).num_seconds() < self.ttl_secs
+        {
+            return Ok(Some(self.overlay_ws_tick(sym, quote.clone())));
+        }
+
+        // Cache miss or expired: fetch once from REST; on failure/None, keep
+        // stale cache rather than zeroing out the user's portfolio.
+        match self.inner.quote(ticker).await {
+            Ok(Some(fresh)) => {
+                {
+                    let mut guard = self
+                        .cache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.insert(sym.to_owned(), (fresh.clone(), now));
+                }
+                Ok(Some(self.overlay_ws_tick(sym, fresh)))
+            }
+            Ok(None) => Ok(cached_entry.map(|(q, _)| self.overlay_ws_tick(sym, q))),
+            Err(e) => {
+                if let Some((stale, _)) = cached_entry {
+                    tracing::warn!(
+                        ticker = sym,
+                        "serving cached quote after upstream error: {e}"
+                    );
+                    Ok(Some(self.overlay_ws_tick(sym, stale)))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+}

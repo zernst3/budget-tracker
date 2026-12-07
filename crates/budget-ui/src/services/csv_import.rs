@@ -280,6 +280,40 @@ pub async fn upload_bank_csv(
                 skipped_before_cutover += summary.skipped_before_cutover;
                 skipped_pending += summary.skipped_pending;
                 files_processed += 1;
+
+                // If this checking/savings CSV carries an ending or running cash
+                // balance, record it in `cash_balances` so it updates Net Worth
+                // and Personal Cash on `/portfolio` (`BUDGET-CASH-1`: never enters
+                // monthly budget math).
+                if let Some(ending_bal) =
+                    budget_app_services::extract_bank_csv_ending_balance(&file.content)
+                    && let Ok(portfolio) = crate::server_state::PortfolioState::extract().await
+                {
+                    let cash_label = budget_domain::account::format_institution_mask_label(
+                        inst.as_deref(),
+                        mask.as_deref(),
+                    )
+                    .unwrap_or_else(|| "Checking / Savings".to_owned());
+                    let existing_reserved = portfolio
+                        .balance_source
+                        .balances_for_user(user.id())
+                        .await
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|b| b.account_label == cash_label)
+                                .map(|b| b.reserved)
+                        })
+                        .unwrap_or(false);
+                    let cb = budget_domain::portfolio::CashBalance {
+                        account_label: cash_label,
+                        balance: ending_bal,
+                        reserved: existing_reserved,
+                    };
+                    if let Err(e) = portfolio.balance_source.upsert(user.id(), &cb).await {
+                        tracing::warn!("failed to upsert checking/savings cash balance: {e}");
+                    }
+                }
             }
             Err(e) => errors.push(format!("{label}: import error ({e})")),
         }

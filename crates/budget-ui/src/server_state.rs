@@ -668,9 +668,14 @@ impl PortfolioState {
         self
     }
 
-    /// Attach the live Finnhub WebSocket quote hub.
+    /// Attach the live Finnhub WebSocket quote hub and wrap `market` with
+    /// [`CachedMarketDataProvider`] so live WS ticks never re-burn REST quota.
     #[must_use]
     pub fn with_live_quotes(mut self, hub: Arc<crate::finnhub_ws::FinnhubLiveHub>) -> Self {
+        self.market = Arc::new(crate::finnhub_ws::CachedMarketDataProvider::new(
+            Arc::clone(&self.market),
+            Arc::clone(&hub),
+        ));
         self.live_quotes = hub;
         self
     }

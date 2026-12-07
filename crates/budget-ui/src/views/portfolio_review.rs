@@ -127,12 +127,12 @@ pub fn PortfolioReviewView() -> Element {
         Some(Ok(rows)) => rows.clone(),
         _ => Vec::new(),
     };
-    let cash_summary = summarize_cash_balances(&cash_rows);
 
     let pos_rows: Vec<PositionDto> = match &*positions.read() {
         Some(Ok(rows)) => rows.clone(),
         _ => Vec::new(),
     };
+    let cash_summary = summarize_cash_balances_split(&cash_rows, &pos_rows);
     let snap_opt: Option<PortfolioSnapshotDto> = match &*snapshot.read() {
         Some(Ok(s)) => Some(s.clone()),
         _ => None,
@@ -258,7 +258,7 @@ pub fn PortfolioReviewView() -> Element {
                 }
             }
 
-            // Compact Net Worth & Liquidity summary strip (mirrors /budget summary card).
+            // Compact Net Worth, Invested Holdings & 3-line Cash summary strip.
             section { class: "portfolio-kpi-strip",
                 div { class: "portfolio-kpi",
                     span { class: "portfolio-kpi__label", "Net Worth" }
@@ -268,14 +268,22 @@ pub fn PortfolioReviewView() -> Element {
                     span { class: "portfolio-kpi__label", "Invested Holdings" }
                     strong { class: "portfolio-kpi__value", "${invested_total}" }
                 }
-                div { class: "portfolio-kpi",
-                    span { class: "portfolio-kpi__label", "Total Cash" }
-                    strong { class: "portfolio-kpi__value", "${cash_summary.total_cash}" }
-                }
-                div { class: "portfolio-kpi",
-                    span { class: "portfolio-kpi__label", "Available Cash" }
-                    strong { class: "portfolio-kpi__value amount--positive", "${cash_summary.available_cash}" }
-                    span { class: "portfolio-kpi__sub", "Reserved: ${cash_summary.reserved_buffer}" }
+                div { class: "portfolio-kpi portfolio-kpi--cash",
+                    span { class: "portfolio-kpi__label", "Cash" }
+                    div { class: "cash-breakdown-list",
+                        div { class: "cash-breakdown-row cash-breakdown-row--total",
+                            span { "Total Cash" }
+                            strong { class: "amount", "${fmt_dollar_str(&cash_summary.total_cash)}" }
+                        }
+                        div { class: "cash-breakdown-row",
+                            span { "Personal (Checking / Savings)" }
+                            span { class: "amount", "${fmt_dollar_str(&cash_summary.personal_cash)}" }
+                        }
+                        div { class: "cash-breakdown-row",
+                            span { "Investment Accounts" }
+                            span { class: "amount", "${fmt_dollar_str(&cash_summary.investment_cash)}" }
+                        }
+                    }
                 }
             }
 
@@ -1372,21 +1380,43 @@ fn parse_upload_text(text: &str) -> Vec<crate::services::portfolio_review::Uploa
         .collect()
 }
 
-/// Exact-Decimal summary of non-budget cash accounts (`BUDGET-CASH-1`, `BUDGET-MONEY-1`).
+/// Exact-Decimal summary of non-budget cash accounts, split into Personal
+/// (checking/savings) vs. Investment (brokerage) cash (`BUDGET-CASH-1`,
+/// `BUDGET-MONEY-1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CashBalanceSummary {
     total_cash: String,
+    personal_cash: String,
+    investment_cash: String,
     reserved_buffer: String,
     available_cash: String,
 }
 
+#[cfg(test)]
 #[must_use]
 fn summarize_cash_balances(rows: &[CashBalanceDto]) -> CashBalanceSummary {
+    summarize_cash_balances_split(rows, &[])
+}
+
+#[must_use]
+fn summarize_cash_balances_split(
+    rows: &[CashBalanceDto],
+    positions: &[PositionDto],
+) -> CashBalanceSummary {
+    let investment_accounts: BTreeSet<&str> =
+        positions.iter().map(|p| p.account_label.as_str()).collect();
     let mut total = Decimal::ZERO;
+    let mut personal = Decimal::ZERO;
+    let mut investment = Decimal::ZERO;
     let mut reserved = Decimal::ZERO;
     for b in rows {
         if let Ok(val) = Decimal::from_str(b.balance.trim()) {
             total += val;
+            if investment_accounts.contains(b.account_label.as_str()) {
+                investment += val;
+            } else {
+                personal += val;
+            }
             if b.reserved {
                 reserved += val;
             }
@@ -1395,6 +1425,8 @@ fn summarize_cash_balances(rows: &[CashBalanceDto]) -> CashBalanceSummary {
     let available = total - reserved;
     CashBalanceSummary {
         total_cash: format!("{total:.2}"),
+        personal_cash: format!("{personal:.2}"),
+        investment_cash: format!("{investment:.2}"),
         reserved_buffer: format!("{reserved:.2}"),
         available_cash: format!("{available:.2}"),
     }
@@ -1438,6 +1470,19 @@ mod tests {
         assert_eq!(summary.total_cash, "15000.03");
         assert_eq!(summary.reserved_buffer, "10000.00");
         assert_eq!(summary.available_cash, "5000.03");
+    }
+
+    #[test]
+    fn summarize_cash_balances_splits_personal_vs_investment_cash() {
+        let cash = vec![
+            balance("Bank of America ••••4821", "4250.55", false),
+            balance("Morgan Stanley ••••3329", "1193.65", false),
+        ];
+        let pos = vec![position_dto("VOO", "Morgan Stanley ••••3329", true)];
+        let summary = summarize_cash_balances_split(&cash, &pos);
+        assert_eq!(summary.total_cash, "5444.20");
+        assert_eq!(summary.personal_cash, "4250.55");
+        assert_eq!(summary.investment_cash, "1193.65");
     }
 
     #[test]

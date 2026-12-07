@@ -30,7 +30,8 @@ pub use auth::AuthService;
 pub use config::DeficitFinancingConfig;
 pub use csv_import::{
     BankCsvParseReport, CsvImportService, CsvImportSummary, ParsedBankRow, compute_csv_dedup_key,
-    parse_bank_csv, sanitize_csv_for_archive, strip_sensitive_account_info,
+    extract_bank_csv_ending_balance, parse_bank_csv, sanitize_csv_for_archive,
+    strip_sensitive_account_info,
 };
 pub use deficit_financing::{DeficitFinancingOffer, DeficitFinancingService};
 pub use error::ServiceError;

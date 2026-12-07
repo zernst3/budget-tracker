@@ -69,12 +69,9 @@ pub fn detect_institution_and_mask(
     filename: &str,
     content: &str,
 ) -> (Option<String>, Option<String>) {
+    let filename_lower = filename.to_ascii_lowercase();
     let header_sample: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
-    let combined_lower = format!(
-        "{}\n{}",
-        filename.to_ascii_lowercase(),
-        header_sample.to_ascii_lowercase()
-    );
+    let header_lower = header_sample.to_ascii_lowercase();
 
     let known_institutions: &[(&[&str], &str)] = &[
         (
@@ -84,8 +81,8 @@ pub fn detect_institution_and_mask(
         (&["synchrony", "syf"], "Synchrony"),
         (&["morgan stanley", "morganstanley"], "Morgan Stanley"),
         (&["fidelity"], "Fidelity"),
-        (&["vanguard"], "Vanguard"),
         (&["schwab", "charles schwab"], "Charles Schwab"),
+        (&["vanguard"], "Vanguard"),
         (&["chase", "jpmorgan"], "Chase"),
         (&["american express", "amex"], "American Express"),
         (&["capital one", "capitalone"], "Capital One"),
@@ -95,12 +92,24 @@ pub fn detect_institution_and_mask(
         (&["robinhood"], "Robinhood"),
     ];
 
-    let institution = known_institutions.iter().find_map(|(patterns, canonical)| {
-        patterns
-            .iter()
-            .any(|p| combined_lower.contains(p))
-            .then(|| (*canonical).to_owned())
-    });
+    // Check filename FIRST so holding names inside the CSV (e.g. "VANGUARD S&P
+    // 500 ETF" inside a Charles Schwab CSV) never override the brokerage name.
+    let institution = known_institutions
+        .iter()
+        .find_map(|(patterns, canonical)| {
+            patterns
+                .iter()
+                .any(|p| filename_lower.contains(p))
+                .then(|| (*canonical).to_owned())
+        })
+        .or_else(|| {
+            known_institutions.iter().find_map(|(patterns, canonical)| {
+                patterns
+                    .iter()
+                    .any(|p| header_lower.contains(p))
+                    .then(|| (*canonical).to_owned())
+            })
+        });
 
     // Prefer an explicit last-4 in the header/body (e.g. "XXXX4821", "****4821",
     // "Account Number: 1234564821", "Ending in 4821"), then fall back to the filename.
@@ -247,7 +256,7 @@ mod tests {
 
         let (s1_inst, s1_mask) = detect_institution_and_mask(
             "Roth Contributory IRA-Positions-2026-12-07 Charles Schwab Account 771.csv",
-            "",
+            "Symbol,Description\nVOO,VANGUARD S&P 500 ETF\n",
         );
         assert_eq!(s1_inst.as_deref(), Some("Charles Schwab"));
         assert_eq!(s1_mask.as_deref(), Some("771"));

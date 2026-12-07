@@ -535,6 +535,107 @@ fn infer_suggestion_hint(description: &str, category_col: &str, amount: Money) -
     None
 }
 
+/// Extract the latest ending cash balance from a checking or savings bank CSV
+/// (`BUDGET-MONEY-1`, `BUDGET-CASH-1`).
+///
+/// Checks in order:
+/// 1. Preamble summary lines containing `"ending balance"` (e.g. Bank of America
+///    `Ending balance as of 12/07/2026,,"4,250.55"`).
+/// 2. Transaction rows with a `Running Bal.` / `Running Balance` / `Balance`
+///    column, taking the balance from the latest-dated row.
+///
+/// Credit-card CSVs without a running/ending balance column return `None` so
+/// card balances are never mistaken for cash.
+#[must_use]
+pub fn extract_bank_csv_ending_balance(csv_text: &str) -> Option<Money> {
+    let text = csv_text.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = text.lines().collect();
+
+    // 1. Look for an explicit "Ending balance" summary row in the preamble.
+    for line in lines.iter().take(15) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("ending balance") {
+            let fields = split_csv_line(line);
+            if let Some(bal) = fields.iter().rev().find_map(|f| parse_csv_money(f)) {
+                return Some(bal);
+            }
+        }
+    }
+
+    // 2. Locate the transaction header and check for a Running Balance / Balance column.
+    let mut hdr_idx: Option<usize> = None;
+    let mut date_col: Option<usize> = None;
+    let mut bal_col: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate().take(20) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = split_csv_line(trimmed);
+        if let Some(map) = ColumnMap::from_header(&fields) {
+            hdr_idx = Some(idx);
+            date_col = map.date;
+            for (c_idx, raw) in fields.iter().enumerate() {
+                let h = raw.trim().to_ascii_lowercase();
+                if matches!(
+                    h.as_str(),
+                    "running bal."
+                        | "running bal"
+                        | "running balance"
+                        | "balance"
+                        | "ending balance"
+                ) {
+                    bal_col = Some(c_idx);
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    let (Some(h_idx), Some(d_col), Some(b_col)) = (hdr_idx, date_col, bal_col) else {
+        return None;
+    };
+
+    // Walk transaction rows and keep the Running Balance from the latest date.
+    // Determine whether the file is chronological (ascending) or reverse-chronological
+    // (descending) so ties on the latest date pick the final balance of that day.
+    let mut parsed: Vec<(NaiveDate, Money)> = Vec::new();
+    for line in lines.iter().skip(h_idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = split_csv_line(trimmed);
+        let date = fields.get(d_col).and_then(|s| parse_csv_date(s));
+        let bal = fields.get(b_col).and_then(|s| parse_csv_money(s));
+        if let (Some(d), Some(b)) = (date, bal) {
+            parsed.push((d, b));
+        }
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+
+    let is_descending = parsed.first().map(|(d, _)| *d) > parsed.last().map(|(d, _)| *d);
+    if is_descending {
+        // First row with the maximum date is the latest balance of that day.
+        let max_date = parsed.iter().map(|(d, _)| *d).max()?;
+        parsed
+            .into_iter()
+            .find(|(d, _)| *d == max_date)
+            .map(|(_, b)| b)
+    } else {
+        // Last row with the maximum date is the latest balance of that day.
+        let max_date = parsed.iter().map(|(d, _)| *d).max()?;
+        parsed
+            .into_iter()
+            .rev()
+            .find(|(d, _)| *d == max_date)
+            .map(|(_, b)| b)
+    }
+}
+
 /// Parse raw bank/credit-card CSV text into normalized rows.
 ///
 /// `account_tag` identifies the source file/account (e.g. `"chase_sapphire"`)
@@ -991,5 +1092,36 @@ Date,Description,Amount,Running Bal.
         assert_eq!(payee_report.rows.len(), 1);
         assert_eq!(payee_report.rows[0].amount, Money::from_minor(-1_899));
         assert_eq!(payee_report.rows[0].description, "SPOTIFY USA");
+    }
+
+    #[test]
+    fn extract_bank_csv_ending_balance_reads_bofa_summary_or_running_bal_and_skips_cards() {
+        let bofa_with_ending = "\
+Description,,Summary Amt.
+Beginning balance as of 12/01/2026,,\"5,100.00\"
+Ending balance as of 12/07/2026,,\"4,250.55\"
+
+Date,Description,Amount,Running Bal.
+12/01/2026,Beginning balance as of 12/01/2026,,\"5,100.00\"
+12/02/2026,CON EDISON BILL PAY,\"-142.80\",\"4,957.20\"
+";
+        assert_eq!(
+            extract_bank_csv_ending_balance(bofa_with_ending),
+            Some(Money::from_minor(425_055))
+        );
+
+        let running_only = "\
+Date,Description,Amount,Running Bal.
+12/01/2026,Opening,,\"5,100.00\"
+12/02/2026,GROCERY,\"-50.00\",\"5,050.00\"
+12/02/2026,COFFEE,\"-5.25\",\"5,044.75\"
+";
+        assert_eq!(
+            extract_bank_csv_ending_balance(running_only),
+            Some(Money::from_minor(504_475))
+        );
+
+        let credit_card = "Posted Date,Payee Name,Amount\n12/03/2026,SPOTIFY USA,-18.99\n";
+        assert_eq!(extract_bank_csv_ending_balance(credit_card), None);
     }
 }
