@@ -23,18 +23,27 @@ use crate::transaction::Transaction;
 /// Whether a transaction counts toward budget math (category spent, month net,
 /// free-to-spend) is decided here, keyed on status:
 ///   - [`TransactionStatus::Settled`] -> included,
-///   - [`TransactionStatus::Expected`] -> included (it reserves budget, `SPEC §4.10`),
-///   - [`TransactionStatus::Pending`] -> excluded (transient Plaid-seen, `SPEC §4.4`).
+///   - [`TransactionStatus::Expected`] -> included (manual pending/expected placeholder, `SPEC §4.10`),
+///   - [`TransactionStatus::Pending`] -> included in **Committed** math
+///     (updated with explicit sign-off per `ORCH-CONTEXT-OVERRIDE-1`, 2026-12-07).
 ///
-/// The deliberately-opposite handling of `pending` (excluded) and `expected`
-/// (included) is encoded in this one place. Every aggregation MUST call this
-/// rather than inlining a status filter.
+/// Every committed aggregation MUST call this rather than inlining a status filter.
+/// For **Actual (Closed Only)** totals, use [`counts_in_actual`].
 #[must_use]
 pub const fn counts_in_budget(status: TransactionStatus) -> bool {
     match status {
-        TransactionStatus::Settled | TransactionStatus::Expected => true,
-        TransactionStatus::Pending => false,
+        TransactionStatus::Settled | TransactionStatus::Expected | TransactionStatus::Pending => {
+            true
+        }
     }
+}
+
+/// `BUDGET-STATUS-DRIVES-INCLUSION-1` — whether a transaction counts in
+/// **Actual (Closed Only)** totals (`settled` only; excludes both manual
+/// `expected` placeholders and API-synced `pending` authorizations).
+#[must_use]
+pub const fn counts_in_actual(status: TransactionStatus) -> bool {
+    matches!(status, TransactionStatus::Settled)
 }
 
 /// The settlement state of a fixed category, for [`fixed_category_spent`].
@@ -343,7 +352,11 @@ mod tests {
         // BUDGET-STATUS-DRIVES-INCLUSION-1: enumerate all three statuses.
         assert!(counts_in_budget(TransactionStatus::Settled));
         assert!(counts_in_budget(TransactionStatus::Expected));
-        assert!(!counts_in_budget(TransactionStatus::Pending));
+        assert!(counts_in_budget(TransactionStatus::Pending));
+
+        assert!(counts_in_actual(TransactionStatus::Settled));
+        assert!(!counts_in_actual(TransactionStatus::Expected));
+        assert!(!counts_in_actual(TransactionStatus::Pending));
     }
 
     #[test]

@@ -26,18 +26,26 @@ pub mod auth;
 pub mod conn;
 pub mod dividend_sources;
 pub mod error;
+pub mod lunch_money;
 pub mod market_data;
 pub mod plaid;
 pub mod portfolio_sources;
 pub mod repositories;
+pub mod snaptrade;
 pub mod uow;
 pub mod upsert;
 
 // Re-export the concrete repository impls + the unit-of-work primitive at the
 // crate root so the application edge wires them without deep paths.
+pub use lunch_money::{
+    LUNCH_MONEY_API_BASE, LunchMoneyAccountHealth, LunchMoneyClient, LunchMoneySyncPayload,
+    LunchMoneyTransaction, parse_lunch_money_plaid_accounts_json,
+    parse_lunch_money_transactions_json,
+};
 pub use repositories::budgets::PostgresBudgetRepository;
 pub use repositories::dividend_events::PostgresDividendEventCache;
 pub use repositories::drip_applications::PostgresDripApplicationRepository;
+pub use repositories::external_sync_connections::PostgresExternalSyncConnectionRepository;
 pub use repositories::funds::PostgresFundRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;
@@ -46,6 +54,10 @@ pub use repositories::review_runs::PostgresReviewRunRepository;
 pub use repositories::transactions::PostgresTransactionRepository;
 pub use repositories::users::PostgresUserRepository;
 pub use repositories::webauthn_credentials::PostgresWebauthnCredentialRepository;
+pub use snaptrade::{
+    SNAPTRADE_API_BASE, SnapTradeAccountSnapshot, SnapTradeClient, SnapTradeHolding,
+    SnapTradeSyncPayload, parse_snaptrade_positions_json,
+};
 pub use uow::{SeaOrmUow, SeaOrmUowProvider};
 
 // Manual (user-entered) portfolio sources for AI Portfolio Insights

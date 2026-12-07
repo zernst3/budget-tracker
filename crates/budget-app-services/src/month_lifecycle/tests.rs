@@ -1407,15 +1407,24 @@ async fn pending_transactions_are_excluded_from_the_rollover_net() {
     income.income_kind = Some(IncomeKind::Budgeted);
     push_txn(&h, income);
 
-    // A settled -$50 expense (counts) and a pending -$500 expense (excluded).
+    // A settled -$50 expense (counts), an in-month pending -$500 expense
+    // (counts in committed per BUDGET-STATUS-DRIVES-INCLUSION-1 override), and
+    // a last-business-day pending -$200 expense (Fri Jan 30, deferred to Feb).
     let mut settled = base_txn(&h, jan.id, Money::from_major(-50));
     settled.category_id = Some(exp_cat);
     push_txn(&h, settled);
 
-    let mut pending = base_txn(&h, jan.id, Money::from_major(-500));
-    pending.category_id = Some(exp_cat);
-    pending.status = TransactionStatus::Pending;
-    push_txn(&h, pending);
+    let mut pending_in_month = base_txn(&h, jan.id, Money::from_major(-500));
+    pending_in_month.category_id = Some(exp_cat);
+    pending_in_month.status = TransactionStatus::Pending;
+    pending_in_month.date = chrono::NaiveDate::from_ymd_opt(2026, 1, 15).expect("valid date");
+    push_txn(&h, pending_in_month);
+
+    let mut pending_last_bday = base_txn(&h, jan.id, Money::from_major(-200));
+    pending_last_bday.category_id = Some(exp_cat);
+    pending_last_bday.status = TransactionStatus::Pending;
+    pending_last_bday.date = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).expect("valid date");
+    push_txn(&h, pending_last_bday);
 
     h.service
         .ensure_current_month(h.user_id, ny_noon(2026, 2, 8))
@@ -1436,8 +1445,8 @@ async fn pending_transactions_are_excluded_from_the_rollover_net() {
         .expect("rollover");
     assert_eq!(
         rollover.amount,
-        Money::from_major(-50),
-        "pending excluded: only the settled -$50 nets"
+        Money::from_major(-550),
+        "in-month pending counts in committed (-$50 + -$500); last-business-day pending (-$200) is deferred to Feb"
     );
 }
 

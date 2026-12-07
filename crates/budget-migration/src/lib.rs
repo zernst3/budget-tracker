@@ -49,6 +49,7 @@ mod m0006_transfer_flag;
 mod m0007_portfolio_insights;
 mod m0008_drip_realtime;
 mod m0009_category_effective_until;
+mod m0010_external_sync_health;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -69,6 +70,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0007_portfolio_insights::Migration),
             Box::new(m0008_drip_realtime::Migration),
             Box::new(m0009_category_effective_until::Migration),
+            Box::new(m0010_external_sync_health::Migration),
         ]
     }
 }

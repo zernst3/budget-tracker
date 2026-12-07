@@ -303,7 +303,7 @@ mod mapper_round_trips {
     }
 
     #[test]
-    fn transaction_pending_status_excluded_from_budget() {
+    fn transaction_pending_status_counts_in_committed_but_not_actual() {
         let m = sample_txn_model(
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -316,8 +316,12 @@ mod mapper_round_trips {
         let domain = transactions_mapper::model_to_domain(m).expect("mapper succeeds");
         assert_eq!(domain.status, TransactionStatus::Pending);
         assert!(
-            !domain.counts_in_budget(),
-            "pending must be excluded (BUDGET-STATUS-DRIVES-INCLUSION-1)"
+            domain.counts_in_budget(),
+            "pending counts in committed (BUDGET-STATUS-DRIVES-INCLUSION-1 override)"
+        );
+        assert!(
+            !budget_domain::counts_in_actual(domain.status),
+            "pending stays out of Actual (Closed Only)"
         );
     }
 
@@ -342,12 +346,12 @@ mod mapper_round_trips {
     #[test]
     fn all_three_statuses_map_through_domain_predicate() {
         // Validate the full inclusion matrix in one compact table.
-        let cases: &[(transactions::TransactionStatus, bool)] = &[
-            (transactions::TransactionStatus::Settled, true),
-            (transactions::TransactionStatus::Expected, true),
-            (transactions::TransactionStatus::Pending, false),
+        let cases: &[(transactions::TransactionStatus, bool, bool)] = &[
+            (transactions::TransactionStatus::Settled, true, true),
+            (transactions::TransactionStatus::Expected, true, false),
+            (transactions::TransactionStatus::Pending, true, false),
         ];
-        for (entity_status, expected_counts) in cases {
+        for (entity_status, expected_committed, expected_actual) in cases {
             let m = sample_txn_model(
                 Uuid::new_v4(),
                 Uuid::new_v4(),
@@ -360,8 +364,13 @@ mod mapper_round_trips {
             let domain = transactions_mapper::model_to_domain(m).expect("mapper ok");
             assert_eq!(
                 domain.counts_in_budget(),
-                *expected_counts,
-                "status {entity_status:?}: expected counts_in_budget={expected_counts}",
+                *expected_committed,
+                "status {entity_status:?}: expected counts_in_budget={expected_committed}",
+            );
+            assert_eq!(
+                budget_domain::counts_in_actual(domain.status),
+                *expected_actual,
+                "status {entity_status:?}: expected counts_in_actual={expected_actual}",
             );
         }
     }

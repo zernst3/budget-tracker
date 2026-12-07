@@ -61,7 +61,7 @@ use budget_domain::error::DomainError;
 use budget_domain::ids::{MonthId, UserId};
 use budget_domain::money::Money;
 use budget_domain::month::Month;
-use budget_domain::predicates::{counts_in_budget, counts_in_month_expense_remaining};
+use budget_domain::predicates::{counts_in_actual, counts_in_month_expense_remaining};
 use budget_domain::repositories::{
     BudgetRepository, FundRepository, MonthRepository, TransactionRepository,
 };
@@ -121,7 +121,7 @@ fn expense_remaining_sum(
 fn actual_income_sum(transactions: &[Transaction]) -> Money {
     transactions
         .iter()
-        .filter(|t| counts_in_budget(t.status))
+        .filter(|t| counts_in_actual(t.status))
         .filter(|t| t.is_income())
         .map(|t| t.amount)
         .sum()
@@ -137,7 +137,7 @@ fn actual_income_sum(transactions: &[Transaction]) -> Money {
 fn budgeted_income_sum(transactions: &[Transaction]) -> Money {
     transactions
         .iter()
-        .filter(|t| counts_in_budget(t.status))
+        .filter(|t| counts_in_actual(t.status))
         .filter(|t| t.income_kind == Some(IncomeKind::Budgeted))
         .map(|t| t.amount)
         .sum()
@@ -469,12 +469,14 @@ impl MonthLifecycleService {
     }
 }
 
-/// Returns `true` when an unmatched `expected` transaction was initiated on or
-/// after the last US bank business day of `(year, month)` so its effective
-/// pending month is the following month.
+/// Returns `true` when an open unposted transaction (`Pending`, or unmatched
+/// `Expected`) was initiated on or after the last US bank business day of
+/// `(year, month)` so its effective pending month is the following month.
 #[must_use]
 fn is_pending_deferred_past_month(t: &Transaction, year: i32, month: i32) -> bool {
-    if t.status != TransactionStatus::Expected || t.is_matched_placeholder() {
+    let is_open_pending = t.status == TransactionStatus::Pending
+        || (t.status == TransactionStatus::Expected && !t.is_matched_placeholder());
+    if !is_open_pending {
         return false;
     }
     let eff = budget_domain::effective_pending_month_date(t.date);

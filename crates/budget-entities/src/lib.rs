@@ -29,6 +29,7 @@ pub mod cash_balances;
 pub mod categories;
 pub mod dividend_events;
 pub mod drip_applications;
+pub mod external_sync_connections;
 pub mod funds;
 pub mod months;
 pub mod paycheck_config;

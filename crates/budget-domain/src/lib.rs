@@ -25,6 +25,7 @@ pub mod budget;
 pub mod category;
 pub mod enums;
 pub mod error;
+pub mod external_sync;
 pub mod fund;
 pub mod ids;
 pub mod money;
@@ -58,6 +59,11 @@ pub use enums::{
     TransactionSource, TransactionStatus,
 };
 pub use error::{DomainError, RepositoryError, ValidationError};
+pub use external_sync::{
+    BalanceDriftAssessment, DRIFT_PCT_THRESHOLD, DRIFT_USD_THRESHOLD, ExternalConnectionStatus,
+    ExternalSyncConnection, ExternalSyncConnectionId, ExternalSyncConnectionRepository,
+    ExternalSyncProvider, STALE_SYNC_DAYS, evaluate_balance_drift,
+};
 pub use fund::Fund;
 pub use ids::{
     AccountId, BudgetId, CategoryId, CategoryKey, DividendEventId, DripApplicationId, FundId,
@@ -80,7 +86,7 @@ pub use portfolio::{
     ReviewTerminalState, ShareProvenance, Ticker, UnverifiedReason, ValidationOutcome,
 };
 pub use predicates::{
-    FixedSettlement, counts_in_budget, counts_in_month_expense_remaining,
+    FixedSettlement, counts_in_actual, counts_in_budget, counts_in_month_expense_remaining,
     effective_pending_month_date, envelope_category_spent, fixed_category_spent,
     last_business_day_of_month, plaid_category_suggests_income, plaid_category_suggests_transfer,
 };

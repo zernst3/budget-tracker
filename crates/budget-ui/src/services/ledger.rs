@@ -1057,10 +1057,10 @@ mod tests {
     }
 
     #[test]
-    fn pending_income_and_rollover_are_excluded_from_day_totals_but_present_in_rows() {
+    fn pending_counts_in_committed_while_income_and_rollover_are_excluded_from_day_totals() {
         let cat = CategoryId::generate();
         let mut pending = txn(day(2026, 7, 5), Some(cat), Money::from_minor(-5_000));
-        pending.status = TransactionStatus::Pending; // excluded from budget math
+        pending.status = TransactionStatus::Pending; // counts in committed per BUDGET-STATUS-DRIVES-INCLUSION-1
         let mut income = txn(day(2026, 7, 5), Some(cat), Money::from_minor(300_000));
         income.income_kind = Some(IncomeKind::Budgeted); // excluded from expense total
         let mut rollover = txn(day(2026, 7, 1), Some(cat), Money::from_minor(21_200));
@@ -1071,12 +1071,12 @@ mod tests {
         let names: HashMap<CategoryId, String> = HashMap::new();
         let (days, month_total) = build_days(&txns, &names, &[]);
 
-        // The only expense counted is the real -$12.34, on July 5.
-        assert_eq!(month_total, Money::from_minor(-1_234));
+        // Committed expense total includes both the real -$12.34 and pending -$50.00.
+        assert_eq!(month_total, Money::from_minor(-6_234));
         assert_eq!(month_total.as_decimal(), oracle_month_expense(&txns));
 
-        // But every row (including pending / income / rollover) is still RETURNED
-        // for the child table, flagged appropriately.
+        // Every row (including pending / income / rollover) is returned for the
+        // child table, flagged appropriately.
         let total_rows: usize = days.iter().map(|d| d.transactions.len()).sum();
         assert_eq!(total_rows, 4, "all rows surfaced, none hidden");
         let day5 = days
@@ -1086,7 +1086,7 @@ mod tests {
         assert!(
             day5.transactions
                 .iter()
-                .any(|t| t.status == "pending" && !t.counts_in_budget)
+                .any(|t| t.status == "pending" && t.counts_in_budget)
         );
         assert!(day5.transactions.iter().any(|t| t.is_income));
         let day1 = days

@@ -115,7 +115,7 @@ const CATEGORY_SPENT_SQL: &str = "SELECT category_id, SUM(amount) AS spent \
      FROM transactions \
      WHERE month_id = $1 \
        AND category_id IS NOT NULL \
-       AND status IN ('settled', 'expected') \
+       AND status IN ('settled', 'expected', 'pending') \
        AND matched_transaction_id IS NULL \
        AND is_fund_draw = false \
        AND id NOT IN ( \
@@ -340,6 +340,6 @@ mod sql_tests {
         // one while adding the transfer filter).
         assert!(CATEGORY_SPENT_SQL.contains("is_fund_draw = false"));
         assert!(CATEGORY_SPENT_SQL.contains("matched_transaction_id IS NULL"));
-        assert!(CATEGORY_SPENT_SQL.contains("status IN ('settled', 'expected')"));
+        assert!(CATEGORY_SPENT_SQL.contains("status IN ('settled', 'expected', 'pending')"));
     }
 }
