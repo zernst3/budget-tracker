@@ -33,7 +33,7 @@ use budget_domain::auth::SecretVault;
 use budget_domain::money::Money;
 use budget_domain::portfolio::AdvisorError;
 
-use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET, redact, summarize_gemini_error};
+use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET};
 use super::wire::GeminiResponse;
 
 /// Outflows at or above this exact dollar amount ($500.00) are eligible to be
@@ -263,33 +263,15 @@ impl GeminiTriageSuggester {
             base = GEMINI_API_BASE,
             model = self.model_id,
         );
-        let response = self
-            .http
-            .post(&url)
-            .header("x-goog-api-key", api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), api_key)))?;
-
-        let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini triage rate limited");
-            return Err(AdvisorError::RateLimited(format!("gemini http {status}")));
-        }
-        if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini triage api error");
-            return Err(AdvisorError::Api(format!("gemini http {status}")));
-        }
-
-        let raw_body = response
-            .text()
-            .await
-            .map_err(|e| AdvisorError::Api(redact(&e.to_string(), api_key)))?;
+        let raw_body = super::post_gemini_json_with_retry(
+            &self.http,
+            &url,
+            api_key,
+            &self.model_id,
+            "triage",
+            &body,
+        )
+        .await?;
         parse_triage_gemini_response(&raw_body)
     }
 }

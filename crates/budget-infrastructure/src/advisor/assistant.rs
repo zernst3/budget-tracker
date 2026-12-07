@@ -22,7 +22,7 @@ use budget_domain::auth::SecretVault;
 use budget_domain::money::Money;
 use budget_domain::portfolio::AdvisorError;
 
-use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET, redact, summarize_gemini_error};
+use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET};
 use super::triage::{TriageLearnedExample, TriagePromptCategory, TriagePromptFund};
 use super::wire::GeminiResponse;
 
@@ -205,33 +205,15 @@ impl GeminiBudgetAssistant {
             base = GEMINI_API_BASE,
             model = self.model_id,
         );
-        let response = self
-            .http
-            .post(&url)
-            .header("x-goog-api-key", api_key.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), &api_key)))?;
-
-        let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, &api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini assistant rate limited");
-            return Err(AdvisorError::RateLimited(format!("gemini http {status}")));
-        }
-        if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, &api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini assistant api error");
-            return Err(AdvisorError::Api(format!("gemini http {status}")));
-        }
-
-        let raw_body = response
-            .text()
-            .await
-            .map_err(|e| AdvisorError::Api(redact(&e.to_string(), &api_key)))?;
+        let raw_body = super::post_gemini_json_with_retry(
+            &self.http,
+            &url,
+            api_key.as_str(),
+            &self.model_id,
+            "assistant",
+            &body,
+        )
+        .await?;
         let wire = parse_assistant_gemini_response(&raw_body)?;
         Ok(validate_and_normalize_proposal(wire, ctx))
     }

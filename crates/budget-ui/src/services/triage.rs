@@ -832,32 +832,88 @@ async fn run_triage_suggester(
         PortfolioAdvisorMode::Real { vault } => {
             let allowed = allowed_model_ids();
             let override_env = std::env::var("GEMINI_TRIAGE_MODEL_ID").ok();
-            let Some(model_id) = resolve_triage_model_id(&allowed, override_env.as_deref()) else {
+            let candidates = resolve_triage_model_candidates(&allowed, override_env.as_deref());
+            if candidates.is_empty() {
                 return Err(dioxus::prelude::ServerFnError::ServerError {
                     message: "no Gemini model configured in GEMINI_MODEL_IDS".to_owned(),
                     code: 503,
                     details: None,
                 });
-            };
-            let suggester = GeminiTriageSuggester::new(Arc::clone(vault), model_id.clone());
-            let out = suggester
-                .suggest_with_history(&prompt_rows, &prompt_cats, &prompt_funds, learned_examples)
-                .await
-                .map_err(|e| {
-                    let code = match e {
-                        budget_domain::portfolio::AdvisorError::RateLimited(_) => 429,
-                        budget_domain::portfolio::AdvisorError::Unavailable(_) => 503,
-                        _ => 500,
-                    };
-                    dioxus::prelude::ServerFnError::ServerError {
-                        message: e.to_string(),
-                        code,
-                        details: None,
+            }
+            let mut last_err: Option<budget_domain::portfolio::AdvisorError> = None;
+            for model_id in candidates {
+                let suggester = GeminiTriageSuggester::new(Arc::clone(vault), model_id.clone());
+                match suggester
+                    .suggest_with_history(
+                        &prompt_rows,
+                        &prompt_cats,
+                        &prompt_funds,
+                        learned_examples,
+                    )
+                    .await
+                {
+                    Ok(out) => return Ok((out, model_id)),
+                    Err(
+                        e @ (budget_domain::portfolio::AdvisorError::Unavailable(_)
+                        | budget_domain::portfolio::AdvisorError::RateLimited(_)),
+                    ) => {
+                        tracing::warn!(model = %model_id, error = %e, "gemini triage model unavailable; trying next fallback");
+                        last_err = Some(e);
                     }
-                })?;
-            Ok((out, model_id))
+                    Err(e) => {
+                        return Err(dioxus::prelude::ServerFnError::ServerError {
+                            message: e.to_string(),
+                            code: 500,
+                            details: None,
+                        });
+                    }
+                }
+            }
+            let (code, message) = match last_err {
+                Some(budget_domain::portfolio::AdvisorError::RateLimited(_)) => (
+                    429,
+                    "Gemini is temporarily rate-limited across configured models. Please try again in a few seconds.".to_owned(),
+                ),
+                Some(e) => (
+                    503,
+                    format!(
+                        "Gemini is temporarily unavailable across configured models ({e}). Please try again in a few seconds."
+                    ),
+                ),
+                None => (
+                    503,
+                    "no Gemini model configured in GEMINI_MODEL_IDS".to_owned(),
+                ),
+            };
+            Err(dioxus::prelude::ServerFnError::ServerError {
+                message,
+                code,
+                details: None,
+            })
         }
     }
+}
+
+/// Resolve the ordered list of Gemini model candidates (primary + fallbacks)
+/// so a transient 503/429 on the lite model transparently falls back to the
+/// next configured allow-listed model.
+#[cfg(feature = "server")]
+pub(crate) fn resolve_triage_model_candidates(
+    allowed: &[String],
+    override_env: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(primary) = resolve_triage_model_id(allowed, override_env) {
+        out.push(primary);
+    }
+    // Prefer faster/lighter fallbacks next (reverse of allow-list when ordered
+    // strongest-first, keeping deduplicated order).
+    for m in allowed.iter().rev() {
+        if !out.iter().any(|existing| existing == m) {
+            out.push(m.clone());
+        }
+    }
+    out
 }
 
 /// Resolve the Gemini model id for pending-triage auto-fill
@@ -947,6 +1003,31 @@ mod tests {
         assert_eq!(
             resolve_triage_model_id(&allowed, Some("unlisted-model")).as_deref(),
             Some("gemini-3.5-flash-lite")
+        );
+    }
+
+    #[test]
+    fn resolve_triage_model_candidates_orders_primary_then_fallbacks_without_duplicates() {
+        let allowed = vec![
+            "gemini-4-hydrogen".to_owned(),
+            "gemini-3.8-flash".to_owned(),
+            "gemini-3.5-flash-lite".to_owned(),
+        ];
+        assert_eq!(
+            resolve_triage_model_candidates(&allowed, None),
+            vec![
+                "gemini-3.5-flash-lite".to_owned(),
+                "gemini-3.8-flash".to_owned(),
+                "gemini-4-hydrogen".to_owned(),
+            ]
+        );
+        assert_eq!(
+            resolve_triage_model_candidates(&allowed, Some("gemini-3.8-flash")),
+            vec![
+                "gemini-3.8-flash".to_owned(),
+                "gemini-3.5-flash-lite".to_owned(),
+                "gemini-4-hydrogen".to_owned(),
+            ]
         );
     }
 

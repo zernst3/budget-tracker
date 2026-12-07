@@ -382,7 +382,7 @@ async fn run_assistant_proposer(
 
     use crate::server_state::PortfolioAdvisorMode;
     use crate::services::portfolio_review::allowed_model_ids;
-    use crate::services::triage::resolve_triage_model_id;
+    use crate::services::triage::resolve_triage_model_candidates;
 
     match advisor_mode {
         PortfolioAdvisorMode::Mock => Ok((
@@ -392,27 +392,56 @@ async fn run_assistant_proposer(
         PortfolioAdvisorMode::Real { vault } => {
             let allowed = allowed_model_ids();
             let override_env = std::env::var("GEMINI_TRIAGE_MODEL_ID").ok();
-            let Some(model_id) = resolve_triage_model_id(&allowed, override_env.as_deref()) else {
+            let candidates = resolve_triage_model_candidates(&allowed, override_env.as_deref());
+            if candidates.is_empty() {
                 return Err(dioxus::prelude::ServerFnError::ServerError {
                     message: "no Gemini model configured in GEMINI_MODEL_IDS".to_owned(),
                     code: 503,
                     details: None,
                 });
-            };
-            let assistant = GeminiBudgetAssistant::new(Arc::clone(vault), model_id.clone());
-            let proposal = assistant.propose(instruction, ctx).await.map_err(|e| {
-                let code = match e {
-                    budget_domain::portfolio::AdvisorError::RateLimited(_) => 429,
-                    budget_domain::portfolio::AdvisorError::Unavailable(_) => 503,
-                    _ => 500,
-                };
-                dioxus::prelude::ServerFnError::ServerError {
-                    message: e.to_string(),
-                    code,
-                    details: None,
+            }
+            let mut last_err: Option<budget_domain::portfolio::AdvisorError> = None;
+            for model_id in candidates {
+                let assistant = GeminiBudgetAssistant::new(Arc::clone(vault), model_id.clone());
+                match assistant.propose(instruction, ctx).await {
+                    Ok(proposal) => return Ok((proposal, model_id)),
+                    Err(
+                        e @ (budget_domain::portfolio::AdvisorError::Unavailable(_)
+                        | budget_domain::portfolio::AdvisorError::RateLimited(_)),
+                    ) => {
+                        tracing::warn!(model = %model_id, error = %e, "gemini assistant model unavailable; trying next fallback");
+                        last_err = Some(e);
+                    }
+                    Err(e) => {
+                        return Err(dioxus::prelude::ServerFnError::ServerError {
+                            message: e.to_string(),
+                            code: 500,
+                            details: None,
+                        });
+                    }
                 }
-            })?;
-            Ok((proposal, model_id))
+            }
+            let (code, message) = match last_err {
+                Some(budget_domain::portfolio::AdvisorError::RateLimited(_)) => (
+                    429,
+                    "Gemini is temporarily rate-limited across configured models. Please try again in a few seconds.".to_owned(),
+                ),
+                Some(e) => (
+                    503,
+                    format!(
+                        "Gemini is temporarily unavailable across configured models ({e}). Please try again in a few seconds."
+                    ),
+                ),
+                None => (
+                    503,
+                    "no Gemini model configured in GEMINI_MODEL_IDS".to_owned(),
+                ),
+            };
+            Err(dioxus::prelude::ServerFnError::ServerError {
+                message,
+                code,
+                details: None,
+            })
         }
     }
 }
