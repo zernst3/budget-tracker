@@ -214,6 +214,13 @@ pub struct AccountSummaryRowDto {
     pub est_annual_div: Option<String>,
     /// Account-level current yield % (`est_annual_div / market_value * 100`, 2 dp).
     pub current_yield_pct: Option<String>,
+    /// `true` when any holding in this account uses estimated shares (DRIP /
+    /// payroll) or an estimated price (S&P 500 proxy / CSV baseline).
+    #[serde(default)]
+    pub has_estimates: bool,
+    /// Human-readable reason for the `(Est.)` badge tooltip.
+    #[serde(default)]
+    pub estimate_reason: Option<String>,
 }
 
 /// Aggregate net worth, all fields decimal strings.
@@ -696,6 +703,8 @@ pub fn compute_account_summaries(
         has_priced_cost_basis: bool,
         est_annual_div: Decimal,
         has_div: bool,
+        has_proxy_price: bool,
+        has_est_shares: bool,
     }
 
     let mut map: BTreeMap<String, Acc> = BTreeMap::new();
@@ -715,8 +724,19 @@ pub fn compute_account_summaries(
             has_priced_cost_basis: false,
             est_annual_div: Decimal::ZERO,
             has_div: false,
+            has_proxy_price: false,
+            has_est_shares: false,
         });
         entry.holding_count += 1;
+        if p.shares_estimated {
+            entry.has_est_shares = true;
+        }
+        if matches!(
+            p.provenance.as_deref(),
+            Some("market:sp500_proxy" | "manual")
+        ) {
+            entry.has_proxy_price = true;
+        }
         let mv = p
             .market_value
             .as_deref()
@@ -776,6 +796,8 @@ pub fn compute_account_summaries(
             has_priced_cost_basis: false,
             est_annual_div: Decimal::ZERO,
             has_div: false,
+            has_proxy_price: false,
+            has_est_shares: false,
         });
         *entry.cash.get_or_insert(Decimal::ZERO) += bal;
     }
@@ -832,6 +854,20 @@ pub fn compute_account_summaries(
                 (None, None)
             };
 
+            let has_estimates = acc.has_proxy_price || acc.has_est_shares;
+            let estimate_reason = match (acc.has_proxy_price, acc.has_est_shares) {
+                (true, true) => Some(
+                    "Includes S&P 500 proxy pricing and DRIP/payroll share estimates".to_owned(),
+                ),
+                (true, false) => {
+                    Some("Estimated from CSV value scaled by S&P 500 (SPY) swings".to_owned())
+                }
+                (false, true) => {
+                    Some("Includes DRIP / payroll estimated shares since last upload".to_owned())
+                }
+                (false, false) => None,
+            };
+
             AccountSummaryRowDto {
                 account_label,
                 account_type: acc.account_type,
@@ -845,6 +881,8 @@ pub fn compute_account_summaries(
                 unrealized_gain_loss_pct,
                 est_annual_div,
                 current_yield_pct,
+                has_estimates,
+                estimate_reason,
             }
         })
         .collect()

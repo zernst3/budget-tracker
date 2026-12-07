@@ -293,8 +293,9 @@ fn async_stream_ticks(
         }
         match rx.recv().await {
             Ok(_) => {
-                // Coalesce bursty trade ticks to at most 1 browser refresh every 3s.
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                // Coalesce bursty trade ticks to at most 1 browser update per second
+                // (zero Finnhub REST calls — served from CachedMarketDataProvider + WS).
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 while rx.try_recv().is_ok() {}
                 let ev = Event::default().event("tick").data("updated");
                 Some((Ok(ev), (rx, true)))

@@ -822,7 +822,16 @@ fn AggregateAccountTable(
                                         div { class: "account-cell-title", "{s.account_label}" }
                                         div { class: "account-cell-sub", "{sub}" }
                                     }
-                                    td { class: "amount", "{mv_txt}" }
+                                    td { class: "amount",
+                                        "{mv_txt}"
+                                        if s.has_estimates {
+                                            span {
+                                                class: "badge-mini badge-mini--est",
+                                                title: "{s.estimate_reason.clone().unwrap_or_else(|| \"Estimated value\".to_owned())}",
+                                                "(Est.)"
+                                            }
+                                        }
+                                    }
                                     td { class: "{today_cls}", "{today_txt}" }
                                     td { class: "{gain_cls}", "{gain_txt}" }
                                     td { class: "amount", "{cost_txt}" }
@@ -836,7 +845,16 @@ fn AggregateAccountTable(
                 tfoot {
                     tr { class: "portfolio-total-row",
                         td { strong { "Portfolio Total" } }
-                        td { class: "amount", strong { "${fmt_decimal_2dp(tot_mv)}" } }
+                        td { class: "amount",
+                            strong { "${fmt_decimal_2dp(tot_mv)}" }
+                            if summaries.iter().any(|s| s.has_estimates) {
+                                span {
+                                    class: "badge-mini badge-mini--est",
+                                    title: "Includes one or more accounts with S&P 500 proxy or DRIP/payroll estimates",
+                                    "(Est.)"
+                                }
+                            }
+                        }
                         td { class: "{tot_today_cls}", strong { "{tot_today_txt}" } }
                         td { class: "{tot_gain_cls}", strong { "{tot_gain_txt}" } }
                         td { class: "amount",
@@ -975,7 +993,21 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>) -> Element {
                                                             span { class: "badge-mini", " DRIP" }
                                                         }
                                                     }
-                                                    td { class: "amount", "{mv_txt}" }
+                                                    td { class: "amount",
+                                                        "{mv_txt}"
+                                                        if p.shares_estimated
+                                                            || matches!(
+                                                                p.provenance.as_deref(),
+                                                                Some("market:sp500_proxy" | "manual")
+                                                            )
+                                                        {
+                                                            span {
+                                                                class: "badge-mini badge-mini--est",
+                                                                title: "Estimated value (S&P 500 proxy or DRIP/payroll estimate)",
+                                                                "(Est.)"
+                                                            }
+                                                        }
+                                                    }
                                                     td { class: "{today_cls}", "{today_txt}" }
                                                     td { class: "amount",
                                                         div { "{last_price}" }
