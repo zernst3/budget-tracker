@@ -154,7 +154,10 @@ fn ProposalPreview(
     on_confirm: EventHandler<MouseEvent>,
     on_cancel: EventHandler<MouseEvent>,
 ) -> Element {
-    let is_clarify = matches!(proposal.action, BudgetActionDto::Clarify { .. });
+    let is_read_only = matches!(
+        proposal.action,
+        BudgetActionDto::Clarify { .. } | BudgetActionDto::AnswerQuestion { .. }
+    );
     let details = format_action_details(&proposal.action);
 
     let batch_items = match &proposal.action {
@@ -186,7 +189,7 @@ fn ProposalPreview(
                 }
             }
             div { class: "assistant-proposal__actions",
-                if !is_clarify {
+                if !is_read_only {
                     button {
                         class: "triage-btn",
                         r#type: "button",
@@ -200,7 +203,7 @@ fn ProposalPreview(
                     r#type: "button",
                     disabled: confirming,
                     onclick: move |e| on_cancel.call(e),
-                    if is_clarify { "Dismiss" } else { "Cancel" }
+                    if is_read_only { "Dismiss" } else { "Cancel" }
                 }
             }
         }
@@ -256,6 +259,27 @@ fn format_action_details(action: &BudgetActionDto) -> String {
             real_desc,
             ..
         } => format!("Match placeholder \"{placeholder_desc}\" -> \"{real_desc}\""),
+        BudgetActionDto::CreateSettledTransaction {
+            date,
+            amount,
+            description,
+            category_name,
+            ..
+        } => format!(
+            "Settled expense · {date} · -{amt} · {category_name} · \"{description}\"",
+            amt = fmt_currency(*amount)
+        ),
+        BudgetActionDto::DeleteTransaction {
+            description,
+            amount,
+            ..
+        } => format!(
+            "Delete transaction · {} · \"{description}\"",
+            fmt_currency(*amount)
+        ),
+        BudgetActionDto::AnswerQuestion { .. } => {
+            "Answered from Budget Tracker documentation".to_owned()
+        }
         BudgetActionDto::Clarify { .. } => "Clarification needed (no changes queued)".to_owned(),
     }
 }

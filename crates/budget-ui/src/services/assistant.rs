@@ -102,6 +102,36 @@ pub enum BudgetActionDto {
         /// Description of the settled transaction (for review display).
         real_desc: String,
     },
+    /// Record a manual settled (`status='settled'`) expense so it counts in
+    /// both Actual (Closed Only) and Committed immediately.
+    CreateSettledTransaction {
+        /// ISO `YYYY-MM-DD` date.
+        date: String,
+        /// Positive expense magnitude.
+        amount: Money,
+        /// Merchant/item description.
+        description: String,
+        /// Category id.
+        category_id: String,
+        /// Category display name for preview.
+        category_name: String,
+        /// Optional comment.
+        comment: Option<String>,
+    },
+    /// Delete a user-owned non-rollover transaction in an open month.
+    DeleteTransaction {
+        /// Target transaction id.
+        transaction_id: String,
+        /// Description shown in confirmation preview.
+        description: String,
+        /// Signed amount shown in confirmation preview.
+        amount: Money,
+    },
+    /// Direct plain-English answer grounded in embedded documentation + live context.
+    AnswerQuestion {
+        /// Answer text.
+        answer: String,
+    },
     /// Assistant could not safely construct a mutation and asks for clarity.
     Clarify {
         /// Plain-English clarification message.
@@ -557,6 +587,37 @@ fn proposal_to_dto(
                 real_desc,
             }
         }
+        AssistantAction::CreateSettledTransaction {
+            date,
+            amount,
+            description,
+            category_id,
+            comment,
+        } => {
+            let category_name = ctx
+                .categories
+                .iter()
+                .find(|c| c.id == category_id)
+                .map_or_else(|| "Other".to_owned(), |c| c.name.clone());
+            BudgetActionDto::CreateSettledTransaction {
+                date: date.to_string(),
+                amount,
+                description,
+                category_id,
+                category_name,
+                comment,
+            }
+        }
+        AssistantAction::DeleteTransaction {
+            transaction_id,
+            description,
+            amount,
+        } => BudgetActionDto::DeleteTransaction {
+            transaction_id,
+            description,
+            amount,
+        },
+        AssistantAction::AnswerQuestion { answer } => BudgetActionDto::AnswerQuestion { answer },
         AssistantAction::Clarify { question } => BudgetActionDto::Clarify { question },
     };
 
@@ -577,8 +638,32 @@ async fn execute_confirmed_action(
 ) -> Result<String, dioxus::prelude::ServerFnError> {
     let now = chrono::Utc::now();
     match action {
-        BudgetActionDto::Clarify { .. } => {
-            Err(bad_request("clarification proposals cannot be executed"))
+        BudgetActionDto::AnswerQuestion { .. } | BudgetActionDto::Clarify { .. } => Err(
+            bad_request("read-only assistant responses cannot be executed"),
+        ),
+        BudgetActionDto::CreateSettledTransaction {
+            date,
+            amount,
+            description,
+            category_id,
+            comment,
+            ..
+        } => {
+            exec_create_settled_transaction(
+                user_id,
+                tracking_start_date,
+                &date,
+                amount,
+                &description,
+                &category_id,
+                comment,
+                now,
+                month_view,
+            )
+            .await
+        }
+        BudgetActionDto::DeleteTransaction { transaction_id, .. } => {
+            exec_delete_transaction(user_id, &transaction_id, month_view).await
         }
         BudgetActionDto::CreateExpectedPlaceholder {
             date,
@@ -922,6 +1007,142 @@ async fn exec_create_placeholders(
     }
     msg.push('.');
     Ok(msg)
+}
+
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
+async fn exec_create_settled_transaction(
+    user_id: budget_domain::ids::UserId,
+    tracking_start_date: chrono::NaiveDate,
+    date: &str,
+    amount: Money,
+    description: &str,
+    category_id: &str,
+    comment: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+    month_view: &crate::server_state::MonthViewState,
+) -> Result<String, dioxus::prelude::ServerFnError> {
+    use budget_domain::enums::{TransactionSource, TransactionStatus};
+    use budget_domain::ids::{CategoryId, TransactionId};
+    use budget_domain::transaction::Transaction;
+
+    let amount = validate_positive_cents(amount, "expense amount")?;
+    let parsed_date = parse_iso_date(date)?;
+    let cat_id = CategoryId::new(parse_uuid(category_id, "category_id")?);
+    let month =
+        resolve_open_month_for_write(user_id, parsed_date, tracking_start_date, month_view).await?;
+
+    let cats = month_view
+        .budgets
+        .list_categories(month.budget_id)
+        .await
+        .map_err(|e| internal_error(&e.to_string()))?;
+    let Some(cat) = cats.into_iter().find(|c| c.id == cat_id) else {
+        return Err(bad_request(
+            "category does not belong to your active budget",
+        ));
+    };
+
+    let desc = budget_app_services::strip_sensitive_account_info(description.trim());
+    if desc.is_empty() {
+        return Err(bad_request("expense description cannot be empty"));
+    }
+    let clean_comment = comment
+        .map(|c| {
+            budget_app_services::strip_sensitive_account_info(c.trim())
+                .chars()
+                .take(200)
+                .collect::<String>()
+        })
+        .filter(|c| !c.is_empty());
+
+    let txn = Transaction {
+        id: TransactionId::generate(),
+        user_id,
+        month_id: month.id,
+        category_id: Some(cat.id),
+        account_id: None,
+        date: parsed_date,
+        amount: -amount,
+        description: desc.clone(),
+        source: TransactionSource::Manual,
+        plaid_transaction_id: None,
+        status: TransactionStatus::Settled,
+        income_kind: None,
+        is_rollover: false,
+        is_fund_draw: false,
+        matched_transaction_id: None,
+        comment: clean_comment,
+        is_transfer: false,
+        plaid_category: None,
+        created_at: now,
+        updated_at: now,
+    };
+    month_view
+        .transactions
+        .save(&txn, None)
+        .await
+        .map_err(|e| internal_error(&e.to_string()))?;
+
+    Ok(format!(
+        "Recorded settled expense '{desc}' (-${}) in {} on {parsed_date}.",
+        amount.as_decimal(),
+        cat.name
+    ))
+}
+
+#[cfg(feature = "server")]
+async fn exec_delete_transaction(
+    user_id: budget_domain::ids::UserId,
+    transaction_id: &str,
+    month_view: &crate::server_state::MonthViewState,
+) -> Result<String, dioxus::prelude::ServerFnError> {
+    use budget_domain::enums::MonthStatus;
+    use budget_domain::ids::TransactionId;
+
+    let txn_id = TransactionId::new(parse_uuid(transaction_id, "transaction_id")?);
+    let Some(txn) = month_view
+        .transactions
+        .find_by_id(txn_id)
+        .await
+        .map_err(|e| internal_error(&e.to_string()))?
+    else {
+        return Err(bad_request("transaction not found"));
+    };
+    if txn.user_id != user_id {
+        return Err(bad_request("transaction not found"));
+    }
+    if txn.is_rollover {
+        return Err(bad_request(
+            "system rollover transactions cannot be deleted (BUDGET-ROLLOVER-INTEGRITY-1)",
+        ));
+    }
+    let Some(month) = month_view
+        .months
+        .find_by_id(txn.month_id)
+        .await
+        .map_err(|e| internal_error(&e.to_string()))?
+    else {
+        return Err(bad_request("month not found"));
+    };
+    if month.status != MonthStatus::Open {
+        return Err(bad_request(
+            "cannot delete a transaction from a closed month",
+        ));
+    }
+
+    month_view
+        .transactions
+        .delete(txn.id, None)
+        .await
+        .map_err(|e| internal_error(&e.to_string()))?;
+
+    Ok(format!(
+        "Deleted '{}' ({}) on {}.",
+        txn.description,
+        txn.amount.as_decimal(),
+        txn.date
+    ))
 }
 
 #[cfg(feature = "server")]

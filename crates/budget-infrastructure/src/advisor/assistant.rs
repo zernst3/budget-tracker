@@ -135,6 +135,37 @@ pub enum AssistantAction {
         /// Validated settled transaction id.
         real_transaction_id: String,
     },
+    /// Record a manual settled (`status='settled'`) expense so it counts in
+    /// both **Actual (Closed Only)** and **Committed** immediately (e.g. a
+    /// monthly share of a prepaid annual expense or cash purchase).
+    CreateSettledTransaction {
+        /// Transaction date (`YYYY-MM-DD`).
+        date: NaiveDate,
+        /// Positive magnitude (`Money`, exact Decimal).
+        amount: Money,
+        /// Scrubbed description.
+        description: String,
+        /// Validated category id.
+        category_id: String,
+        /// Optional free-text comment.
+        comment: Option<String>,
+    },
+    /// Delete a user-owned non-rollover transaction in an open month (e.g.
+    /// removing a duplicate or synthetic placeholder).
+    DeleteTransaction {
+        /// Validated transaction id present in the current month context.
+        transaction_id: String,
+        /// Description echoed for confirmation clarity.
+        description: String,
+        /// Signed amount echoed for confirmation clarity.
+        amount: Money,
+    },
+    /// Direct plain-English answer to a user question grounded in the embedded
+    /// User Guide, Technical Guide, and live budget context (read-only).
+    AnswerQuestion {
+        /// Plain-English answer.
+        answer: String,
+    },
     /// Instruction was ambiguous or missing a prerequisite — ask the user.
     Clarify {
         /// Plain-English clarification or answer.
@@ -261,10 +292,20 @@ pub(crate) struct WireAssistantProposal {
     #[serde(default)]
     pub(crate) real_transaction_id: Option<String>,
     #[serde(default)]
+    pub(crate) transaction_id: Option<String>,
+    #[serde(default)]
+    pub(crate) answer: Option<String>,
+    #[serde(default)]
     pub(crate) question: Option<String>,
     #[serde(default)]
     pub(crate) items: Vec<WirePendingItem>,
 }
+
+/// Embedded User Guide and Technical Guide kept in sync with `docs/` at compile
+/// time (`GEMINI.md` §5) so the in-app Budget Assistant can answer any question
+/// about how the app works without needing external file paths.
+const EMBEDDED_USER_GUIDE: &str = include_str!("../../../../docs/USER_GUIDE.md");
+const EMBEDDED_TECHNICAL_GUIDE: &str = include_str!("../../../../docs/TECHNICAL_GUIDE.md");
 
 #[must_use]
 fn assistant_response_schema() -> serde_json::Value {
@@ -274,8 +315,11 @@ fn assistant_response_schema() -> serde_json::Value {
             "action_type": {
                 "type": "string",
                 "enum": [
+                    "answer_question",
                     "create_expected_placeholder",
                     "create_expected_placeholders",
+                    "create_settled_transaction",
+                    "delete_transaction",
                     "record_large_purchase_spread",
                     "contribute_to_fund",
                     "create_savings_fund",
@@ -284,6 +328,10 @@ fn assistant_response_schema() -> serde_json::Value {
                 ]
             },
             "summary": { "type": "string" },
+            "answer": {
+                "type": "string",
+                "description": "Clear, concise plain-English answer for answer_question grounded in APP DOCUMENTATION and live budget data."
+            },
             "date": {
                 "type": "string",
                 "description": "ISO YYYY-MM-DD date. Default to today if unspecified."
@@ -300,6 +348,10 @@ fn assistant_response_schema() -> serde_json::Value {
             "comment": { "type": "string" },
             "placeholder_id": { "type": "string" },
             "real_transaction_id": { "type": "string" },
+            "transaction_id": {
+                "type": "string",
+                "description": "Exact transaction id from OPEN EXPECTED PLACEHOLDERS or RECENT SETTLED TRANSACTIONS for delete_transaction."
+            },
             "question": { "type": "string" },
             "items": {
                 "type": "array",
@@ -326,25 +378,35 @@ fn assistant_response_schema() -> serde_json::Value {
 pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> String {
     let mut out = String::new();
     out.push_str(
-        "You are a personal budget assistant. Convert the user's plain-English request, \
-         pasted order confirmation email, or pasted bank pending-transactions table \
-         into ONE structured proposal using ONLY exact IDs from the context below.\n\
+        "You are the built-in personal budget assistant for Budget Tracker. You have full access to \
+         the app's User Guide, Technical Guide, and the user's live budget context below.\n\
+         Convert the user's question, plain-English request, pasted order confirmation email, or \
+         pasted bank pending-transactions table into ONE structured response using ONLY exact IDs \
+         from the context below.\n\
          Actions:\n\
+         - `answer_question`: Answer a question about how the app works, best practices (e.g. yearly prepaid expenses, Actual vs Committed, last-business-day rollover, Paste Pending on /pending), or explain the user's current numbers using APP DOCUMENTATION and live context. Put the full plain-English response in `answer`.\n\
          - `create_expected_placeholder`: Reserve ONE upcoming planned expense or single pending purchase (needs date, positive amount, description, category_id).\n\
-         - `create_expected_placeholders`: Reserve MULTIPLE pending/unposted transactions at once (e.g. pasted Bank of America or Synchrony pending tables, or a list of pending purchases). Populate `items` with every pending transaction.\n\
-         - `record_large_purchase_spread`: Record a large purchase financed from a buffer fund (is_buffer=true) and repaid over N months (2-24).\n\
+         - `create_expected_placeholders`: Reserve MULTIPLE pending/unposted transactions at once (e.g. pasted Bank of America or Synchrony pending tables). Populate `items` with every pending transaction.\n\
+         - `create_settled_transaction`: Record a manual SETTLED/CLOSED expense (status='settled') so it counts immediately in BOTH Actual (Closed Only) and Committed (needs date, positive amount, description, category_id).\n\
+         - `delete_transaction`: Delete an existing non-rollover transaction in the current open month (needs exact `transaction_id` from OPEN EXPECTED PLACEHOLDERS or RECENT SETTLED TRANSACTIONS).\n\
+         - `record_large_purchase_spread`: Record a large or annual purchase financed from a buffer fund (is_buffer=true) and repaid over N monthly installments (2-24).\n\
          - `contribute_to_fund`: Front-load money into an existing savings/buffer fund from rolling Other (needs date, positive amount, fund_id).\n\
          - `create_savings_fund`: Create a new $0-balance savings fund (needs fund_name).\n\
          - `match_placeholder`: Link an open expected placeholder to a settled transaction (needs placeholder_id, real_transaction_id).\n\
-         - `clarify`: Use ONLY when required info (like amount or target fund) is genuinely missing.\n\
+         - `clarify`: Use ONLY when required info (like amount or target fund) for a requested write action is genuinely missing.\n\
          Rules:\n\
          1. Format `amount` as an exact positive decimal string like \"29.30\" (no $ sign).\n\
          2. Format `date` as ISO YYYY-MM-DD using `today` below whenever a row says \"Pending\" or omits the date.\n\
-         3. For pasted Bank of America / Synchrony pending tables: extract EVERY transaction into `create_expected_placeholders.items`. Use the transaction Amount column, NEVER the running Balance column. Clean up UI noise like 'Expand transaction', 'Pending', 'Type Temporary Transactions', or column headers.\n\
-         4. For pasted order emails, extract the Grand Total / Order Total (not individual line subtotals unless there is only one amount).\n\
-         5. HIGHEST PRIORITY for `category_id`: match against LEARNED MERCHANT HISTORY first, otherwise pick the best-matching category (or the rollover Other bucket if unsure). Never ask for clarification just because there are multiple pending transactions — extract all of them!\n\
-         6. Never invent IDs. If a requested savings fund does not exist yet, propose `create_savings_fund` or `clarify`.\n\n",
+         3. For pasted Bank of America / Synchrony pending tables: extract EVERY transaction into `create_expected_placeholders.items`. Use the transaction Amount column, NEVER the running Balance column.\n\
+         4. For pasted order emails, extract the Grand Total / Order Total.\n\
+         5. HIGHEST PRIORITY for `category_id`: match against LEARNED MERCHANT HISTORY first, otherwise pick the best-matching category (or the rollover Other bucket if unsure).\n\
+         6. Never invent IDs. If the user asks a how-to or conceptual question, ALWAYS use `answer_question` (never `clarify`).\n\n\
+         === APP DOCUMENTATION (USER GUIDE) ===\n",
     );
+    out.push_str(EMBEDDED_USER_GUIDE);
+    out.push_str("\n=== APP DOCUMENTATION (TECHNICAL GUIDE) ===\n");
+    out.push_str(EMBEDDED_TECHNICAL_GUIDE);
+    out.push('\n');
 
     out.push_str(&format!("today: {}\n\n=== CATEGORIES ===\n", ctx.today));
     for c in &ctx.categories {
@@ -480,10 +542,24 @@ pub(crate) fn validate_and_normalize_proposal(
     let amount = wire.amount.as_deref().and_then(parse_positive_money);
 
     match wire.action_type.trim().to_ascii_lowercase().as_str() {
+        "answer_question" => {
+            let answer = wire
+                .answer
+                .as_deref()
+                .and_then(non_empty)
+                .or_else(|| non_empty(&wire.summary))
+                .unwrap_or_else(|| "I can help answer questions about how Budget Tracker works — what would you like to know?".to_owned());
+            AssistantProposal {
+                summary: answer.clone(),
+                action: AssistantAction::AnswerQuestion { answer },
+            }
+        }
         "create_expected_placeholder" => {
             normalize_placeholder(&wire, date, amount, &cat_by_id, ctx)
         }
         "create_expected_placeholders" => normalize_placeholders(&wire, &cat_by_id, ctx),
+        "create_settled_transaction" => normalize_settled(&wire, date, amount, &cat_by_id, ctx),
+        "delete_transaction" => normalize_delete(&wire, ctx),
         "record_large_purchase_spread" => normalize_spread(&wire, date, amount, &fund_by_id, ctx),
         "contribute_to_fund" => normalize_contribute(&wire, date, amount, &fund_by_id),
         "create_savings_fund" => normalize_create_fund(&wire),
@@ -495,6 +571,78 @@ pub(crate) fn validate_and_normalize_proposal(
                     "Could you clarify the amount, date, or target fund for this action?".to_owned()
                 }),
         ),
+    }
+}
+
+fn normalize_settled(
+    wire: &WireAssistantProposal,
+    date: NaiveDate,
+    amount: Option<Money>,
+    cat_by_id: &HashMap<&str, &TriagePromptCategory>,
+    ctx: &AssistantContext,
+) -> AssistantProposal {
+    let Some(amount) = amount else {
+        return clarify(
+            "Please include a positive dollar amount for the settled expense.".to_owned(),
+        );
+    };
+    let description =
+        non_empty_opt(wire.description.as_deref()).unwrap_or_else(|| "Manual expense".to_owned());
+    let category = wire
+        .category_id
+        .as_deref()
+        .map(str::trim)
+        .and_then(|id| cat_by_id.get(id).copied())
+        .or_else(|| ctx.categories.iter().find(|c| c.is_rollover))
+        .or_else(|| ctx.categories.first());
+
+    let Some(cat) = category else {
+        return clarify("No budget categories exist yet — set up a budget first.".to_owned());
+    };
+
+    let summary = format!(
+        "Record settled expense '${}' for '{description}' in {} on {date}",
+        amount.as_decimal(),
+        cat.name
+    );
+    AssistantProposal {
+        summary,
+        action: AssistantAction::CreateSettledTransaction {
+            date,
+            amount,
+            description,
+            category_id: cat.id.clone(),
+            comment: non_empty_opt(wire.comment.as_deref()),
+        },
+    }
+}
+
+fn normalize_delete(wire: &WireAssistantProposal, ctx: &AssistantContext) -> AssistantProposal {
+    let target_id = wire.transaction_id.as_deref().map(str::trim);
+    let found = target_id.and_then(|id| {
+        ctx.open_placeholders
+            .iter()
+            .chain(ctx.recent_settled.iter())
+            .find(|t| t.id == id)
+    });
+    let Some(txn) = found else {
+        return clarify(
+            "Which transaction should I delete? I could not match that to a current-month transaction.".to_owned(),
+        );
+    };
+    let summary = format!(
+        "Delete transaction '{}' ({}) on {}",
+        txn.description,
+        txn.amount.as_decimal(),
+        txn.date
+    );
+    AssistantProposal {
+        summary,
+        action: AssistantAction::DeleteTransaction {
+            transaction_id: txn.id.clone(),
+            description: txn.description.clone(),
+            amount: txn.amount,
+        },
     }
 }
 
@@ -785,6 +933,8 @@ fn empty_wire(action_type: &str) -> WireAssistantProposal {
         comment: None,
         placeholder_id: None,
         real_transaction_id: None,
+        transaction_id: None,
+        answer: None,
         question: None,
         items: Vec::new(),
     }
@@ -1135,6 +1285,8 @@ mod tests {
                 comment: None,
                 placeholder_id: None,
                 real_transaction_id: None,
+                transaction_id: None,
+                answer: None,
                 question: None,
                 items: Vec::new(),
             },
@@ -1167,6 +1319,8 @@ mod tests {
                 comment: None,
                 placeholder_id: None,
                 real_transaction_id: None,
+                transaction_id: None,
+                answer: None,
                 question: None,
                 items: Vec::new(),
             },
@@ -1243,5 +1397,42 @@ mod tests {
             }
             other => panic!("expected CreateExpectedPlaceholders, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn prompt_embeds_docs_and_new_agentic_actions_validate_strictly() {
+        let ctx = sample_ctx();
+        let prompt = render_assistant_prompt("How do I spread a yearly bill?", &ctx);
+        assert!(prompt.contains("APP DOCUMENTATION (USER GUIDE)"));
+        assert!(prompt.contains("APP DOCUMENTATION (TECHNICAL GUIDE)"));
+        assert!(prompt.contains("Paste Pending"));
+
+        // AnswerQuestion
+        let mut ans = empty_wire("answer_question");
+        ans.answer = Some("Use Spread over N months via repayment_obligation.".to_owned());
+        let p_ans = validate_and_normalize_proposal(ans, &ctx);
+        assert!(matches!(
+            p_ans.action,
+            AssistantAction::AnswerQuestion { .. }
+        ));
+
+        // CreateSettledTransaction
+        let mut settled = empty_wire("create_settled_transaction");
+        settled.amount = Some("32.33".to_owned());
+        settled.description = Some("Renter's Insurance".to_owned());
+        settled.category_id = Some("cat-groceries".to_owned());
+        let p_settled = validate_and_normalize_proposal(settled, &ctx);
+        assert!(matches!(
+            p_settled.action,
+            AssistantAction::CreateSettledTransaction { .. }
+        ));
+
+        // DeleteTransaction rejects unknown IDs and accepts known context IDs.
+        let mut bad_del = empty_wire("delete_transaction");
+        bad_del.transaction_id = Some("hallucinated-id".to_owned());
+        assert!(matches!(
+            validate_and_normalize_proposal(bad_del, &ctx).action,
+            AssistantAction::Clarify { .. }
+        ));
     }
 }

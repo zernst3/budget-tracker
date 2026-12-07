@@ -30,6 +30,6 @@ Mechanical enforcement beats convention: run `./scripts/gate.sh` before every me
 
 ## 5. Git & Process
 - Ship each feature whole on its own branch (verify base branch before starting).
-- Update docs in the same branch as code.
+- **Always update documentation in the same branch as code:** Update both `docs/USER_GUIDE.md` (user-facing behavior & workflows) and `docs/TECHNICAL_GUIDE.md` (schema, invariants, services, CLI) for every single feature or behavior change. Because the in-app Budget Assistant embeds both guides at compile time, keeping them current automatically keeps the assistant accurate.
 - Commit early on the branch. Stage files **by name** (never `git add -A`). Never use `git reset --hard` on main.
 - Cite rule IDs from `CONVENTIONS.md` / `AGENTS.md` in commit bodies (`PROC-CITE-CONVENTION-ID-1`).
