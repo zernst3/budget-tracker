@@ -103,6 +103,30 @@ pub struct TradeProposalDto {
     pub warnings: Vec<String>,
 }
 
+/// One brokerage CSV file submitted in a multi-file batch upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedPortfolioCsvDto {
+    /// Original filename (used for institution & 3–5 digit mask auto-detection).
+    pub filename: String,
+    /// Raw UTF-8 CSV content.
+    pub content: String,
+    /// Fallback account type string (e.g. `"investment"`).
+    pub account_type: String,
+}
+
+/// Summary of a multi-file, multi-bank brokerage CSV batch upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortfolioBatchUploadResultDto {
+    /// Number of CSV files parsed and persisted successfully.
+    pub files_processed: usize,
+    /// Distinct account labels updated across all uploaded files.
+    pub accounts_updated: Vec<String>,
+    /// Total number of holdings persisted across all updated accounts.
+    pub total_holdings: usize,
+    /// Per-file errors (including scrubbed column diagnostics if a file failed to parse).
+    pub errors: Vec<String>,
+}
+
 /// Confirmation outcome returned by [`apply_trade_confirmation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyTradeResultDto {
@@ -173,6 +197,223 @@ pub fn compute_baseline_diff(
     rows
 }
 
+/// Reconcile one or more brokerage CSVs across multiple accounts and multiple
+/// banks in a single server call (`BUDGET-AUTH-GATE-1`,
+/// `ARCH-BOUNDARY-VALIDATION-1`).
+///
+/// Handles both multi-file uploads (e.g. Fidelity + Charles Schwab + Morgan
+/// Stanley in one selection) AND multi-account CSVs (multiple `Account Name`
+/// groups inside a single file). Preserves existing per-position DRIP flags and
+/// bumps `last_applied_paycheck_date` on each updated account so 401(k) payroll
+/// estimation never double-counts.
+///
+/// # Errors
+/// 401 without session; 400 if `files` is empty; 500 on unexpected DB errors.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn upload_portfolio_csv_batch(
+    files: Vec<UploadedPortfolioCsvDto>,
+) -> Result<PortfolioBatchUploadResultDto, ServerFnError> {
+    use budget_domain::enums::AccountType;
+    use budget_domain::money::Money;
+    use budget_domain::portfolio::{CashBalance, Ticker, UploadedPosition};
+    use chrono::Utc;
+
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+    use crate::services::portfolio_csv::{
+        describe_unparsed_csv, parse_brokerage_csv, sanitize_account_label,
+    };
+
+    let user = require_authed_user().await?;
+    if files.is_empty() {
+        return Err(bad_request("select at least one brokerage CSV file"));
+    }
+
+    let state = PortfolioState::extract().await?;
+    let now = Utc::now();
+    let today = now.date_naive();
+
+    let mut files_processed = 0usize;
+    let mut accounts_updated: Vec<String> = Vec::new();
+    let mut total_holdings = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    for file in files {
+        let trimmed = file.content.trim();
+        if trimmed.is_empty() {
+            errors.push(format!("{}: empty file", file.filename));
+            continue;
+        }
+
+        let (inst, mask) =
+            budget_domain::account::detect_institution_and_mask(&file.filename, trimmed);
+        let detected_label =
+            budget_domain::account::format_institution_mask_label(inst.as_deref(), mask.as_deref());
+        let fallback_label = detected_label.clone().unwrap_or_else(|| {
+            let stem = file
+                .filename
+                .rsplit_once('.')
+                .map_or(file.filename.as_str(), |(s, _)| s)
+                .replace(['_', '-'], " ");
+            let clean = sanitize_account_label(&stem);
+            if clean.is_empty() {
+                "Investment Account".to_owned()
+            } else {
+                clean
+            }
+        });
+
+        let groups = parse_brokerage_csv(trimmed, &fallback_label, &file.account_type);
+        if groups.is_empty() {
+            let hint = describe_unparsed_csv(trimmed);
+            errors.push(format!(
+                "{}: could not parse any equity holdings ({hint})",
+                file.filename
+            ));
+            continue;
+        }
+
+        let multi_group = groups.len() > 1;
+        let mut file_any_ok = false;
+
+        for group in groups {
+            // Build a clear, collision-free label combining detected bank + mask
+            // with any distinct per-account name from inside the CSV.
+            let final_label = if !multi_group {
+                if let Some(ref det) = detected_label {
+                    if group.account_label == *det || group.account_label.contains("••••") {
+                        group.account_label.clone()
+                    } else {
+                        format!("{det} — {}", group.account_label)
+                    }
+                } else {
+                    group.account_label.clone()
+                }
+            } else if let Some(ref bank) = inst {
+                if group
+                    .account_label
+                    .to_ascii_lowercase()
+                    .contains(&bank.to_ascii_lowercase())
+                {
+                    group.account_label.clone()
+                } else {
+                    format!("{bank} — {}", group.account_label)
+                }
+            } else {
+                group.account_label.clone()
+            };
+
+            let account_type = match group.account_type.trim().to_ascii_lowercase().as_str() {
+                "checking" => AccountType::Checking,
+                "savings" => AccountType::Savings,
+                "credit" => AccountType::Credit,
+                "other" => AccountType::Other,
+                _ => AccountType::Investment,
+            };
+
+            let mut domain_positions = Vec::with_capacity(group.positions.len());
+            let mut row_err = false;
+            for row in &group.positions {
+                let ticker = match Ticker::try_new(&row.ticker) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        errors.push(format!(
+                            "{} ({}): invalid ticker: {e}",
+                            file.filename, row.ticker
+                        ));
+                        row_err = true;
+                        break;
+                    }
+                };
+                let shares = match Decimal::from_str(row.shares.trim()) {
+                    Ok(s) if s > Decimal::ZERO => s,
+                    _ => {
+                        errors.push(format!(
+                            "{} ({}): invalid shares '{}'",
+                            file.filename, row.ticker, row.shares
+                        ));
+                        row_err = true;
+                        break;
+                    }
+                };
+                let cost_basis = match row.cost_basis.as_deref() {
+                    Some(cb) if !cb.trim().is_empty() => match Decimal::from_str(cb.trim()) {
+                        Ok(d) => Some(Money::from_decimal(d).round_to_cents()),
+                        Err(_) => None,
+                    },
+                    _ => None,
+                };
+                domain_positions.push(UploadedPosition {
+                    ticker,
+                    shares,
+                    cost_basis,
+                });
+            }
+
+            if row_err || domain_positions.is_empty() {
+                continue;
+            }
+
+            match state
+                .position_source
+                .upsert_account(
+                    user.id(),
+                    &final_label,
+                    account_type,
+                    &domain_positions,
+                    now,
+                )
+                .await
+            {
+                Ok(()) => {
+                    if let Some(db) = state.settings_db.as_deref() {
+                        crate::services::portfolio_payroll::mark_account_baseline_synced(
+                            db,
+                            user.id(),
+                            &final_label,
+                            today,
+                        )
+                        .await;
+                    }
+                    if let Some(cash_str) = group.cash_balance
+                        && let Ok(cash_dec) = Decimal::from_str(cash_str.trim())
+                    {
+                        let balance = CashBalance {
+                            account_label: final_label.clone(),
+                            balance: Money::from_decimal(cash_dec).round_to_cents(),
+                            reserved: false,
+                        };
+                        let _ = state.balance_source.upsert(user.id(), &balance).await;
+                    }
+                    total_holdings += domain_positions.len();
+                    if !accounts_updated.contains(&final_label) {
+                        accounts_updated.push(final_label);
+                    }
+                    file_any_ok = true;
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "{} ({final_label}): upsert failed ({e})",
+                        file.filename
+                    ));
+                }
+            }
+        }
+
+        if file_any_ok {
+            files_processed += 1;
+        }
+    }
+
+    Ok(PortfolioBatchUploadResultDto {
+        files_processed,
+        accounts_updated,
+        total_holdings,
+        errors,
+    })
+}
+
 /// Preview replacing ONE account's baseline holdings (read-only; never mutates
 /// DB) (`BUDGET-AUTH-GATE-1`, `ARCH-PARALLEL-INDEPENDENT-1`).
 ///
@@ -199,9 +440,10 @@ pub async fn propose_account_baseline(
     let fallback_label = sanitize_account_label(&account_label);
     let groups = parse_brokerage_csv(trimmed, &fallback_label, &account_type);
     let Some(group) = groups.into_iter().next() else {
-        return Err(bad_request(
-            "could not parse any equity holdings (paste a CSV, Morgan Stanley web table, or `TICKER, SHARES[, COST_BASIS]` lines)",
-        ));
+        let hint = crate::services::portfolio_csv::describe_unparsed_csv(trimmed);
+        return Err(bad_request(&format!(
+            "could not parse any equity holdings ({hint})"
+        )));
     };
     if group.account_label.trim().is_empty() {
         return Err(bad_request("enter an account label (e.g. Morgan Stanley)"));

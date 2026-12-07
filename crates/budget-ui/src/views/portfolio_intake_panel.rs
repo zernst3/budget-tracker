@@ -12,8 +12,8 @@
 use dioxus::prelude::*;
 
 use crate::services::portfolio_intake::{
-    BaselineProposalDto, TradeProposalDto, apply_trade_confirmation, propose_account_baseline,
-    propose_trade_confirmation,
+    BaselineProposalDto, TradeProposalDto, UploadedPortfolioCsvDto, apply_trade_confirmation,
+    propose_account_baseline, propose_trade_confirmation, upload_portfolio_csv_batch,
 };
 use crate::services::portfolio_review::{
     AccountUploadDto, CashBalanceDto, PortfolioSnapshotDto, PositionDto, scan_portfolio_csv_folder,
@@ -66,7 +66,6 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
         message.set(None);
         baseline_proposal.set(None);
         let default_ty = account_type.read().clone();
-        let default_acct = account_label.read().clone();
         let mut pos = positions_res;
         let mut bal = balances_res;
         let mut snap = snapshot_res;
@@ -117,104 +116,64 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
             return;
         }
 
-        // Multi-file upload: parse & reconcile each selected CSV sequentially,
-        // auto-detecting institution & 3–5 digit account mask per file so
-        // holdings stay separated by account.
+        // Multi-file upload: read all selected CSVs and submit them in one batch
+        // to `upload_portfolio_csv_batch`, which handles multiple banks AND
+        // multi-account CSV exports while preserving institution + 3–5 digit mask.
         spawn(async move {
-            let mut uploaded_accounts: Vec<String> = Vec::new();
-            let mut errors: Vec<String> = Vec::new();
-            let mut files_ok = 0usize;
+            let mut batch: Vec<UploadedPortfolioCsvDto> = Vec::with_capacity(files.len());
+            let mut read_errors: Vec<String> = Vec::new();
 
             for file in files {
                 let filename = file.name();
-                let content = match file.read_string().await {
-                    Ok(c) if !c.trim().is_empty() => c,
-                    Ok(_) => {
-                        errors.push(format!("{filename}: empty file"));
-                        continue;
+                match file.read_string().await {
+                    Ok(content) if !content.trim().is_empty() => {
+                        batch.push(UploadedPortfolioCsvDto {
+                            filename,
+                            content,
+                            account_type: default_ty.clone(),
+                        });
                     }
-                    Err(e) => {
-                        errors.push(format!("{filename}: read error ({e})"));
-                        continue;
-                    }
-                };
-
-                let (inst, mask) =
-                    budget_domain::account::detect_institution_and_mask(&filename, &content);
-                let acct = budget_domain::account::format_institution_mask_label(
-                    inst.as_deref(),
-                    mask.as_deref(),
-                )
-                .unwrap_or_else(|| {
-                    let stem = filename
-                        .rsplit_once('.')
-                        .map_or(filename.as_str(), |(s, _)| s)
-                        .replace(['_', '-'], " ");
-                    let trimmed = stem.trim();
-                    if trimmed.is_empty() {
-                        default_acct.clone()
-                    } else {
-                        trimmed.to_owned()
-                    }
-                });
-
-                let prop = match propose_account_baseline(acct.clone(), default_ty.clone(), content)
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        errors.push(format!("{filename}: {e}"));
-                        continue;
-                    }
-                };
-
-                let payload = AccountUploadDto {
-                    account_label: prop.account_label.clone(),
-                    account_type: prop.account_type.clone(),
-                    positions: prop.positions_to_upload,
-                };
-                match upload_account_positions(payload).await {
-                    Ok(_) => {
-                        if let Some(cash_str) = prop.proposed_cash_balance {
-                            let cb = CashBalanceDto {
-                                id: None,
-                                account_label: prop.account_label.clone(),
-                                balance: cash_str,
-                                reserved: false,
-                            };
-                            if let Err(e) = upsert_cash_balance(cb).await {
-                                errors.push(format!("{} cash: {e}", prop.account_label));
-                            }
-                        }
-                        if !uploaded_accounts.contains(&prop.account_label) {
-                            uploaded_accounts.push(prop.account_label);
-                        }
-                        files_ok += 1;
-                    }
-                    Err(e) => errors.push(format!("{filename}: {e}")),
+                    Ok(_) => read_errors.push(format!("{filename}: empty file")),
+                    Err(e) => read_errors.push(format!("{filename}: read error ({e})")),
                 }
             }
 
-            if files_ok > 0 {
-                pos.restart();
-                bal.restart();
-                snap.restart();
-            }
-
-            let acct_summary = if uploaded_accounts.is_empty() {
-                "none".to_owned()
-            } else {
-                uploaded_accounts.join(", ")
-            };
-            if errors.is_empty() {
-                message.set(Some(Ok(format!(
-                    "Uploaded {files_ok} CSV file(s) across [{acct_summary}]."
-                ))));
-            } else {
+            if batch.is_empty() {
                 message.set(Some(Err(format!(
-                    "Uploaded {files_ok} CSV file(s) across [{acct_summary}]. Errors: {}",
-                    errors.join(" | ")
+                    "No readable CSV files selected. {}",
+                    read_errors.join(" | ")
                 ))));
+            } else {
+                match upload_portfolio_csv_batch(batch).await {
+                    Ok(res) => {
+                        if res.files_processed > 0 {
+                            pos.restart();
+                            bal.restart();
+                            snap.restart();
+                        }
+                        let mut all_errors = read_errors;
+                        all_errors.extend(res.errors);
+                        let accts = if res.accounts_updated.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            res.accounts_updated.join(", ")
+                        };
+                        if all_errors.is_empty() {
+                            message.set(Some(Ok(format!(
+                                "Uploaded {} CSV file(s) — {} holding(s) reconciled across [{}].",
+                                res.files_processed, res.total_holdings, accts
+                            ))));
+                        } else {
+                            message.set(Some(Err(format!(
+                                "Uploaded {} CSV file(s) across [{}]. Errors: {}",
+                                res.files_processed,
+                                accts,
+                                all_errors.join(" | ")
+                            ))));
+                        }
+                    }
+                    Err(e) => message.set(Some(Err(format!("Batch upload failed: {e}")))),
+                }
             }
 
             let next_key = *file_input_key.read() + 1;

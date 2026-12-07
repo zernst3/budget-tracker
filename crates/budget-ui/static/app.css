@@ -1329,3 +1329,244 @@ body {
   color: #047857;
   border: 1px solid rgba(16, 185, 129, 0.3);
 }
+
+/* ----- Portfolio Insights page (matches /budget & /pending card system) ----- */
+.portfolio-review {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+}
+
+.portfolio-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 1.1rem 1.25rem;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.portfolio-card > h2 {
+  margin: 0 0 0.85rem;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #0f172a;
+  border-bottom: 1px solid #f1f5f9;
+  padding-bottom: 0.45rem;
+}
+
+.portfolio-review .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.portfolio-review .btn--primary {
+  background: #1f2937;
+  border-color: #1f2937;
+  color: #ffffff;
+}
+
+.portfolio-review .btn--primary:hover:not(:disabled) {
+  background: #111827;
+}
+
+.portfolio-review .btn--ghost {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+.portfolio-review .btn--ghost:hover:not(:disabled) {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.portfolio-review .btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.upload-account-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.upload-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.upload-controls label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.upload-controls input[type="text"],
+.upload-controls select {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 0.875rem;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.upload-help {
+  margin: 0;
+  font-size: 0.84rem;
+  color: #475569;
+}
+
+.upload-textarea {
+  width: 100%;
+  min-height: 7.5rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: #0f172a;
+  background: #f8fafc;
+  resize: vertical;
+}
+
+.upload-textarea:focus {
+  outline: none;
+  border-color: #3b82f6;
+  background: #ffffff;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.15);
+}
+
+.positions-by-account {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.account-group {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  background: #ffffff;
+}
+
+.account-group-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.account-group-header h3 {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.account-drip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.84rem;
+  color: #334155;
+  cursor: pointer;
+}
+
+.positions-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.positions-table th {
+  text-align: left;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #64748b;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.positions-table td {
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid #f1f5f9;
+  font-variant-numeric: tabular-nums;
+}
+
+.positions-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.cash-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.5rem;
+  padding: 0.7rem 0.9rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  margin-bottom: 0.75rem;
+}
+
+.review-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.75rem;
+}
+
+.review-controls select {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 0.875rem;
+  background: #ffffff;
+}
+
+.empty-text,
+.loading-text {
+  color: #64748b;
+  font-size: 0.875rem;
+  margin: 0.25rem 0;
+}
+
+.status-text {
+  color: #15803d;
+  font-size: 0.86rem;
+  font-weight: 500;
+  margin: 0.35rem 0;
+}
+
+.error-text {
+  color: #b91c1c;
+  font-size: 0.86rem;
+  font-weight: 500;
+  margin: 0.35rem 0;
+}
+
+.muted-text {
+  color: #64748b;
+  font-size: 0.82rem;
+}

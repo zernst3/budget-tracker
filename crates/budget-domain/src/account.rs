@@ -236,5 +236,32 @@ mod tests {
         let (_, mask7) =
             detect_institution_and_mask("export.csv", "Account Number: 54321\nSymbol,Qty\n");
         assert_eq!(mask7.as_deref(), Some("54321"));
+
+        // Multi-bank brokerage filenames (Fidelity 5-digit, Schwab 3-digit, Morgan Stanley 4-digit).
+        let (f_inst, f_mask) = detect_institution_and_mask(
+            "Portfolio_Positions_Dec-07-2026 Fidelity Account 85966.csv",
+            "",
+        );
+        assert_eq!(f_inst.as_deref(), Some("Fidelity"));
+        assert_eq!(f_mask.as_deref(), Some("85966"));
+
+        let (s1_inst, s1_mask) = detect_institution_and_mask(
+            "Roth Contributory IRA-Positions-2026-12-07 Charles Schwab Account 771.csv",
+            "",
+        );
+        assert_eq!(s1_inst.as_deref(), Some("Charles Schwab"));
+        assert_eq!(s1_mask.as_deref(), Some("771"));
+
+        let (s2_inst, s2_mask) = detect_institution_and_mask(
+            "Rollover IRA-Positions-2026-12-07 Charles Schwab Account- 166.csv",
+            "",
+        );
+        assert_eq!(s2_inst.as_deref(), Some("Charles Schwab"));
+        assert_eq!(s2_mask.as_deref(), Some("166"));
+
+        let (m_inst, m_mask) =
+            detect_institution_and_mask("Holdings Ungrouped - Morgan Stanley 3329.csv", "");
+        assert_eq!(m_inst.as_deref(), Some("Morgan Stanley"));
+        assert_eq!(m_mask.as_deref(), Some("3329"));
     }
 }

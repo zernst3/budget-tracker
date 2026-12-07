@@ -69,9 +69,9 @@ pub use passkey::{
     start_passkey_registration,
 };
 pub use portfolio_intake::{
-    ApplyTradeResultDto, BaselineDiffRowDto, BaselineProposalDto, TradeActionPreviewDto,
-    TradeProposalDto, apply_trade_confirmation, propose_account_baseline,
-    propose_trade_confirmation,
+    ApplyTradeResultDto, BaselineDiffRowDto, BaselineProposalDto, PortfolioBatchUploadResultDto,
+    TradeActionPreviewDto, TradeProposalDto, UploadedPortfolioCsvDto, apply_trade_confirmation,
+    propose_account_baseline, propose_trade_confirmation, upload_portfolio_csv_batch,
 };
 pub use portfolio_payroll::{
     ApplyPayrollResultDto, PayrollContributionSettingDto, apply_pending_payroll_contributions,

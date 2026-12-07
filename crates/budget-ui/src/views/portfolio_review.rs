@@ -69,10 +69,10 @@ pub fn PortfolioReviewView() -> Element {
 
     rsx! {
         NavBar { on_signout }
-        main { class: "portfolio-review",
-            h1 { "Portfolio Insights" }
+        main { class: "page-content portfolio-review",
+            h1 { class: "page-title", "Portfolio Insights" }
 
-            section { class: "portfolio-positions",
+            section { class: "portfolio-card portfolio-positions",
                 h2 { "Holdings" }
                 {match &*positions.read() {
                     None => rsx! { p { class: "loading-text", "Loading holdings…" } },
@@ -88,15 +88,14 @@ pub fn PortfolioReviewView() -> Element {
                 }}
             }
 
-            // Morgan Stanley & brokerage Propose -> Confirm intake (Replace Account
-            // Baseline + Paste Trade / Transfer Confirmation Email + CSV folder scan).
-            section { class: "portfolio-upload",
+            // Morgan Stanley, Schwab & Fidelity CSV batch intake + Propose -> Confirm.
+            section { class: "portfolio-card portfolio-upload",
                 h2 { "Import & Update Holdings" }
                 PortfolioIntakePanel { positions, balances, snapshot }
             }
 
-            section { class: "portfolio-cash",
-                h2 { "Cash balances" }
+            section { class: "portfolio-card portfolio-cash",
+                h2 { "Cash Balances" }
                 {match &*balances.read() {
                     None => rsx! { p { class: "loading-text", "Loading cash balances…" } },
                     Some(Err(_)) => rsx! { p { class: "error-text", "Could not load cash balances." } },
@@ -104,8 +103,8 @@ pub fn PortfolioReviewView() -> Element {
                 }}
             }
 
-            section { class: "portfolio-snapshot",
-                h2 { "Priced snapshot" }
+            section { class: "portfolio-card portfolio-snapshot",
+                h2 { "Priced Snapshot" }
                 {match &*snapshot.read() {
                     None => rsx! { p { class: "loading-text", "Loading market snapshot…" } },
                     Some(Err(_)) => rsx! { p { class: "error-text", "Could not load the market snapshot." } },
@@ -113,7 +112,9 @@ pub fn PortfolioReviewView() -> Element {
                 }}
             }
 
-            ReviewPanel { models: models.read().clone() }
+            section { class: "portfolio-card portfolio-ai-review",
+                ReviewPanel { models: models.read().clone() }
+            }
         }
     }
 }
