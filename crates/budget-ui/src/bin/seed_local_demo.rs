@@ -396,6 +396,8 @@ fn build_accounts(
             account_type: AccountType::Checking,
             plaid_account_id: Some("mock-account-checking".to_owned()),
             plaid_item_id: Some(plaid_item_id),
+            institution_name: Some("Bank of America".to_owned()),
+            account_mask: Some("1234".to_owned()),
         },
         Account {
             id: AccountId::new(demo_id(uid, "account-credit")),
@@ -404,6 +406,8 @@ fn build_accounts(
             account_type: AccountType::Credit,
             plaid_account_id: Some("mock-account-credit".to_owned()),
             plaid_item_id: Some(plaid_item_id),
+            institution_name: Some("Bank of America".to_owned()),
+            account_mask: Some("5678".to_owned()),
         },
     ]
 }

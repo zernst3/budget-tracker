@@ -116,6 +116,57 @@ pub(crate) fn sanitize_upload_label(raw: &str) -> String {
 }
 
 #[cfg(feature = "server")]
+async fn resolve_or_create_csv_account(
+    accounts: &dyn budget_domain::repositories::PlaidItemRepository,
+    user_id: budget_domain::ids::UserId,
+    institution: Option<&str>,
+    mask: Option<&str>,
+) -> Option<budget_domain::ids::AccountId> {
+    use budget_domain::account::{Account, format_institution_mask_label};
+    use budget_domain::enums::AccountType;
+    use budget_domain::ids::AccountId;
+
+    let existing = accounts.list_accounts(user_id).await.ok()?;
+    if let Some(found) = existing.iter().find(|a| {
+        let inst_match = match (a.institution_name.as_deref(), institution) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            (None, None) => true,
+            _ => false,
+        };
+        let mask_match = match (a.account_mask.as_deref(), mask) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => true,
+            _ => false,
+        };
+        inst_match && mask_match
+    }) {
+        return Some(found.id);
+    }
+
+    let display = format_institution_mask_label(institution, mask)?;
+    let acct_type = if institution.is_some_and(|i| {
+        let l = i.to_ascii_lowercase();
+        l.contains("synchrony") || l.contains("amex") || l.contains("american express")
+    }) {
+        AccountType::Credit
+    } else {
+        AccountType::Checking
+    };
+    let created = Account {
+        id: AccountId::generate(),
+        user_id,
+        name: display,
+        account_type: acct_type,
+        plaid_account_id: None,
+        plaid_item_id: None,
+        institution_name: institution.map(str::to_owned),
+        account_mask: mask.map(str::to_owned),
+    };
+    accounts.save_account(&created, None).await.ok()?;
+    Some(created.id)
+}
+
+#[cfg(feature = "server")]
 fn domain_error(e: &budget_domain::DomainError) -> dioxus::prelude::ServerFnError {
     dioxus::prelude::ServerFnError::ServerError {
         message: e.to_string(),
@@ -195,8 +246,24 @@ pub async fn upload_bank_csv(
             errors.push(format!("{label}: file is empty"));
             continue;
         }
+        // Detect bank institution + last-4 digits from filename/header and link
+        // to an existing or newly-created Account row when available (m0012).
+        let (inst, mask) =
+            budget_domain::account::detect_institution_and_mask(&file.filename, &file.content);
+        let linked_account_id = match (&triage.accounts, inst.as_deref(), mask.as_deref()) {
+            (Some(acct_repo), Some(_), _) | (Some(acct_repo), _, Some(_)) => {
+                resolve_or_create_csv_account(
+                    acct_repo.as_ref(),
+                    user.id(),
+                    inst.as_deref(),
+                    mask.as_deref(),
+                )
+                .await
+            }
+            _ => None,
+        };
         match importer
-            .import_csv_text(user.id(), "bank", &file.content)
+            .import_csv_text_for_account(user.id(), "bank", &file.content, linked_account_id)
             .await
         {
             Ok(summary) => {

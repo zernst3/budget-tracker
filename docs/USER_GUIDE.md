@@ -36,7 +36,7 @@ The Budget Assistant understands both **questions about how the app works** (it 
 ## 2. Pending Triage Inbox (`/pending`)
 
 `/pending` is your unified intake queue for **both closed CSV/bank transactions and uncategorized pending charges**:
-- **Import Bank CSV:** Upload one or more Bank of America, Synchrony, or credit card CSV exports (automatically deduplicated; rows before your `tracking_start_date` are skipped).
+- **Import Bank CSV:** Upload one or more Bank of America, Synchrony, or credit card CSV exports (automatically deduplicated; rows before your `tracking_start_date` are skipped). The uploader automatically detects your **bank institution and account last-4 digits** from the filename (e.g., `BoA_4821.csv`) or CSV header and badges each row in `/pending` (showing a soft `No account linked` hint when missing).
 - **Paste Pending:** Neither Bank of America nor Synchrony exports pending rows in CSV. Click **Paste Pending** right next to **Import Bank CSV**, paste the raw Pending table straight from your browser (or an order email), and Gemini extracts every pending charge into the triage inbox with an amber **`Pending`** badge (automatically skipping already-pending duplicates).
 - **Auto-Fill with Gemini & Triage All:** Suggests categories and treatments for all inbox rows at once. **Auto-Learning:** The AI reads your recent confirmed and manually-edited transactions (most recently edited wins per normalized merchant, with sensitive account numbers scrubbed), so once you correct a merchant's category, future charges follow your choice. After reviewing/tweaking any rows, click **Triage All** to confirm every valid row in one click (any incomplete row stays in the inbox with an inline prompt).
 - **Triage Treatments:**
@@ -63,5 +63,5 @@ The Budget Assistant understands both **questions about how the app works** (it 
 
 ## 4. Portfolio & Available Cash (`/portfolio`)
 
-- Track investment positions (manual or CSV baseline upload + trade confirmation emails), DRIP settings, and AI-grounded portfolio reviews (every numerical claim is verified against your actual holdings before display).
+- **Upload Holdings CSV & Per-Account Separation:** Click **Upload Holdings CSV** on `/portfolio` to pick a brokerage CSV directly in the browser. Institution name and account last-4 digits are auto-detected from the filename or header (e.g., `Morgan Stanley ••••4821`), keeping identical tickers across different accounts and different DRIP settings cleanly separated. You can also paste holdings tables or trade confirmation emails (Propose → Confirm).
 - **Cash Balances & Available Cash:** Enter your checking/savings account balances and flag emergency/buffer accounts as **Reserved**. The panel displays **Total Cash**, **Reserved Buffer**, and **Available Cash (`Total − Reserved`)**. Cash balances are strictly for net-worth and liquidity display and never enter monthly budget math.

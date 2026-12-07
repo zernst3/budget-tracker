@@ -279,6 +279,13 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     // Triage state: the Pull (Plaid sync) + Pending-inbox + atomic-triage services
     // for the BACKEND-3 server functions. Plaid is wired only when the credentials +
     // Key Vault URL are present in the environment (otherwise Pull 503s, SPEC §6).
+    let triage_accounts_db = Database::connect(&database_url)
+        .await
+        .context("connecting accounts pool for triage")?;
+    let triage_accounts: std::sync::Arc<dyn budget_domain::repositories::PlaidItemRepository> =
+        std::sync::Arc::new(budget_infrastructure::PostgresPlaidItemRepository::new(
+            triage_accounts_db,
+        ));
     let triage_state = TriageState::from_connections(
         triage_txns_db,
         triage_funds_db,
@@ -292,7 +299,8 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         triage_plaid_engine_uow_db,
         triage_plaid_sync_uow_db,
     )
-    .map_err(|e| anyhow::anyhow!("building the triage/plaid state: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("building the triage/plaid state: {e}"))?
+    .with_accounts(triage_accounts);
 
     // AI Portfolio Insights state (positions / cash / review). The advisor /
     // market / vault selection inside `from_connections` is driven by `AI_MODE`

@@ -39,6 +39,10 @@ pub struct Model {
     pub plaid_account_id: Option<String>,
     /// FK to the institution link; null for manually-tracked accounts.
     pub plaid_item_id: Option<Uuid>,
+    /// Bank or brokerage institution name (m0012).
+    pub institution_name: Option<String>,
+    /// Last 4 digits of account/card number (m0012).
+    pub account_mask: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

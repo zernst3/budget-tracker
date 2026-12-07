@@ -22,4 +22,194 @@ pub struct Account {
     pub plaid_account_id: Option<String>,
     /// FK to the institution link; `None` for manually-tracked accounts.
     pub plaid_item_id: Option<PlaidItemId>,
+    /// Bank or brokerage institution name (e.g. `"Bank of America"`, `"Synchrony"`).
+    pub institution_name: Option<String>,
+    /// Last 4 digits of the account or card number (e.g. `"4821"`).
+    pub account_mask: Option<String>,
+}
+
+impl Account {
+    /// Human-readable label combining institution and last-4 mask when present.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        format_institution_mask_label(
+            self.institution_name.as_deref(),
+            self.account_mask.as_deref(),
+        )
+        .unwrap_or_else(|| self.name.clone())
+    }
+}
+
+/// Format an optional `(institution_name, account_mask)` pair into a concise
+/// display label (e.g. `"Bank of America ••••4821"`, `"Synchrony"`, `"••••4821"`).
+#[must_use]
+pub fn format_institution_mask_label(
+    institution: Option<&str>,
+    mask: Option<&str>,
+) -> Option<String> {
+    let inst = institution.map(str::trim).filter(|s| !s.is_empty());
+    let m = mask.map(str::trim).filter(|s| !s.is_empty());
+    match (inst, m) {
+        (Some(i), Some(d)) => Some(format!("{i} ••••{d}")),
+        (Some(i), None) => Some(i.to_owned()),
+        (None, Some(d)) => Some(format!("Account ••••{d}")),
+        (None, None) => None,
+    }
+}
+
+/// Detect `(institution_name, account_mask_last4)` from an uploaded CSV
+/// filename and/or its leading header lines.
+///
+/// Shared between server CSV import and WASM portfolio upload so bank and
+/// brokerage statements follow one consistent rule. Calendar years (`2020..=2035`)
+/// in filenames (e.g. `stmt_2026_12.csv`) are intentionally ignored so they are
+/// never mistaken for account last-4 digits.
+#[must_use]
+pub fn detect_institution_and_mask(
+    filename: &str,
+    content: &str,
+) -> (Option<String>, Option<String>) {
+    let header_sample: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
+    let combined_lower = format!(
+        "{}\n{}",
+        filename.to_ascii_lowercase(),
+        header_sample.to_ascii_lowercase()
+    );
+
+    let known_institutions: &[(&[&str], &str)] = &[
+        (
+            &["bank of america", "bankofamerica", "bofa", "boa_", "boa-"],
+            "Bank of America",
+        ),
+        (&["synchrony", "syf"], "Synchrony"),
+        (&["morgan stanley", "morganstanley"], "Morgan Stanley"),
+        (&["fidelity"], "Fidelity"),
+        (&["vanguard"], "Vanguard"),
+        (&["schwab", "charles schwab"], "Charles Schwab"),
+        (&["chase", "jpmorgan"], "Chase"),
+        (&["american express", "amex"], "American Express"),
+        (&["capital one", "capitalone"], "Capital One"),
+        (&["citibank", "citi_", "citi-"], "Citi"),
+        (&["discover"], "Discover"),
+        (&["wells fargo", "wellsfargo"], "Wells Fargo"),
+        (&["robinhood"], "Robinhood"),
+    ];
+
+    let institution = known_institutions.iter().find_map(|(patterns, canonical)| {
+        patterns
+            .iter()
+            .any(|p| combined_lower.contains(p))
+            .then(|| (*canonical).to_owned())
+    });
+
+    // Prefer an explicit last-4 in the header/body (e.g. "XXXX4821", "****4821",
+    // "Account Number: 1234564821", "Ending in 4821"), then fall back to the filename.
+    let mask =
+        extract_mask_from_header(&header_sample).or_else(|| extract_mask_from_filename(filename));
+    (institution, mask)
+}
+
+fn is_likely_calendar_year(four_digits: &str) -> bool {
+    four_digits
+        .parse::<u32>()
+        .is_ok_and(|n| (2020..=2035).contains(&n))
+}
+
+fn extract_mask_from_header(header: &str) -> Option<String> {
+    for line in header.lines() {
+        let lower = line.to_ascii_lowercase();
+        let has_acct_cue = lower.contains("account")
+            || lower.contains("card")
+            || lower.contains("ending in")
+            || lower.contains("xxxx")
+            || lower.contains("****");
+        if !has_acct_cue {
+            continue;
+        }
+        // Scan digit runs of length >= 4 on lines with an explicit account cue;
+        // take the trailing 4 digits (e.g. "XXXX-4821" or "001234564821" -> "4821").
+        let mut run = String::new();
+        let mut last_candidate: Option<String> = None;
+        for ch in line.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_digit() {
+                run.push(ch);
+            } else {
+                if run.len() >= 4 {
+                    let tail = run[run.len() - 4..].to_owned();
+                    if !is_likely_calendar_year(&tail) {
+                        last_candidate = Some(tail);
+                    }
+                }
+                run.clear();
+            }
+        }
+        if last_candidate.is_some() {
+            return last_candidate;
+        }
+    }
+    None
+}
+
+fn extract_mask_from_filename(filename: &str) -> Option<String> {
+    // Strip extension so ".csv" doesn't interfere; scan rightmost non-year 4-digit token.
+    let stem = filename
+        .rsplit('/')
+        .next()
+        .unwrap_or(filename)
+        .rsplit('\\')
+        .next()
+        .unwrap_or(filename)
+        .split('.')
+        .next()
+        .unwrap_or(filename);
+
+    let mut run = String::new();
+    let mut candidate: Option<String> = None;
+    for ch in stem.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_digit() {
+            run.push(ch);
+        } else {
+            if run.len() == 4 && !is_likely_calendar_year(&run) {
+                candidate = Some(run.clone());
+            } else if run.len() > 4 {
+                let tail = run[run.len() - 4..].to_owned();
+                if !is_likely_calendar_year(&tail) {
+                    candidate = Some(tail);
+                }
+            }
+            run.clear();
+        }
+    }
+    candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_institution_and_mask_parses_filename_and_ignores_year() {
+        let (inst, mask) =
+            detect_institution_and_mask("BoA_2026_12_stmt_4821.csv", "Date,Amount\n");
+        assert_eq!(inst.as_deref(), Some("Bank of America"));
+        assert_eq!(mask.as_deref(), Some("4821"));
+
+        let (inst2, mask2) = detect_institution_and_mask(
+            "Synchrony_9012.csv",
+            "Transaction Date,Merchant Name,Amount\n",
+        );
+        assert_eq!(inst2.as_deref(), Some("Synchrony"));
+        assert_eq!(mask2.as_deref(), Some("9012"));
+
+        let (inst3, mask3) = detect_institution_and_mask(
+            "export.csv",
+            "Morgan Stanley Online\nAccount Number: XXXX7744\nSymbol,Quantity\n",
+        );
+        assert_eq!(inst3.as_deref(), Some("Morgan Stanley"));
+        assert_eq!(mask3.as_deref(), Some("7744"));
+
+        // Year alone in filename must NOT be mistaken for an account mask.
+        let (_, no_mask) = detect_institution_and_mask("stmt_2026_12.csv", "Date,Amount\n");
+        assert_eq!(no_mask, None);
+    }
 }

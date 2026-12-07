@@ -329,6 +329,9 @@ pub struct TriageState {
     /// The Plaid sync use case driving the manual Pull (`SPEC §6`). `None` when
     /// Plaid is not configured (no credentials / vault) — the Pull fn then 503s.
     pub plaid: Option<Arc<budget_app_services::PlaidSyncService>>,
+    /// Account repository for resolving & auto-creating bank/last-4 accounts
+    /// during CSV uploads and triage display (`m0012`).
+    pub accounts: Option<Arc<dyn budget_domain::repositories::PlaidItemRepository>>,
 }
 
 impl TriageState {
@@ -338,7 +341,21 @@ impl TriageState {
         triage: Arc<budget_app_services::TriageService>,
         plaid: Option<Arc<budget_app_services::PlaidSyncService>>,
     ) -> Self {
-        Self { triage, plaid }
+        Self {
+            triage,
+            plaid,
+            accounts: None,
+        }
+    }
+
+    /// Attach a [`PlaidItemRepository`] for bank/last-4 account linking.
+    #[must_use]
+    pub fn with_accounts(
+        mut self,
+        accounts: Arc<dyn budget_domain::repositories::PlaidItemRepository>,
+    ) -> Self {
+        self.accounts = Some(accounts);
+        self
     }
 
     /// Wire the production state from independent live `SeaORM` connections.

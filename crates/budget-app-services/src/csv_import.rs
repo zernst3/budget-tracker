@@ -706,11 +706,32 @@ impl CsvImportService {
     /// # Errors
     /// [`ServiceError::Domain`] if the user is missing, no month row can be
     /// resolved/initialized, or persistence fails.
+    /// Import a single bank/card CSV string for `user_id` without linking a
+    /// specific account (`account_id = None`).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] on unknown user or repository failure.
     pub async fn import_csv_text(
         &self,
         user_id: UserId,
         account_tag: &str,
         csv_text: &str,
+    ) -> Result<CsvImportSummary, ServiceError> {
+        self.import_csv_text_for_account(user_id, account_tag, csv_text, None)
+            .await
+    }
+
+    /// Import a single bank/card CSV string for `user_id`, optionally tying
+    /// every newly imported row to `account_id` (e.g. auto-detected bank + last-4).
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] on unknown user or repository failure.
+    pub async fn import_csv_text_for_account(
+        &self,
+        user_id: UserId,
+        account_tag: &str,
+        csv_text: &str,
+        account_id: Option<budget_domain::ids::AccountId>,
     ) -> Result<CsvImportSummary, ServiceError> {
         let user = self
             .users
@@ -789,7 +810,7 @@ impl CsvImportService {
                 user_id,
                 month_id,
                 category_id: None,
-                account_id: None,
+                account_id,
                 date: row.date,
                 amount: row.amount,
                 description: row.description,

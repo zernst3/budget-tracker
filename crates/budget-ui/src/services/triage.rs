@@ -62,6 +62,10 @@ pub struct PendingRowDto {
     pub description: String,
     /// The linked account id, if any (`None` for a manual/unlinked row).
     pub account_id: Option<String>,
+    /// Human-readable bank + last-4 label (e.g. `"Bank of America ••••4821"`),
+    /// or `None` when no account is linked yet (surfaces a soft warning in triage).
+    #[serde(default)]
+    pub account_label: Option<String>,
     /// `BUDGET-TRANSFER-EXCLUDE-1` / `SPEC §4.11` D10 — the transfer AUTO-SUGGEST.
     /// `true` when Plaid's captured category indicates a credit-card payment or an
     /// account-to-account transfer; the UI pre-selects the Transfer treatment for the
@@ -296,6 +300,18 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
         .await
         .map_err(|e| domain_error(&e))?;
 
+    let account_labels: std::collections::HashMap<budget_domain::ids::AccountId, String> =
+        match &state.accounts {
+            Some(repo) => repo
+                .list_accounts(user.id())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.id, a.display_label()))
+                .collect(),
+            None => std::collections::HashMap::new(),
+        };
+
     Ok(rows
         .into_iter()
         .map(|p| PendingRowDto {
@@ -304,6 +320,9 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
             amount: p.amount,
             description: p.description,
             account_id: p.account_id.map(|a| a.to_string()),
+            account_label: p
+                .account_id
+                .and_then(|aid| account_labels.get(&aid).cloned()),
             // SPEC §4.11 D10: pass the server-computed transfer suggestion through to
             // the wire so the UI can pre-select the Transfer treatment (never the
             // server auto-applying it).

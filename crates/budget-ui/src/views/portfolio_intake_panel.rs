@@ -51,6 +51,54 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
     let mut baseline_proposal = use_signal(|| None::<BaselineProposalDto>);
     let mut apply_cash_with_baseline = use_signal(|| true);
     let mut trade_proposal = use_signal(|| None::<TradeProposalDto>);
+    let mut file_input_key = use_signal(|| 1_u64);
+
+    let on_upload_csv_file = move |evt: FormEvent| {
+        let files = evt.files();
+        let Some(file) = files.into_iter().next() else {
+            return;
+        };
+        let filename = file.name();
+        busy.set(true);
+        message.set(None);
+        baseline_proposal.set(None);
+        spawn(async move {
+            match file.read_string().await {
+                Ok(content) if !content.trim().is_empty() => {
+                    let (inst, mask) =
+                        budget_domain::account::detect_institution_and_mask(&filename, &content);
+                    if let Some(label) = budget_domain::account::format_institution_mask_label(
+                        inst.as_deref(),
+                        mask.as_deref(),
+                    ) {
+                        account_label.set(label);
+                    }
+                    raw_text.set(content);
+                    tab.set(IntakeTab::Baseline);
+                    let acct = account_label.read().clone();
+                    let ty = account_type.read().clone();
+                    let text = raw_text.read().clone();
+                    match propose_account_baseline(acct, ty, text).await {
+                        Ok(prop) => {
+                            apply_cash_with_baseline.set(prop.proposed_cash_balance.is_some());
+                            baseline_proposal.set(Some(prop));
+                            message.set(Some(Ok(format!(
+                                "Loaded '{filename}' — review the diff below and click Confirm."
+                            ))));
+                        }
+                        Err(e) => message.set(Some(Err(format!(
+                            "Loaded '{filename}', but baseline preview failed: {e}"
+                        )))),
+                    }
+                }
+                Ok(_) => message.set(Some(Err(format!("'{filename}' is empty.")))),
+                Err(e) => message.set(Some(Err(format!("Could not read '{filename}': {e}")))),
+            }
+            let next_key = *file_input_key.read() + 1;
+            file_input_key.set(next_key);
+            busy.set(false);
+        });
+    };
 
     let positions_res = props.positions;
     let balances_res = props.balances;
@@ -227,14 +275,27 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
     rsx! {
         div { class: "upload-account-form",
             div { class: "pull-bar",
-                button {
+                label {
                     class: "pull-btn",
+                    style: "cursor: pointer; display: inline-flex; align-items: center;",
+                    "Upload Holdings CSV"
+                    input {
+                        key: "{file_input_key}",
+                        r#type: "file",
+                        accept: ".csv,.txt",
+                        style: "display: none;",
+                        disabled: *busy.read(),
+                        onchange: on_upload_csv_file,
+                    }
+                }
+                button {
+                    class: "btn--ghost",
                     disabled: *busy.read(),
                     onclick: on_scan_folder,
-                    "Scan Portfolio CSV Folder"
+                    "Scan Folder"
                 }
                 span { class: "pull-status",
-                    "Drop brokerage CSVs (Fidelity/Vanguard/Schwab/Morgan Stanley) into ./imports/portfolio/ and click Scan."
+                    "Upload a brokerage CSV (auto-detects institution & last-4 from filename/header so per-account DRIP & holdings stay separated)."
                 }
             }
 

@@ -730,12 +730,21 @@ fn PendingRowCard(
 
     rsx! {
         div { class: "inbox-card",
-            // -- Read-only header: date / amount / pending badge / description --
+            // -- Read-only header: date / amount / pending badge / account / description --
             div { class: "inbox-card__header",
                 span { class: "inbox-card__date", "{row.date}" }
                 span { class: "{amount_class}", "{fmt_currency(row.amount)}" }
                 if row.is_pending {
                     span { class: "badge--pending", "Pending" }
+                }
+                if let Some(acct) = &row.account_label {
+                    span { class: "badge--account", "{acct}" }
+                } else {
+                    span {
+                        class: "badge--warn-account",
+                        title: "No bank/last-4 detected on this row; include bank name or last-4 in uploaded CSV filename/header when possible.",
+                        "No account linked"
+                    }
                 }
                 span { class: "inbox-card__desc", "{row.description}" }
             }
@@ -1259,6 +1268,7 @@ mod tests {
             amount: Money::from_decimal(Decimal::from(-1200)),
             description: "CHASE CREDIT CRD AUTOPAY".to_owned(),
             account_id: None,
+            account_label: None,
             suggested_transfer: true,
             suggested_income: false,
             is_pending: false,
