@@ -37,10 +37,14 @@ use chorale_dioxus::{Table, UseTableHandle, use_table};
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
+use crate::services::portfolio_payroll::{
+    PayrollContributionSettingDto, apply_pending_payroll_contributions,
+    get_payroll_contribution_settings, save_payroll_contribution_setting,
+};
 use crate::services::portfolio_review::{
-    CashBalanceDto, PositionDto, PricedPositionDto, RecommendationDto, ReviewResultDto,
-    ReviewTerminalStateDto, ValidationBadgeDto, list_cash_balances, list_models, list_positions,
-    portfolio_snapshot, run_review, set_account_drip_enabled, set_drip_enabled,
+    CashBalanceDto, PortfolioSnapshotDto, PositionDto, PricedPositionDto, RecommendationDto,
+    ReviewResultDto, ReviewTerminalStateDto, ValidationBadgeDto, list_cash_balances, list_models,
+    list_positions, portfolio_snapshot, run_review, set_account_drip_enabled, set_drip_enabled,
 };
 use crate::views::PortfolioIntakePanel;
 
@@ -52,6 +56,8 @@ pub fn PortfolioReviewView() -> Element {
     let balances = use_resource(move || async move { list_cash_balances().await });
     let snapshot = use_resource(move || async move { portfolio_snapshot().await });
     let models = use_resource(move || async move { list_models().await });
+    let payroll_settings =
+        use_resource(move || async move { get_payroll_contribution_settings().await });
 
     let page_nav = use_navigator();
     let on_signout = move |()| {
@@ -71,7 +77,14 @@ pub fn PortfolioReviewView() -> Element {
                 {match &*positions.read() {
                     None => rsx! { p { class: "loading-text", "Loading holdings…" } },
                     Some(Err(_)) => rsx! { p { class: "error-text", "Could not load holdings." } },
-                    Some(Ok(rows)) => rsx! { PositionsByAccount { rows: rows.clone(), positions } },
+                    Some(Ok(rows)) => rsx! {
+                        PositionsByAccount {
+                            rows: rows.clone(),
+                            positions,
+                            snapshot,
+                            payroll_settings,
+                        }
+                    },
                 }}
             }
 
@@ -452,6 +465,8 @@ fn group_by_account(rows: &[PositionDto]) -> Vec<(String, Vec<PositionDto>)> {
 fn PositionsByAccount(
     rows: Vec<PositionDto>,
     positions: Resource<Result<Vec<PositionDto>, ServerFnError>>,
+    snapshot: Resource<Result<PortfolioSnapshotDto, ServerFnError>>,
+    payroll_settings: Resource<Result<Vec<PayrollContributionSettingDto>, ServerFnError>>,
 ) -> Element {
     if rows.is_empty() {
         return rsx! { p { class: "empty-text", "No holdings entered yet." } };
@@ -459,8 +474,73 @@ fn PositionsByAccount(
     let grouped = group_by_account(&rows);
     let mut saving_acct = use_signal(|| false);
     let mut drip_error = use_signal(|| None::<String>);
+    let mut syncing_payroll = use_signal(|| false);
+    let mut payroll_sync_msg = use_signal(|| None::<String>);
+
+    let saved_settings: Vec<PayrollContributionSettingDto> = match &*payroll_settings.read() {
+        Some(Ok(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    let any_payroll_enabled = saved_settings
+        .iter()
+        .any(|s| s.auto_payroll_enabled && !s.api_managed);
+
+    let on_sync_paychecks = move |_| {
+        if *syncing_payroll.read() {
+            return;
+        }
+        syncing_payroll.set(true);
+        payroll_sync_msg.set(None);
+        let mut pos_res = positions;
+        let mut snap_res = snapshot;
+        let mut ps_res = payroll_settings;
+        spawn(async move {
+            match apply_pending_payroll_contributions().await {
+                Ok(res) => {
+                    if res.accounts_updated > 0 {
+                        payroll_sync_msg.set(Some(format!(
+                            "Applied {} paycheck{} across {} account{}: {}",
+                            res.paychecks_applied,
+                            if res.paychecks_applied == 1 { "" } else { "s" },
+                            res.accounts_updated,
+                            if res.accounts_updated == 1 { "" } else { "s" },
+                            res.details.join("; ")
+                        )));
+                        pos_res.restart();
+                        snap_res.restart();
+                        ps_res.restart();
+                    } else if !res.details.is_empty() {
+                        payroll_sync_msg.set(Some(res.details.join("; ")));
+                    } else {
+                        payroll_sync_msg.set(Some(
+                            "All opted-in payroll accounts are already up to date.".to_owned(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    payroll_sync_msg.set(Some(format!("Payroll sync failed: {e}")));
+                }
+            }
+            syncing_payroll.set(false);
+        });
+    };
+
     rsx! {
         div { class: "positions-by-account",
+            if any_payroll_enabled {
+                div { class: "payroll-sync-bar",
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary",
+                        disabled: *syncing_payroll.read(),
+                        onclick: on_sync_paychecks,
+                        if *syncing_payroll.read() { "Syncing paychecks…" } else { "Sync Paychecks to 401(k)" }
+                    }
+                }
+            }
+            if let Some(msg) = payroll_sync_msg.read().clone() {
+                p { class: "status-text", "{msg}" }
+            }
             if let Some(err) = drip_error.read().clone() {
                 p { class: "error-text", role: "alert", "{err}" }
             }
@@ -468,6 +548,11 @@ fn PositionsByAccount(
                 {
                     let all_drip = !account_rows.is_empty() && account_rows.iter().all(|p| p.drip_enabled);
                     let account_for_toggle = account.clone();
+                    let holding_count = account_rows.len();
+                    let acct_setting = saved_settings
+                        .iter()
+                        .find(|s| s.account_label == account)
+                        .cloned();
                     rsx! {
                         section { key: "{account}", class: "account-group",
                             div { class: "account-group-header",
@@ -498,6 +583,12 @@ fn PositionsByAccount(
                                     " Account DRIP (all holdings)"
                                 }
                             }
+                            AccountPayrollControls {
+                                account_label: account.clone(),
+                                holding_count,
+                                setting: acct_setting,
+                                payroll_settings,
+                            }
                             table { class: "positions-table",
                                 thead {
                                     tr {
@@ -517,6 +608,134 @@ fn PositionsByAccount(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Per-account 401(k) / payroll contribution estimation controls.
+///
+/// Lets the user opt a single-holding account into automatic per-paycheck
+/// reinvestment estimation until a brokerage API link supersedes it.
+#[component]
+fn AccountPayrollControls(
+    account_label: String,
+    holding_count: usize,
+    setting: Option<PayrollContributionSettingDto>,
+    payroll_settings: Resource<Result<Vec<PayrollContributionSettingDto>, ServerFnError>>,
+) -> Element {
+    let api_managed = setting.as_ref().is_some_and(|s| s.api_managed);
+    let initial_enabled = setting.as_ref().is_some_and(|s| s.auto_payroll_enabled);
+    let initial_amount = setting
+        .as_ref()
+        .filter(|s| s.per_paycheck_amount.is_positive())
+        .map(|s| s.per_paycheck_amount.as_decimal().to_string())
+        .unwrap_or_default();
+    let last_synced = setting
+        .as_ref()
+        .and_then(|s| s.last_applied_paycheck_date.clone());
+
+    let mut enabled = use_signal(move || initial_enabled);
+    let mut amount_text = use_signal(move || initial_amount);
+    let mut saving = use_signal(|| false);
+    let mut feedback = use_signal(|| None::<Result<String, String>>);
+
+    if api_managed {
+        return rsx! {
+            div { class: "account-payroll-controls",
+                span { class: "badge badge-api",
+                    "API-managed — live brokerage sync supersedes manual estimation"
+                }
+            }
+        };
+    }
+
+    let acct_for_save = account_label.clone();
+    let on_save = move |_| {
+        if *saving.read() {
+            return;
+        }
+        let acct = acct_for_save.clone();
+        let is_enabled = *enabled.read();
+        let raw_amt = amount_text.read().clone();
+        let mut ps_res = payroll_settings;
+        saving.set(true);
+        feedback.set(None);
+        spawn(async move {
+            match save_payroll_contribution_setting(acct, is_enabled, raw_amt).await {
+                Ok(saved) => {
+                    enabled.set(saved.auto_payroll_enabled);
+                    if saved.per_paycheck_amount.is_positive() {
+                        amount_text.set(saved.per_paycheck_amount.as_decimal().to_string());
+                    }
+                    feedback.set(Some(Ok(if saved.auto_payroll_enabled {
+                        format!(
+                            "Saved: +{} per paycheck (auto-reinvested)",
+                            saved.per_paycheck_amount
+                        )
+                    } else {
+                        "Auto-payroll estimation disabled.".to_owned()
+                    })));
+                    ps_res.restart();
+                }
+                Err(e) => {
+                    feedback.set(Some(Err(format!("{e}"))));
+                }
+            }
+            saving.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: "account-payroll-controls",
+            label { class: "account-payroll-toggle",
+                input {
+                    r#type: "checkbox",
+                    checked: *enabled.read(),
+                    disabled: *saving.read(),
+                    onchange: move |evt: Event<FormData>| {
+                        enabled.set(evt.checked());
+                    },
+                }
+                " Auto 401(k) / payroll contribution"
+            }
+            if *enabled.read() || !amount_text.read().is_empty() {
+                span { class: "account-payroll-amount-group",
+                    label {
+                        "Per paycheck ($): "
+                        input {
+                            r#type: "text",
+                            inputmode: "decimal",
+                            class: "payroll-amount-input",
+                            placeholder: "750.00",
+                            value: "{amount_text}",
+                            disabled: *saving.read(),
+                            oninput: move |evt: Event<FormData>| {
+                                amount_text.set(evt.value());
+                            },
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "btn-secondary btn-sm",
+                        disabled: *saving.read(),
+                        onclick: on_save,
+                        if *saving.read() { "Saving…" } else { "Save" }
+                    }
+                }
+            }
+            if *enabled.read() && holding_count != 1 {
+                span { class: "muted-text",
+                    " (Auto-reinvest requires exactly 1 holding; this account has {holding_count}.)"
+                }
+            }
+            if let Some(date) = last_synced {
+                span { class: "muted-text", " Last synced: {date}" }
+            }
+            match feedback.read().clone() {
+                Some(Ok(msg)) => rsx! { span { class: "status-text", " {msg}" } },
+                Some(Err(err)) => rsx! { span { class: "error-text", role: "alert", " {err}" } },
+                None => rsx! {},
             }
         }
     }

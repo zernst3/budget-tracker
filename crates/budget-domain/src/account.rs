@@ -126,22 +126,24 @@ fn extract_mask_from_header(header: &str) -> Option<String> {
         if !has_acct_cue {
             continue;
         }
-        // Scan digit runs of length >= 3 on lines with an explicit account cue;
-        // take the trailing 4 digits when >= 4 (e.g. "XXXX-4821" -> "4821"),
-        // or all 3 digits when exactly 3 (e.g. "Ending in 821" -> "821").
+        // Scan digit runs of length >= 3 on lines with an explicit account cue:
+        // preserve 3-, 4-, or 5-digit masks (ignoring calendar years 2020..=2035),
+        // and take the trailing 4 digits for longer raw account numbers (>= 6 digits).
         let mut run = String::new();
         let mut last_candidate: Option<String> = None;
         for ch in line.chars().chain(std::iter::once(' ')) {
             if ch.is_ascii_digit() {
                 run.push(ch);
             } else {
-                if run.len() >= 4 {
+                if (3..=5).contains(&run.len()) {
+                    if run.len() != 4 || !is_likely_calendar_year(&run) {
+                        last_candidate = Some(run.clone());
+                    }
+                } else if run.len() >= 6 {
                     let tail = run[run.len() - 4..].to_owned();
                     if !is_likely_calendar_year(&tail) {
                         last_candidate = Some(tail);
                     }
-                } else if run.len() == 3 {
-                    last_candidate = Some(run.clone());
                 }
                 run.clear();
             }
@@ -172,11 +174,11 @@ fn extract_mask_from_filename(filename: &str) -> Option<String> {
         if ch.is_ascii_digit() {
             run.push(ch);
         } else {
-            if run.len() == 4 && !is_likely_calendar_year(&run) {
-                candidate = Some(run.clone());
-            } else if run.len() == 3 {
-                candidate = Some(run.clone());
-            } else if run.len() > 4 {
+            if (3..=5).contains(&run.len()) {
+                if run.len() != 4 || !is_likely_calendar_year(&run) {
+                    candidate = Some(run.clone());
+                }
+            } else if run.len() >= 6 {
                 let tail = run[run.len() - 4..].to_owned();
                 if !is_likely_calendar_year(&tail) {
                     candidate = Some(tail);
@@ -225,5 +227,14 @@ mod tests {
         let (_, mask5) =
             detect_institution_and_mask("export.csv", "Account Ending in 305\nDate,Amount\n");
         assert_eq!(mask5.as_deref(), Some("305"));
+
+        // 5-digit account masks work in both filenames and CSV headers.
+        let (inst6, mask6) = detect_institution_and_mask("Fidelity_401k_12345.csv", "Symbol,Qty\n");
+        assert_eq!(inst6.as_deref(), Some("Fidelity"));
+        assert_eq!(mask6.as_deref(), Some("12345"));
+
+        let (_, mask7) =
+            detect_institution_and_mask("export.csv", "Account Number: 54321\nSymbol,Qty\n");
+        assert_eq!(mask7.as_deref(), Some("54321"));
     }
 }

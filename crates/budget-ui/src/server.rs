@@ -174,6 +174,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let portfolio_drip_applications_db = connect()
         .await
         .context("connecting to the database (portfolio drip applications)")?;
+    let portfolio_settings_db = connect()
+        .await
+        .context("connecting to the database (portfolio account settings)")?;
 
     // Apply pending schema migrations before serving any traffic (idempotent).
     run_pending_migrations(&db)
@@ -315,7 +318,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
             portfolio_drip_applications_db,
             user.id,
         ) {
-            Ok(ps) => Some(ps),
+            Ok(ps) => Some(ps.with_settings_db(portfolio_settings_db)),
             Err(e) => {
                 tracing::warn!("AI Portfolio Insights not wired (AI prerequisites missing): {e}");
                 None

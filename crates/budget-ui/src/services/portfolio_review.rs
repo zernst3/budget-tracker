@@ -1023,6 +1023,18 @@ pub async fn upload_account_positions(
         .await
         .map_err(|e| internal_error(e.to_string()))?;
 
+    // Baseline upload invariant: bump `last_applied_paycheck_date` to today so
+    // past paychecks already reflected in this CSV are never re-applied.
+    if let Some(db) = state.settings_db.as_deref() {
+        crate::services::portfolio_payroll::mark_account_baseline_synced(
+            db,
+            user.id(),
+            &clean_account_label,
+            chrono::Utc::now().date_naive(),
+        )
+        .await;
+    }
+
     // Return the freshly-reconciled positions (the whole portfolio; the UI groups
     // by account). user_id-scoped (SPEC §9.1).
     let positions = state
@@ -1194,6 +1206,15 @@ pub async fn scan_portfolio_csv_folder() -> Result<PortfolioCsvScanDto, ServerFn
                 .await
             {
                 Ok(()) => {
+                    if let Some(db) = state.settings_db.as_deref() {
+                        crate::services::portfolio_payroll::mark_account_baseline_synced(
+                            db,
+                            user.id(),
+                            &group.account_label,
+                            chrono::Utc::now().date_naive(),
+                        )
+                        .await;
+                    }
                     if !accounts_updated.contains(&group.account_label) {
                         accounts_updated.push(group.account_label);
                     }

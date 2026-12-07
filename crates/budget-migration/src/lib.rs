@@ -52,6 +52,7 @@ mod m0009_category_effective_until;
 mod m0010_external_sync_health;
 mod m0011_paycheck_monthly_override;
 mod m0012_account_institution_mask;
+mod m0013_account_mask_5_and_401k_contributions;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -75,6 +76,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0010_external_sync_health::Migration),
             Box::new(m0011_paycheck_monthly_override::Migration),
             Box::new(m0012_account_institution_mask::Migration),
+            Box::new(m0013_account_mask_5_and_401k_contributions::Migration),
         ]
     }
 }

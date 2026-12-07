@@ -624,6 +624,11 @@ pub struct PortfolioState {
     /// dividends once each. `Arc`-shared so the cheap `PortfolioState` clone holds
     /// one engine.
     pub drip: Arc<budget_app_services::DripCatchUpService>,
+    /// Optional `SeaORM` handle for per-account portfolio settings (e.g.
+    /// `portfolio_account_settings` for 401(k) / payroll contribution estimation).
+    /// `Arc`-wrapped so `PortfolioState` stays `Clone` even under the `SeaORM`
+    /// `mock` feature. `None` in pure unit-test harnesses that don't mount Postgres.
+    pub settings_db: Option<Arc<DatabaseConnection>>,
 }
 
 impl PortfolioState {
@@ -647,7 +652,16 @@ impl PortfolioState {
             uow,
             advisor_mode,
             drip,
+            settings_db: None,
         }
+    }
+
+    /// Attach a `DatabaseConnection` for per-account portfolio settings
+    /// (`portfolio_account_settings`).
+    #[must_use]
+    pub fn with_settings_db(mut self, db: DatabaseConnection) -> Self {
+        self.settings_db = Some(Arc::new(db));
+        self
     }
 
     /// Build the [`GeneratePortfolioReview`] use-case for the chosen `model_id`

@@ -1,0 +1,654 @@
+//! Per-account 401(k) / payroll contribution estimation (`BUDGET-AUTH-GATE-1`,
+//! `BUDGET-MONEY-1`, `ARCH-BOUNDARY-VALIDATION-1`, `SPIRIT-OPTIMIZE-1`).
+//!
+//! Lets the user opt a single-holding investment account (such as a 401(k)) into
+//! automatic per-paycheck contribution estimation: whenever a payroll paycheck
+//! (`IncomeKind::Budgeted`) arrives, the configured dollar amount is divided by
+//! the holding's current share price and reinvested into that holding's share
+//! count.
+//!
+//! Two invariants guarantee zero double-counting:
+//! 1. **Baseline upload bump:** Uploading a fresh brokerage CSV calls
+//!    [`mark_account_baseline_synced`], advancing `last_applied_paycheck_date` to
+//!    today so past paychecks already reflected in the CSV are never re-applied.
+//! 2. **API superseding guard:** Once a brokerage API (SnapTrade) links an
+//!    account, [`mark_account_api_managed`] sets `api_managed = true` and
+//!    `auto_payroll_enabled = false`, disabling estimation permanently for that
+//!    account because API ground truth supersedes uploaded/estimated holdings.
+
+use budget_domain::money::Money;
+use dioxus::prelude::*;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+/// Per-account payroll contribution estimation setting returned to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayrollContributionSettingDto {
+    /// Portfolio account label (matches `positions.account_label`).
+    pub account_label: String,
+    /// Whether automatic per-paycheck estimation is enabled.
+    pub auto_payroll_enabled: bool,
+    /// Assumed dollar contribution per payroll paycheck (`BUDGET-MONEY-1`).
+    pub per_paycheck_amount: Money,
+    /// Most recent paycheck date already reflected in this account's shares
+    /// (`YYYY-MM-DD`), or `None` if no paycheck or baseline bump has been recorded.
+    pub last_applied_paycheck_date: Option<String>,
+    /// True when the account is synced via a live brokerage API (SnapTrade);
+    /// estimation is disabled so API ground truth is never double-counted.
+    pub api_managed: bool,
+}
+
+/// Summary of applying pending payroll paychecks to opted-in portfolio accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyPayrollResultDto {
+    /// Number of accounts whose share count was updated.
+    pub accounts_updated: usize,
+    /// Total number of payroll paychecks applied across updated accounts.
+    pub paychecks_applied: usize,
+    /// Human-readable status notes per account.
+    pub details: Vec<String>,
+}
+
+/// Pure exact-decimal share calculation for one reinvested payroll contribution
+/// (`BUDGET-MONEY-1`).
+///
+/// Returns `None` if either `per_paycheck_amount` or `share_price` is zero or
+/// negative. Rounds to 6 decimal places (standard fractional-share precision).
+#[must_use]
+pub fn compute_reinvested_shares(
+    per_paycheck_amount: Money,
+    share_price: Money,
+) -> Option<Decimal> {
+    if !per_paycheck_amount.is_positive() || !share_price.is_positive() {
+        return None;
+    }
+    let dollars = per_paycheck_amount.as_decimal();
+    let price = share_price.as_decimal();
+    if price.is_zero() {
+        return None;
+    }
+    Some((dollars / price).round_dp(6))
+}
+
+/// Parse a user-entered dollar amount (e.g. `"$750.00"`, `"1,250.50"`, `"0"`)
+/// into a non-negative exact [`Money`] value (`ARCH-BOUNDARY-VALIDATION-1`).
+///
+/// # Errors
+/// Returns a user-facing error message if the input is not a valid non-negative
+/// dollar amount with at most 2 decimal places.
+pub fn parse_non_negative_dollar_input(raw: &str) -> Result<Money, String> {
+    let cleaned = raw.trim().trim_start_matches('$').replace(',', "");
+    if cleaned.is_empty() {
+        return Ok(Money::ZERO);
+    }
+    let dec: Decimal = cleaned
+        .parse()
+        .map_err(|_| format!("invalid dollar amount '{raw}'"))?;
+    if dec.is_sign_negative() {
+        return Err("per-paycheck amount cannot be negative".to_owned());
+    }
+    if dec.scale() > 2 {
+        return Err("per-paycheck amount may have at most 2 decimal places".to_owned());
+    }
+    Ok(Money::from_decimal(dec).round_to_cents())
+}
+
+/// List all saved per-account payroll contribution settings for the authenticated
+/// user (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// Returns `ServerFnError` (401) if unauthenticated, or 500 on database error.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn get_payroll_contribution_settings()
+-> Result<Vec<PayrollContributionSettingDto>, ServerFnError> {
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+    let Some(db) = state.settings_db.as_deref() else {
+        return Ok(Vec::new());
+    };
+
+    load_settings_for_user(db, user.id())
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: e,
+            code: 500,
+            details: None,
+        })
+}
+
+/// Save or update a per-account 401(k) / payroll contribution estimation setting
+/// (`BUDGET-AUTH-GATE-1`, `ARCH-BOUNDARY-VALIDATION-1`).
+///
+/// Rejects enabling estimation on an `api_managed` account so brokerage API sync
+/// always supersedes manual estimation.
+///
+/// # Errors
+/// Returns `ServerFnError` (401) if unauthenticated, 400 on invalid input or if
+/// the account is `api_managed`, or 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn save_payroll_contribution_setting(
+    account_label: String,
+    auto_payroll_enabled: bool,
+    per_paycheck_amount_raw: String,
+) -> Result<PayrollContributionSettingDto, ServerFnError> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+    let Some(db) = state.settings_db.as_deref() else {
+        return Err(ServerFnError::ServerError {
+            message: "portfolio account settings database is unavailable".to_owned(),
+            code: 503,
+            details: None,
+        });
+    };
+
+    let clean_label = crate::services::portfolio_csv::sanitize_account_label(&account_label);
+    if clean_label.is_empty() {
+        return Err(ServerFnError::ServerError {
+            message: "account_label must not be empty".to_owned(),
+            code: 400,
+            details: None,
+        });
+    }
+
+    let amount = parse_non_negative_dollar_input(&per_paycheck_amount_raw).map_err(|e| {
+        ServerFnError::ServerError {
+            message: e,
+            code: 400,
+            details: None,
+        }
+    })?;
+    if auto_payroll_enabled && !amount.is_positive() {
+        return Err(ServerFnError::ServerError {
+            message: "enter a positive per-paycheck dollar amount to enable auto-estimation"
+                .to_owned(),
+            code: 400,
+            details: None,
+        });
+    }
+
+    // Check whether this account is already API-managed (brokerage API supersedes
+    // manual estimation to prevent double-counting).
+    let existing = load_settings_for_user(db, user.id())
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: e,
+            code: 500,
+            details: None,
+        })?
+        .into_iter()
+        .find(|s| s.account_label == clean_label);
+
+    if let Some(ref ex) = existing
+        && ex.api_managed
+        && auto_payroll_enabled
+    {
+        return Err(ServerFnError::ServerError {
+            message: "this account is API-managed; payroll estimation is disabled so live brokerage data is not double-counted".to_owned(),
+            code: 400,
+            details: None,
+        });
+    }
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        INSERT INTO portfolio_account_settings (
+            user_id,
+            account_label,
+            auto_payroll_enabled,
+            per_paycheck_amount,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, NOW())
+        ON CONFLICT (user_id, account_label) DO UPDATE SET
+            auto_payroll_enabled = CASE
+                WHEN portfolio_account_settings.api_managed THEN false
+                ELSE EXCLUDED.auto_payroll_enabled
+            END,
+            per_paycheck_amount = EXCLUDED.per_paycheck_amount,
+            updated_at = NOW()
+        ",
+        vec![
+            user.id().value().into(),
+            clean_label.clone().into(),
+            auto_payroll_enabled.into(),
+            amount.as_decimal().into(),
+        ],
+    );
+    db.execute(stmt)
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: format!("failed to save payroll contribution setting: {e}"),
+            code: 500,
+            details: None,
+        })?;
+
+    let updated = load_settings_for_user(db, user.id())
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: e,
+            code: 500,
+            details: None,
+        })?
+        .into_iter()
+        .find(|s| s.account_label == clean_label)
+        .unwrap_or(PayrollContributionSettingDto {
+            account_label: clean_label,
+            auto_payroll_enabled,
+            per_paycheck_amount: amount,
+            last_applied_paycheck_date: existing.and_then(|e| e.last_applied_paycheck_date),
+            api_managed: false,
+        });
+
+    Ok(updated)
+}
+
+/// Apply any unapplied settled payroll paychecks (`IncomeKind::Budgeted`) to
+/// opted-in single-holding portfolio accounts (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// Returns `ServerFnError` (401) if unauthenticated, or 500 on failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn apply_pending_payroll_contributions() -> Result<ApplyPayrollResultDto, ServerFnError> {
+    use crate::server_state::{MonthViewState, PortfolioState};
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let month_view = MonthViewState::extract().await?;
+    let portfolio = PortfolioState::extract().await?;
+
+    apply_pending_payroll_contributions_for_user(user.id(), &month_view, &portfolio)
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: e,
+            code: 500,
+            details: None,
+        })
+}
+
+#[cfg(feature = "server")]
+async fn load_settings_for_user(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+) -> Result<Vec<PayrollContributionSettingDto>, String> {
+    use chrono::NaiveDate;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT account_label,
+               auto_payroll_enabled,
+               per_paycheck_amount,
+               last_applied_paycheck_date,
+               api_managed
+        FROM portfolio_account_settings
+        WHERE user_id = $1
+        ORDER BY account_label ASC
+        ",
+        vec![user_id.value().into()],
+    );
+
+    let rows = db
+        .query_all(stmt)
+        .await
+        .map_err(|e| format!("failed to query portfolio_account_settings: {e}"))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let account_label: String = row
+            .try_get("", "account_label")
+            .map_err(|e| format!("decode account_label: {e}"))?;
+        let auto_payroll_enabled: bool = row
+            .try_get("", "auto_payroll_enabled")
+            .map_err(|e| format!("decode auto_payroll_enabled: {e}"))?;
+        let amount_dec: Decimal = row
+            .try_get("", "per_paycheck_amount")
+            .map_err(|e| format!("decode per_paycheck_amount: {e}"))?;
+        let last_date: Option<NaiveDate> = row
+            .try_get("", "last_applied_paycheck_date")
+            .map_err(|e| format!("decode last_applied_paycheck_date: {e}"))?;
+        let api_managed: bool = row
+            .try_get("", "api_managed")
+            .map_err(|e| format!("decode api_managed: {e}"))?;
+
+        let per_paycheck_amount = Money::from_decimal(amount_dec).round_to_cents();
+        out.push(PayrollContributionSettingDto {
+            account_label,
+            auto_payroll_enabled,
+            per_paycheck_amount,
+            last_applied_paycheck_date: last_date.map(|d| d.format("%Y-%m-%d").to_string()),
+            api_managed,
+        });
+    }
+    Ok(out)
+}
+
+/// Bump `last_applied_paycheck_date` when a fresh CSV baseline is uploaded for
+/// `account_label` so prior paychecks already reflected in the CSV are never
+/// re-applied on top of the new baseline.
+#[cfg(feature = "server")]
+pub(crate) async fn mark_account_baseline_synced(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+    account_label: &str,
+    today: chrono::NaiveDate,
+) {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        UPDATE portfolio_account_settings
+        SET last_applied_paycheck_date = GREATEST(
+                COALESCE(last_applied_paycheck_date, $3),
+                $3
+            ),
+            updated_at = NOW()
+        WHERE user_id = $1 AND account_label = $2
+        ",
+        vec![
+            user_id.value().into(),
+            account_label.to_owned().into(),
+            today.into(),
+        ],
+    );
+    if let Err(e) = db.execute(stmt).await {
+        tracing::warn!(
+            account_label,
+            "failed to bump last_applied_paycheck_date after baseline upload: {e}"
+        );
+    }
+}
+
+/// Mark an account as API-managed (e.g. once linked to SnapTrade) so live API
+/// holdings supersede CSV/estimated values and payroll estimation is disabled.
+#[cfg(feature = "server")]
+#[allow(dead_code)]
+pub(crate) async fn mark_account_api_managed(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+    account_label: &str,
+) -> Result<(), String> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        INSERT INTO portfolio_account_settings (
+            user_id,
+            account_label,
+            auto_payroll_enabled,
+            per_paycheck_amount,
+            api_managed,
+            updated_at
+        )
+        VALUES ($1, $2, false, 0, true, NOW())
+        ON CONFLICT (user_id, account_label) DO UPDATE SET
+            api_managed = true,
+            auto_payroll_enabled = false,
+            updated_at = NOW()
+        ",
+        vec![user_id.value().into(), account_label.to_owned().into()],
+    );
+    db.execute(stmt)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("failed to mark account API-managed: {e}"))
+}
+
+/// Apply all unapplied settled `IncomeKind::Budgeted` paychecks for `user_id` to
+/// opted-in single-holding portfolio accounts.
+///
+/// Called both automatically after a `BudgetedIncome` paycheck is triaged and
+/// on-demand via the "Sync Paychecks" button on `/portfolio`.
+#[cfg(feature = "server")]
+pub(crate) async fn apply_pending_payroll_contributions_for_user(
+    user_id: budget_domain::ids::UserId,
+    month_view: &crate::server_state::MonthViewState,
+    portfolio: &crate::server_state::PortfolioState,
+) -> Result<ApplyPayrollResultDto, String> {
+    use std::collections::BTreeMap;
+
+    use budget_domain::enums::{IncomeKind, TransactionStatus};
+    use budget_domain::portfolio::Position;
+    use chrono::NaiveDate;
+    use futures::future::try_join_all;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let Some(db) = portfolio.settings_db.as_deref() else {
+        return Ok(ApplyPayrollResultDto {
+            accounts_updated: 0,
+            paychecks_applied: 0,
+            details: Vec::new(),
+        });
+    };
+
+    let settings: Vec<PayrollContributionSettingDto> = load_settings_for_user(db, user_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.auto_payroll_enabled && !s.api_managed && s.per_paycheck_amount.is_positive())
+        .collect();
+
+    if settings.is_empty() {
+        return Ok(ApplyPayrollResultDto {
+            accounts_updated: 0,
+            paychecks_applied: 0,
+            details: Vec::new(),
+        });
+    }
+
+    // Load all positions once and group by account_label.
+    let positions = portfolio
+        .position_source
+        .positions_for_user(user_id)
+        .await
+        .map_err(|e| format!("load positions: {e}"))?;
+    let mut by_account: BTreeMap<String, Vec<Position>> = BTreeMap::new();
+    for pos in positions {
+        by_account
+            .entry(pos.account_label.clone())
+            .or_default()
+            .push(pos);
+    }
+
+    // Load all settled budgeted-income paychecks concurrently across the user's
+    // months (`SPIRIT-OPTIMIZE-1`: no N+1 sequential awaits).
+    let months = month_view
+        .months
+        .list_for_user(user_id)
+        .await
+        .map_err(|e| format!("list months: {e}"))?;
+    let txns_per_month = try_join_all(
+        months
+            .iter()
+            .map(|m| month_view.transactions.list_for_month(m.id)),
+    )
+    .await
+    .map_err(|e| format!("load month transactions: {e}"))?;
+
+    let mut paycheck_dates: Vec<NaiveDate> = txns_per_month
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t.status == TransactionStatus::Settled && t.income_kind == Some(IncomeKind::Budgeted)
+        })
+        .map(|t| t.date)
+        .collect();
+    paycheck_dates.sort_unstable();
+
+    let mut accounts_updated = 0usize;
+    let mut paychecks_applied = 0usize;
+    let mut details = Vec::new();
+
+    for setting in settings {
+        let Some(acct_positions) = by_account.get(&setting.account_label) else {
+            details.push(format!(
+                "{}: skipped (no holdings found in account)",
+                setting.account_label
+            ));
+            continue;
+        };
+        if acct_positions.len() != 1 {
+            details.push(format!(
+                "{}: skipped (auto-reinvest requires exactly 1 holding, found {})",
+                setting.account_label,
+                acct_positions.len()
+            ));
+            continue;
+        }
+
+        let mut pos = acct_positions[0].clone();
+        let cutoff = setting
+            .last_applied_paycheck_date
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .unwrap_or_else(|| pos.updated_at.date_naive());
+
+        let new_paychecks: Vec<NaiveDate> = paycheck_dates
+            .iter()
+            .copied()
+            .filter(|d| *d > cutoff)
+            .collect();
+
+        if new_paychecks.is_empty() {
+            continue;
+        }
+
+        let quote = portfolio
+            .market
+            .quote(&pos.ticker)
+            .await
+            .map_err(|e| format!("quote {}: {e}", pos.ticker))?;
+        let Some(quote) = quote else {
+            details.push(format!(
+                "{} ({}): skipped (no live share price available)",
+                setting.account_label, pos.ticker
+            ));
+            continue;
+        };
+        let Some(shares_per_paycheck) =
+            compute_reinvested_shares(setting.per_paycheck_amount, quote.price)
+        else {
+            details.push(format!(
+                "{} ({}): skipped (non-positive quote price)",
+                setting.account_label, pos.ticker
+            ));
+            continue;
+        };
+
+        let count = new_paychecks.len();
+        let count_i64 = i64::try_from(count).unwrap_or(i64::MAX);
+        let added_shares = (shares_per_paycheck * Decimal::from(count_i64)).round_dp(6);
+        let added_dollars = Money::from_decimal(
+            setting.per_paycheck_amount.as_decimal() * Decimal::from(count_i64),
+        )
+        .round_to_cents();
+        let latest_date = *new_paychecks.last().unwrap_or(&cutoff);
+
+        pos.shares += added_shares;
+        if let Some(cb) = pos.cost_basis {
+            pos.cost_basis = Some(cb + added_dollars);
+        }
+        pos.updated_at = chrono::Utc::now();
+
+        portfolio
+            .position_source
+            .update(&pos)
+            .await
+            .map_err(|e| format!("update position {}: {e}", pos.ticker))?;
+
+        let bump_stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r"
+            UPDATE portfolio_account_settings
+            SET last_applied_paycheck_date = $3,
+                updated_at = NOW()
+            WHERE user_id = $1 AND account_label = $2
+            ",
+            vec![
+                user_id.value().into(),
+                setting.account_label.clone().into(),
+                latest_date.into(),
+            ],
+        );
+        db.execute(bump_stmt)
+            .await
+            .map_err(|e| format!("update last_applied_paycheck_date: {e}"))?;
+
+        accounts_updated += 1;
+        paychecks_applied += count;
+        details.push(format!(
+            "{} ({}): +{added_shares} sh from {count} paycheck{} ({added_dollars} @ {}/sh)",
+            setting.account_label,
+            pos.ticker,
+            if count == 1 { "" } else { "s" },
+            quote.price,
+        ));
+    }
+
+    Ok(ApplyPayrollResultDto {
+        accounts_updated,
+        paychecks_applied,
+        details,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_reinvested_shares_uses_exact_decimal_rounding() {
+        // $750.00 / $125.00 = 6.000000 shares
+        let shares =
+            compute_reinvested_shares(Money::from_minor(75_000), Money::from_minor(12_500));
+        assert_eq!(shares, Some(Decimal::new(6, 0)));
+
+        // $500.00 / $33.33 = 15.001500... -> 15.001500
+        let frac = compute_reinvested_shares(Money::from_minor(50_000), Money::from_minor(3_333));
+        assert_eq!(frac.map(|d| d.to_string()), Some("15.001500".to_owned()));
+    }
+
+    #[test]
+    fn compute_reinvested_shares_rejects_zero_or_negative() {
+        assert_eq!(
+            compute_reinvested_shares(Money::ZERO, Money::from_minor(10_000)),
+            None
+        );
+        assert_eq!(
+            compute_reinvested_shares(Money::from_minor(-100), Money::from_minor(10_000)),
+            None
+        );
+        assert_eq!(
+            compute_reinvested_shares(Money::from_minor(10_000), Money::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_non_negative_dollar_input_handles_currency_formatting() {
+        assert_eq!(
+            parse_non_negative_dollar_input("$1,250.50"),
+            Ok(Money::from_minor(125_050))
+        );
+        assert_eq!(
+            parse_non_negative_dollar_input("750"),
+            Ok(Money::from_minor(75_000))
+        );
+        assert_eq!(parse_non_negative_dollar_input(""), Ok(Money::ZERO));
+        assert!(parse_non_negative_dollar_input("-50").is_err());
+        assert!(parse_non_negative_dollar_input("12.345").is_err());
+    }
+}

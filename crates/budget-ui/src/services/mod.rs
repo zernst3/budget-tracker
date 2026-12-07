@@ -28,6 +28,7 @@ pub mod month_view;
 pub mod passkey;
 pub mod portfolio_csv;
 pub mod portfolio_intake;
+pub mod portfolio_payroll;
 pub mod portfolio_review;
 pub mod triage;
 
@@ -71,6 +72,10 @@ pub use portfolio_intake::{
     ApplyTradeResultDto, BaselineDiffRowDto, BaselineProposalDto, TradeActionPreviewDto,
     TradeProposalDto, apply_trade_confirmation, propose_account_baseline,
     propose_trade_confirmation,
+};
+pub use portfolio_payroll::{
+    ApplyPayrollResultDto, PayrollContributionSettingDto, apply_pending_payroll_contributions,
+    get_payroll_contribution_settings, save_payroll_contribution_setting,
 };
 pub use portfolio_review::{
     AddPositionDto, CashBalanceDto, ClaimDto, NetWorthDto, PORTFOLIO_REVIEW_DISCLAIMER,

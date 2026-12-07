@@ -694,11 +694,31 @@ pub async fn triage_transaction(
         }
     }
 
+    let is_budgeted_income = matches!(input.treatment, Treatment::BudgetedIncome);
     let outcome = state
         .triage
         .triage(input, chrono::Utc::now())
         .await
         .map_err(|e| domain_error(&e))?;
+
+    // When a payroll paycheck (`BudgetedIncome`) is triaged, non-fatally apply
+    // any opted-in per-account 401(k)/payroll contribution estimations so
+    // retirement holdings stay current without manual re-uploads.
+    if is_budgeted_income
+        && let (Ok(month_view), Ok(portfolio)) = (
+            crate::server_state::MonthViewState::extract().await,
+            crate::server_state::PortfolioState::extract().await,
+        )
+        && let Err(e) =
+            crate::services::portfolio_payroll::apply_pending_payroll_contributions_for_user(
+                user.id(),
+                &month_view,
+                &portfolio,
+            )
+            .await
+    {
+        tracing::warn!("payroll contribution estimation after paycheck triage failed: {e}");
+    }
 
     Ok(TriageResultDto {
         transaction_id: outcome.transaction_id.to_string(),
