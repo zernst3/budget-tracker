@@ -130,6 +130,14 @@ pub struct PriceQuote {
     pub provenance: PriceProvenance,
     /// When the price was observed, UTC-anchored (`ARCH-UTC-TIMESTAMPS-1`).
     pub as_of: DateTime<Utc>,
+    /// Per-share daily dollar change (e.g. Finnhub `d`), when provided by the
+    /// quote source.
+    #[serde(default)]
+    pub daily_change: Option<Money>,
+    /// Daily percentage change (e.g. Finnhub `dp`, e.g. `1.25` for `+1.25%`),
+    /// when provided by the quote source.
+    #[serde(default)]
+    pub daily_change_pct: Option<Decimal>,
 }
 
 // ===========================================================================

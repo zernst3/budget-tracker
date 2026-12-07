@@ -154,6 +154,61 @@ pub struct PricedPositionDto {
     /// the confirmed `Uploaded` baseline. The raw `ShareProvenance` discriminant
     /// never crosses to the client (`RUST-DIOXUS-10`).
     pub estimated_badge: Option<String>,
+    /// Adjusted cost basis as a decimal string; `None` when unrecorded.
+    #[serde(default)]
+    pub cost_basis: Option<String>,
+    /// Unrealized gain/loss (`market_value - cost_basis`) as a decimal string.
+    #[serde(default)]
+    pub unrealized_gain_loss: Option<String>,
+    /// Unrealized gain/loss % (`(mv - cb) / cb * 100`, 2 dp) as a decimal string.
+    #[serde(default)]
+    pub unrealized_gain_loss_pct: Option<String>,
+    /// Today's total dollar change for this holding (`shares * daily_change`).
+    #[serde(default)]
+    pub daily_change: Option<String>,
+    /// Today's percentage change (`daily_change_pct`, 2 dp).
+    #[serde(default)]
+    pub daily_change_pct: Option<String>,
+    /// Trailing 12-month dividend per share in USD, when dividend history exists.
+    #[serde(default)]
+    pub annual_div_per_share: Option<String>,
+    /// Current yield % (`annual_div_per_share / price * 100`, 2 dp).
+    #[serde(default)]
+    pub current_yield_pct: Option<String>,
+    /// Whether DRIP is enabled for this holding.
+    #[serde(default)]
+    pub drip_enabled: bool,
+}
+
+/// Account-level aggregate summary row for the **Aggregate Account Summary**
+/// table view on `/portfolio` (`BUDGET-MONEY-1` exact decimal strings).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountSummaryRowDto {
+    /// Human account label (e.g. `"Morgan Stanley ••••3329"`).
+    pub account_label: String,
+    /// Account type (`"investment"`, `"checking"`, etc.).
+    pub account_type: String,
+    /// Number of equity holdings in this account (`0` for cash-only accounts).
+    pub holding_count: usize,
+    /// Total market value (resolved holdings market value + cash balance).
+    pub market_value: String,
+    /// Cash balance component for this account, if any.
+    pub cash_balance: Option<String>,
+    /// Sum of today's dollar change across holdings in this account (when quotes
+    /// provide daily change).
+    pub today_change: Option<String>,
+    /// Account-level daily percentage change (2 dp).
+    pub today_change_pct: Option<String>,
+    /// Total adjusted cost basis across holdings with recorded cost basis.
+    pub adjusted_cost: Option<String>,
+    /// Account-level unrealized gain/loss (`holdings_mv - adjusted_cost`).
+    pub unrealized_gain_loss: Option<String>,
+    /// Account-level unrealized gain/loss % (2 dp).
+    pub unrealized_gain_loss_pct: Option<String>,
+    /// Estimated annual dividend income (`sum(shares * annual_div_per_share)`).
+    pub est_annual_div: Option<String>,
+    /// Account-level current yield % (`est_annual_div / market_value * 100`, 2 dp).
+    pub current_yield_pct: Option<String>,
 }
 
 /// Aggregate net worth, all fields decimal strings.
@@ -182,6 +237,9 @@ pub struct PortfolioSnapshotDto {
     pub net_worth: NetWorthDto,
     /// Sum of resolved market values.
     pub total_invested: String,
+    /// Account-level aggregate summaries for the Aggregate Account Summary view.
+    #[serde(default)]
+    pub account_summaries: Vec<AccountSummaryRowDto>,
     /// Snapshot capture instant (RFC3339).
     pub captured_at: String,
 }
@@ -517,6 +575,7 @@ fn priced_position_to_dto(
     pp: &budget_domain::portfolio::PricedPosition,
     total_invested: budget_domain::money::Money,
     now: chrono::DateTime<chrono::Utc>,
+    trailing_divs: &std::collections::BTreeMap<String, rust_decimal::Decimal>,
 ) -> PricedPositionDto {
     use rust_decimal::Decimal;
 
@@ -535,6 +594,47 @@ fn priced_position_to_dto(
 
     let (shares_estimated, estimated_badge) = share_provenance_to_badge(&pp.share_provenance);
 
+    let cost_basis_dec = pp.position.cost_basis.map(|m| m.as_decimal());
+    let (unrealized_gain_loss, unrealized_gain_loss_pct) =
+        match (pp.market_value.map(|m| m.as_decimal()), cost_basis_dec) {
+            (Some(mv), Some(cb)) => {
+                let gain = (mv - cb).round_dp(2);
+                let pct = if cb > Decimal::ZERO {
+                    Some(((gain / cb) * Decimal::from(100)).round_dp(2).to_string())
+                } else {
+                    None
+                };
+                (Some(gain.to_string()), pct)
+            }
+            _ => (None, None),
+        };
+
+    let daily_change = pp.quote.as_ref().and_then(|q| q.daily_change).map(|d| {
+        (d.as_decimal() * pp.position.shares)
+            .round_dp(2)
+            .to_string()
+    });
+    let daily_change_pct = pp
+        .quote
+        .as_ref()
+        .and_then(|q| q.daily_change_pct)
+        .map(|dp| dp.round_dp(2).to_string());
+
+    let annual_div_dec = trailing_divs
+        .get(pp.position.ticker.as_str())
+        .copied()
+        .filter(|d| *d > Decimal::ZERO);
+    let annual_div_per_share = annual_div_dec.map(|d| d.round_dp(4).normalize().to_string());
+    let current_yield_pct = match (
+        annual_div_dec,
+        pp.quote.as_ref().map(|q| q.price.as_decimal()),
+    ) {
+        (Some(div), Some(price)) if price > Decimal::ZERO => {
+            Some(((div / price) * Decimal::from(100)).round_dp(2).to_string())
+        }
+        _ => None,
+    };
+
     PricedPositionDto {
         ticker: pp.position.ticker.as_str().to_owned(),
         account_label: pp.position.account_label.clone(),
@@ -551,7 +651,182 @@ fn priced_position_to_dto(
         is_stale,
         shares_estimated,
         estimated_badge,
+        cost_basis: cost_basis_dec.map(|d| d.round_dp(2).to_string()),
+        unrealized_gain_loss,
+        unrealized_gain_loss_pct,
+        daily_change,
+        daily_change_pct,
+        annual_div_per_share,
+        current_yield_pct,
+        drip_enabled: pp.position.drip_enabled,
     }
+}
+
+/// Roll up per-holding metrics and cash balances into one [`AccountSummaryRowDto`]
+/// per account using exact `Decimal` arithmetic (`BUDGET-MONEY-1`).
+#[must_use]
+pub fn compute_account_summaries(
+    positions: &[PricedPositionDto],
+    cash_balances: &[CashBalanceDto],
+) -> Vec<AccountSummaryRowDto> {
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
+    struct Acc {
+        account_type: String,
+        holding_count: usize,
+        holdings_mv: Decimal,
+        cash: Option<Decimal>,
+        today_change: Decimal,
+        has_today_change: bool,
+        cost_basis_mv: Decimal,
+        cost_basis: Decimal,
+        has_cost_basis: bool,
+        est_annual_div: Decimal,
+        has_div: bool,
+    }
+
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+
+    for p in positions {
+        let entry = map.entry(p.account_label.clone()).or_insert_with(|| Acc {
+            account_type: p.account_type.clone(),
+            holding_count: 0,
+            holdings_mv: Decimal::ZERO,
+            cash: None,
+            today_change: Decimal::ZERO,
+            has_today_change: false,
+            cost_basis_mv: Decimal::ZERO,
+            cost_basis: Decimal::ZERO,
+            has_cost_basis: false,
+            est_annual_div: Decimal::ZERO,
+            has_div: false,
+        });
+        entry.holding_count += 1;
+        let mv = p
+            .market_value
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok());
+        if let Some(m) = mv {
+            entry.holdings_mv += m;
+        }
+        if let Some(dc) = p
+            .daily_change
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok())
+        {
+            entry.today_change += dc;
+            entry.has_today_change = true;
+        }
+        if let Some(cb) = p
+            .cost_basis
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok())
+        {
+            entry.cost_basis += cb;
+            entry.has_cost_basis = true;
+            if let Some(m) = mv {
+                entry.cost_basis_mv += m;
+            }
+        }
+        if let (Some(div), Some(sh)) = (
+            p.annual_div_per_share
+                .as_deref()
+                .and_then(|s| Decimal::from_str(s).ok()),
+            Decimal::from_str(p.shares.trim()).ok(),
+        ) {
+            entry.est_annual_div += (div * sh).round_dp(2);
+            entry.has_div = true;
+        }
+    }
+
+    for c in cash_balances {
+        let bal = Decimal::from_str(c.balance.trim()).unwrap_or(Decimal::ZERO);
+        let entry = map.entry(c.account_label.clone()).or_insert_with(|| Acc {
+            account_type: if c.reserved {
+                "reserved cash".to_owned()
+            } else {
+                "cash".to_owned()
+            },
+            holding_count: 0,
+            holdings_mv: Decimal::ZERO,
+            cash: None,
+            today_change: Decimal::ZERO,
+            has_today_change: false,
+            cost_basis_mv: Decimal::ZERO,
+            cost_basis: Decimal::ZERO,
+            has_cost_basis: false,
+            est_annual_div: Decimal::ZERO,
+            has_div: false,
+        });
+        *entry.cash.get_or_insert(Decimal::ZERO) += bal;
+    }
+
+    map.into_iter()
+        .map(|(account_label, acc)| {
+            let cash_dec = acc.cash.unwrap_or(Decimal::ZERO);
+            let total_mv = (acc.holdings_mv + cash_dec).round_dp(2);
+
+            let (today_change, today_change_pct) = if acc.has_today_change {
+                let dc = acc.today_change.round_dp(2);
+                let prior = acc.holdings_mv - dc;
+                let pct = if prior > Decimal::ZERO {
+                    Some(((dc / prior) * Decimal::from(100)).round_dp(2).to_string())
+                } else {
+                    None
+                };
+                (Some(dc.to_string()), pct)
+            } else {
+                (None, None)
+            };
+
+            let (adjusted_cost, unrealized_gain_loss, unrealized_gain_loss_pct) =
+                if acc.has_cost_basis {
+                    let cb = acc.cost_basis.round_dp(2);
+                    let gain = (acc.cost_basis_mv - cb).round_dp(2);
+                    let pct = if cb > Decimal::ZERO {
+                        Some(((gain / cb) * Decimal::from(100)).round_dp(2).to_string())
+                    } else {
+                        None
+                    };
+                    (Some(cb.to_string()), Some(gain.to_string()), pct)
+                } else {
+                    (None, None, None)
+                };
+
+            let (est_annual_div, current_yield_pct) = if acc.has_div {
+                let div = acc.est_annual_div.round_dp(2);
+                let yld = if total_mv > Decimal::ZERO {
+                    Some(
+                        ((div / total_mv) * Decimal::from(100))
+                            .round_dp(2)
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                (Some(div.to_string()), yld)
+            } else {
+                (None, None)
+            };
+
+            AccountSummaryRowDto {
+                account_label,
+                account_type: acc.account_type,
+                holding_count: acc.holding_count,
+                market_value: total_mv.to_string(),
+                cash_balance: acc.cash.map(|c| c.round_dp(2).to_string()),
+                today_change,
+                today_change_pct,
+                adjusted_cost,
+                unrealized_gain_loss,
+                unrealized_gain_loss_pct,
+                est_annual_div,
+                current_yield_pct,
+            }
+        })
+        .collect()
 }
 
 /// Render a domain [`PortfolioSnapshot`](budget_domain::portfolio::PortfolioSnapshot)
@@ -559,17 +834,32 @@ fn priced_position_to_dto(
 #[cfg(feature = "server")]
 #[must_use]
 pub fn snapshot_to_dto(snap: &budget_domain::portfolio::PortfolioSnapshot) -> PortfolioSnapshotDto {
+    snapshot_to_dto_with_dividends(snap, &std::collections::BTreeMap::new())
+}
+
+/// Render a domain [`PortfolioSnapshot`] enriched with trailing 12-month
+/// per-ticker dividend sums (`dividend_events`) and account-level summaries.
+#[cfg(feature = "server")]
+#[must_use]
+pub fn snapshot_to_dto_with_dividends(
+    snap: &budget_domain::portfolio::PortfolioSnapshot,
+    trailing_divs: &std::collections::BTreeMap<String, rust_decimal::Decimal>,
+) -> PortfolioSnapshotDto {
+    let positions: Vec<PricedPositionDto> = snap
+        .positions
+        .iter()
+        .map(|pp| priced_position_to_dto(pp, snap.total_invested, snap.captured_at, trailing_divs))
+        .collect();
+    let cash_balances: Vec<CashBalanceDto> = snap
+        .cash_balances
+        .iter()
+        .map(|b| cash_balance_to_dto(None, b))
+        .collect();
+    let account_summaries = compute_account_summaries(&positions, &cash_balances);
+
     PortfolioSnapshotDto {
-        positions: snap
-            .positions
-            .iter()
-            .map(|pp| priced_position_to_dto(pp, snap.total_invested, snap.captured_at))
-            .collect(),
-        cash_balances: snap
-            .cash_balances
-            .iter()
-            .map(|b| cash_balance_to_dto(None, b))
-            .collect(),
+        positions,
+        cash_balances,
         buffer_total: snap.buffer_total.as_decimal().to_string(),
         net_worth: NetWorthDto {
             total_cash: snap.net_worth.total_cash.as_decimal().to_string(),
@@ -578,6 +868,7 @@ pub fn snapshot_to_dto(snap: &budget_domain::portfolio::PortfolioSnapshot) -> Po
             total: snap.net_worth.total.as_decimal().to_string(),
         },
         total_invested: snap.total_invested.as_decimal().to_string(),
+        account_summaries,
         captured_at: snap.captured_at.to_rfc3339(),
     }
 }
@@ -1376,7 +1667,45 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     .await
     .map_err(|e| internal_error(e.to_string()))?;
 
-    Ok(snapshot_to_dto(&snapshot))
+    // Single aggregate query for trailing 12-month dividends per share
+    // (`SPIRIT-OPTIMIZE-1`: zero N+1).
+    let trailing_divs = if let Some(db) = state.settings_db.as_deref() {
+        load_trailing_12m_dividends(db).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    Ok(snapshot_to_dto_with_dividends(&snapshot, &trailing_divs))
+}
+
+#[cfg(feature = "server")]
+async fn load_trailing_12m_dividends(
+    db: &sea_orm::DatabaseConnection,
+) -> std::collections::BTreeMap<String, rust_decimal::Decimal> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::collections::BTreeMap;
+
+    let stmt = Statement::from_string(
+        DbBackend::Postgres,
+        r"
+        SELECT ticker, SUM(amount_per_share) AS annual_div
+        FROM dividend_events
+        WHERE pay_date >= CURRENT_DATE - INTERVAL '365 days'
+        GROUP BY ticker
+        ",
+    );
+    let mut out = BTreeMap::new();
+    if let Ok(rows) = db.query_all(stmt).await {
+        for row in rows {
+            if let (Ok(ticker), Ok(annual_div)) = (
+                row.try_get::<String>("", "ticker"),
+                row.try_get::<rust_decimal::Decimal>("", "annual_div"),
+            ) {
+                out.insert(ticker, annual_div);
+            }
+        }
+    }
+    out
 }
 
 /// The allowed Gemini model ids for the review dropdown (Zach's locked
@@ -1699,6 +2028,8 @@ mod tests {
             } else {
                 now - chrono::Duration::hours(48)
             },
+            daily_change: None,
+            daily_change_pct: None,
         });
         PricedPosition {
             position,

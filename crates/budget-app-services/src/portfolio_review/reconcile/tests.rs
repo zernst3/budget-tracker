@@ -59,6 +59,8 @@ fn priced(
                     source: "test".to_owned(),
                 },
                 as_of: now,
+                daily_change: None,
+                daily_change_pct: None,
             }),
             Some(Money::from_minor(shares * price_cents)),
         )

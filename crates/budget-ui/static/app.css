@@ -1570,3 +1570,193 @@ body {
   color: #64748b;
   font-size: 0.82rem;
 }
+
+.portfolio-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+}
+
+.portfolio-header-row .page-title {
+  margin: 0;
+}
+
+.portfolio-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.portfolio-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.75rem;
+}
+
+.portfolio-kpi {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 0.8rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.portfolio-kpi__label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #64748b;
+}
+
+.portfolio-kpi__value {
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+
+.portfolio-kpi__sub {
+  font-size: 0.76rem;
+  color: #64748b;
+}
+
+.portfolio-view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+  padding-bottom: 0.7rem;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.portfolio-view-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.portfolio-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.portfolio-unified-table th.num {
+  text-align: right;
+}
+
+.portfolio-summary-row {
+  cursor: pointer;
+}
+
+.portfolio-summary-row:hover {
+  background: #f8fafc;
+}
+
+.portfolio-total-row td {
+  background: #f8fafc;
+  border-top: 2px solid #cbd5e1;
+  border-bottom: none;
+  padding-top: 0.65rem;
+  padding-bottom: 0.65rem;
+}
+
+.portfolio-account-group-row {
+  cursor: pointer;
+  background: #f1f5f9;
+}
+
+.portfolio-account-group-row:hover {
+  background: #e2e8f0;
+}
+
+.portfolio-account-group-row td {
+  padding: 0.5rem 0.65rem;
+  border-top: 1px solid #cbd5e1;
+  border-bottom: 1px solid #cbd5e1;
+}
+
+.portfolio-account-group-row__inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.portfolio-account-group-row__title {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.portfolio-account-group-row__mv {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.account-cell-title {
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.account-cell-sub,
+.cell-sub {
+  font-size: 0.75rem;
+  color: #64748b;
+}
+
+.badge-mini {
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  background: #e0f2fe;
+  color: #0369a1;
+  vertical-align: middle;
+}
+
+.badge-mini--est {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.holding-row--stale td {
+  opacity: 0.85;
+}
+
+.config-select {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 0.84rem;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.config-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.config-save-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #f1f5f9;
+}

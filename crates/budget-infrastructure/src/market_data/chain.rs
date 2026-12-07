@@ -69,6 +69,8 @@ impl MarketDataProvider for ManualPriceSource {
             price: *price,
             provenance: PriceProvenance::Manual,
             as_of: chrono::Utc::now(),
+            daily_change: None,
+            daily_change_pct: None,
         }))
     }
 }
@@ -136,6 +138,8 @@ mod tests {
                 source: source.to_owned(),
             },
             as_of: Utc::now(),
+            daily_change: None,
+            daily_change_pct: None,
         }
     }
 

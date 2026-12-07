@@ -27,28 +27,43 @@
 //!
 //! [`PORTFOLIO_REVIEW_DISCLAIMER`]: crate::services::portfolio_review::PORTFOLIO_REVIEW_DISCLAIMER
 
-use dioxus::prelude::*;
-use rust_decimal::Decimal;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use chorale_core::{Alignment, CellValue, ColumnDef, ColumnId, RowId, TableState};
-use chorale_dioxus::{Table, UseTableHandle, use_table};
+use dioxus::prelude::*;
+use rust_decimal::Decimal;
 
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
 use crate::services::portfolio_payroll::{
-    PayrollContributionSettingDto, apply_pending_payroll_contributions,
-    get_payroll_contribution_settings, save_payroll_contribution_setting,
+    AccountConfigUpdateDto, PayrollContributionSettingDto, apply_pending_payroll_contributions,
+    get_payroll_contribution_settings, save_portfolio_account_configs,
 };
 use crate::services::portfolio_review::{
-    CashBalanceDto, PortfolioSnapshotDto, PositionDto, PricedPositionDto, RecommendationDto,
-    ReviewResultDto, ReviewTerminalStateDto, ValidationBadgeDto, list_cash_balances, list_models,
-    list_positions, portfolio_snapshot, run_review, set_account_drip_enabled, set_drip_enabled,
+    AccountSummaryRowDto, CashBalanceDto, PortfolioSnapshotDto, PositionDto, PricedPositionDto,
+    RecommendationDto, ReviewResultDto, ReviewTerminalStateDto, ValidationBadgeDto,
+    list_cash_balances, list_models, list_positions, portfolio_snapshot, run_review,
 };
 use crate::views::PortfolioIntakePanel;
 
-/// The Portfolio Insights page (Phase 2 holdings/cash + Phase 6 AI review).
+/// Which view is currently displayed in the single unified `/portfolio` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortfolioTableView {
+    /// One row per account with rolled-up value, daily change, unrealized G/L,
+    /// adjusted cost, and dividend yield (Quantity omitted).
+    Aggregate,
+    /// Per-holding Morgan Stanley-style detail grouped under collapsible
+    /// account headers.
+    Holdings,
+    /// One row per account for Source Mode (Local CSV/Estimation vs Via API),
+    /// Account DRIP, and Auto 401(k)/Payroll settings with a single Save button.
+    Configurations,
+}
+
+/// The Portfolio Insights page — single unified table with 3 view-switcher
+/// buttons (`Aggregate Account Summary`, `Holdings`, `Configurations`), compact
+/// Net Worth / Available Cash KPI bar, and toggleable Import & AI Review panels.
 #[component]
 #[must_use]
 pub fn PortfolioReviewView() -> Element {
@@ -59,6 +74,10 @@ pub fn PortfolioReviewView() -> Element {
     let payroll_settings =
         use_resource(move || async move { get_payroll_contribution_settings().await });
 
+    let mut active_view = use_signal(|| PortfolioTableView::Aggregate);
+    let mut show_import = use_signal(|| false);
+    let mut show_ai_review = use_signal(|| false);
+
     let page_nav = use_navigator();
     let on_signout = move |()| {
         spawn(async move {
@@ -67,53 +86,881 @@ pub fn PortfolioReviewView() -> Element {
         });
     };
 
+    let cash_rows: Vec<CashBalanceDto> = match &*balances.read() {
+        Some(Ok(rows)) => rows.clone(),
+        _ => Vec::new(),
+    };
+    let cash_summary = summarize_cash_balances(&cash_rows);
+
+    let pos_rows: Vec<PositionDto> = match &*positions.read() {
+        Some(Ok(rows)) => rows.clone(),
+        _ => Vec::new(),
+    };
+    let snap_opt: Option<PortfolioSnapshotDto> = match &*snapshot.read() {
+        Some(Ok(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let settings_rows: Vec<PayrollContributionSettingDto> = match &*payroll_settings.read() {
+        Some(Ok(s)) => s.clone(),
+        _ => Vec::new(),
+    };
+
+    let has_any_holdings = !pos_rows.is_empty();
+    let import_visible = *show_import.read() || !has_any_holdings;
+
+    let net_worth_total = snap_opt
+        .as_ref()
+        .map_or_else(|| "0.00".to_owned(), |s| fmt_dollar_str(&s.net_worth.total));
+    let invested_total = snap_opt.as_ref().map_or_else(
+        || "0.00".to_owned(),
+        |s| fmt_dollar_str(&s.net_worth.total_positions),
+    );
+
+    let cur_view = *active_view.read();
+
     rsx! {
         NavBar { on_signout }
         main { class: "page-content portfolio-review",
-            h1 { class: "page-title", "Portfolio Insights" }
+            div { class: "portfolio-header-row",
+                h1 { class: "page-title", "Portfolio Insights" }
+                div { class: "portfolio-header-actions",
+                    button {
+                        r#type: "button",
+                        class: if import_visible { "btn btn--primary" } else { "btn btn--ghost" },
+                        onclick: move |_| {
+                            let next = !*show_import.read();
+                            show_import.set(next);
+                        },
+                        if import_visible { "Hide Import" } else { "Import CSV / Paste" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: if *show_ai_review.read() { "btn btn--primary" } else { "btn btn--ghost" },
+                        onclick: move |_| {
+                            let next = !*show_ai_review.read();
+                            show_ai_review.set(next);
+                        },
+                        if *show_ai_review.read() { "Hide AI Review" } else { "AI Review" }
+                    }
+                }
+            }
 
-            section { class: "portfolio-card portfolio-positions",
-                h2 { "Holdings" }
-                {match &*positions.read() {
-                    None => rsx! { p { class: "loading-text", "Loading holdings…" } },
-                    Some(Err(_)) => rsx! { p { class: "error-text", "Could not load holdings." } },
-                    Some(Ok(rows)) => rsx! {
-                        PositionsByAccount {
-                            rows: rows.clone(),
+            // Compact Net Worth & Liquidity summary strip (mirrors /budget summary card).
+            section { class: "portfolio-kpi-strip",
+                div { class: "portfolio-kpi",
+                    span { class: "portfolio-kpi__label", "Net Worth" }
+                    strong { class: "portfolio-kpi__value", "${net_worth_total}" }
+                }
+                div { class: "portfolio-kpi",
+                    span { class: "portfolio-kpi__label", "Invested Holdings" }
+                    strong { class: "portfolio-kpi__value", "${invested_total}" }
+                }
+                div { class: "portfolio-kpi",
+                    span { class: "portfolio-kpi__label", "Total Cash" }
+                    strong { class: "portfolio-kpi__value", "${cash_summary.total_cash}" }
+                }
+                div { class: "portfolio-kpi",
+                    span { class: "portfolio-kpi__label", "Available Cash" }
+                    strong { class: "portfolio-kpi__value amount--positive", "${cash_summary.available_cash}" }
+                    span { class: "portfolio-kpi__sub", "Reserved: ${cash_summary.reserved_buffer}" }
+                }
+            }
+
+            if import_visible {
+                section { class: "portfolio-card portfolio-upload",
+                    h2 { "Import & Update Holdings" }
+                    PortfolioIntakePanel { positions, balances, snapshot }
+                }
+            }
+
+            if *show_ai_review.read() {
+                section { class: "portfolio-card portfolio-ai-review",
+                    ReviewPanel { models: models.read().clone() }
+                }
+            }
+
+            // Single unified table for the entire /portfolio page with 3 view-switcher buttons.
+            section { class: "portfolio-card portfolio-main-table-card",
+                div { class: "portfolio-view-toolbar",
+                    div { class: "portfolio-view-switcher", role: "tablist",
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            aria_selected: cur_view == PortfolioTableView::Aggregate,
+                            class: if cur_view == PortfolioTableView::Aggregate { "btn btn--primary" } else { "btn btn--ghost" },
+                            onclick: move |_| active_view.set(PortfolioTableView::Aggregate),
+                            "Aggregate Account Summary"
+                        }
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            aria_selected: cur_view == PortfolioTableView::Holdings,
+                            class: if cur_view == PortfolioTableView::Holdings { "btn btn--primary" } else { "btn btn--ghost" },
+                            onclick: move |_| active_view.set(PortfolioTableView::Holdings),
+                            "Holdings"
+                        }
+                        button {
+                            r#type: "button",
+                            role: "tab",
+                            aria_selected: cur_view == PortfolioTableView::Configurations,
+                            class: if cur_view == PortfolioTableView::Configurations { "btn btn--primary" } else { "btn btn--ghost" },
+                            onclick: move |_| active_view.set(PortfolioTableView::Configurations),
+                            "Configurations"
+                        }
+                    }
+                }
+
+                match cur_view {
+                    PortfolioTableView::Aggregate => rsx! {
+                        match &*snapshot.read() {
+                            None => rsx! { p { class: "loading-text", "Loading account summary…" } },
+                            Some(Err(_)) => rsx! { p { class: "error-text", "Could not load portfolio snapshot." } },
+                            Some(Ok(snap)) => rsx! {
+                                AggregateAccountTable {
+                                    summaries: snap.account_summaries.clone(),
+                                    on_select_account: move |()| active_view.set(PortfolioTableView::Holdings),
+                                }
+                            },
+                        }
+                    },
+                    PortfolioTableView::Holdings => rsx! {
+                        match &*snapshot.read() {
+                            None => rsx! { p { class: "loading-text", "Loading holdings…" } },
+                            Some(Err(_)) => rsx! { p { class: "error-text", "Could not load holdings snapshot." } },
+                            Some(Ok(snap)) => rsx! {
+                                HoldingsDetailTable {
+                                    rows: snap.positions.clone(),
+                                }
+                            },
+                        }
+                    },
+                    PortfolioTableView::Configurations => rsx! {
+                        AccountConfigurationsTable {
+                            rows: pos_rows.clone(),
+                            settings: settings_rows.clone(),
                             positions,
                             snapshot,
                             payroll_settings,
                         }
                     },
-                }}
+                }
             }
+        }
+    }
+}
 
-            // Morgan Stanley, Schwab & Fidelity CSV batch intake + Propose -> Confirm.
-            section { class: "portfolio-card portfolio-upload",
-                h2 { "Import & Update Holdings" }
-                PortfolioIntakePanel { positions, balances, snapshot }
+/// Format a raw decimal string to 2 decimal places with comma grouping (e.g. `12345.6` -> `12,345.60`).
+#[must_use]
+fn fmt_dollar_str(raw: &str) -> String {
+    let Ok(dec) = Decimal::from_str(raw.trim()) else {
+        return raw.to_owned();
+    };
+    fmt_decimal_2dp(dec)
+}
+
+#[must_use]
+fn fmt_decimal_2dp(dec: Decimal) -> String {
+    let neg = dec.is_sign_negative();
+    let abs_str = format!("{:.2}", dec.abs());
+    let (int_part, frac_part) = abs_str.split_once('.').unwrap_or((&abs_str, "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let int_grouped: String = grouped.chars().rev().collect();
+    if neg {
+        format!("-{int_grouped}.{frac_part}")
+    } else {
+        format!("{int_grouped}.{frac_part}")
+    }
+}
+
+/// Format a signed dollar + optional percent string and return `(text, css_class)`.
+#[must_use]
+fn fmt_signed_change(dollars: Option<&str>, pct: Option<&str>) -> (String, &'static str) {
+    let Some(raw_d) = dollars else {
+        return ("—".to_owned(), "");
+    };
+    let Ok(dec) = Decimal::from_str(raw_d.trim()) else {
+        return ("—".to_owned(), "");
+    };
+    let sign = if dec > Decimal::ZERO { "+" } else { "" };
+    let cls = if dec > Decimal::ZERO {
+        "amount amount--positive"
+    } else if dec < Decimal::ZERO {
+        "amount amount--negative"
+    } else {
+        "amount"
+    };
+    let formatted_d = if dec < Decimal::ZERO {
+        format!("-${}", fmt_decimal_2dp(dec.abs()))
+    } else {
+        format!("{sign}${}", fmt_decimal_2dp(dec))
+    };
+    let text = match pct {
+        Some(p) => {
+            let p_dec = Decimal::from_str(p.trim()).unwrap_or(Decimal::ZERO);
+            let p_sign = if p_dec > Decimal::ZERO { "+" } else { "" };
+            format!("{formatted_d} ({p_sign}{p}%)")
+        }
+        None => formatted_d,
+    };
+    (text, cls)
+}
+
+/// Format an RFC3339 timestamp as a compact `MM/DD HH:MM` UTC label for the
+/// Morgan Stanley-style `Last ($) / As Of` column.
+#[must_use]
+fn fmt_short_as_of(rfc3339: Option<&str>) -> String {
+    let Some(raw) = rfc3339 else {
+        return String::new();
+    };
+    // `2026-12-07T19:45:00Z` -> `12/07 19:45`
+    if raw.len() >= 16 {
+        format!("{}/{} {}", &raw[5..7], &raw[8..10], &raw[11..16])
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// View 1: Aggregate Account Summary (1 row per account + Portfolio Total footer;
+/// Quantity intentionally omitted).
+#[component]
+fn AggregateAccountTable(
+    summaries: Vec<AccountSummaryRowDto>,
+    on_select_account: EventHandler<()>,
+) -> Element {
+    if summaries.is_empty() {
+        return rsx! {
+            p { class: "empty-text",
+                "No accounts yet. Upload one or more brokerage CSVs above to populate your portfolio."
             }
+        };
+    }
 
-            section { class: "portfolio-card portfolio-cash",
-                h2 { "Cash Balances" }
-                {match &*balances.read() {
-                    None => rsx! { p { class: "loading-text", "Loading cash balances…" } },
-                    Some(Err(_)) => rsx! { p { class: "error-text", "Could not load cash balances." } },
-                    Some(Ok(rows)) => rsx! { CashBalancesPanel { rows: rows.clone() } },
-                }}
+    // Compute Portfolio Total footer using exact Decimal math (`BUDGET-MONEY-1`).
+    let mut tot_mv = Decimal::ZERO;
+    let mut tot_today = Decimal::ZERO;
+    let mut has_today = false;
+    let mut tot_cost = Decimal::ZERO;
+    let mut has_cost = false;
+    let mut tot_gain = Decimal::ZERO;
+    let mut has_gain = false;
+    let mut tot_div = Decimal::ZERO;
+    let mut has_div = false;
+
+    for s in &summaries {
+        if let Ok(mv) = Decimal::from_str(s.market_value.trim()) {
+            tot_mv += mv;
+        }
+        if let Some(d) = s
+            .today_change
+            .as_deref()
+            .and_then(|v| Decimal::from_str(v).ok())
+        {
+            tot_today += d;
+            has_today = true;
+        }
+        if let Some(c) = s
+            .adjusted_cost
+            .as_deref()
+            .and_then(|v| Decimal::from_str(v).ok())
+        {
+            tot_cost += c;
+            has_cost = true;
+        }
+        if let Some(g) = s
+            .unrealized_gain_loss
+            .as_deref()
+            .and_then(|v| Decimal::from_str(v).ok())
+        {
+            tot_gain += g;
+            has_gain = true;
+        }
+        if let Some(dv) = s
+            .est_annual_div
+            .as_deref()
+            .and_then(|v| Decimal::from_str(v).ok())
+        {
+            tot_div += dv;
+            has_div = true;
+        }
+    }
+
+    let tot_today_str = has_today.then(|| tot_today.round_dp(2).to_string());
+    let tot_today_pct = if has_today && (tot_mv - tot_today) > Decimal::ZERO {
+        Some(
+            ((tot_today / (tot_mv - tot_today)) * Decimal::from(100))
+                .round_dp(2)
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let (tot_today_txt, tot_today_cls) =
+        fmt_signed_change(tot_today_str.as_deref(), tot_today_pct.as_deref());
+
+    let tot_gain_str = has_gain.then(|| tot_gain.round_dp(2).to_string());
+    let tot_gain_pct = if has_gain && tot_cost > Decimal::ZERO {
+        Some(
+            ((tot_gain / tot_cost) * Decimal::from(100))
+                .round_dp(2)
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let (tot_gain_txt, tot_gain_cls) =
+        fmt_signed_change(tot_gain_str.as_deref(), tot_gain_pct.as_deref());
+
+    let tot_yield = if has_div && tot_mv > Decimal::ZERO {
+        format!("{}%", ((tot_div / tot_mv) * Decimal::from(100)).round_dp(2))
+    } else {
+        "—".to_owned()
+    };
+
+    rsx! {
+        div { class: "portfolio-table-wrap",
+            table { class: "positions-table portfolio-unified-table",
+                thead {
+                    tr {
+                        th { "Account" }
+                        th { class: "num", "Market Value" }
+                        th { class: "num", "Today's Change" }
+                        th { class: "num", "Unrealized Gain/Loss" }
+                        th { class: "num", "Adjusted Cost" }
+                        th { class: "num", "Est. Annual Div" }
+                        th { class: "num", "Current Yield" }
+                    }
+                }
+                tbody {
+                    for s in &summaries {
+                        {
+                            let (today_txt, today_cls) = fmt_signed_change(
+                                s.today_change.as_deref(),
+                                s.today_change_pct.as_deref(),
+                            );
+                            let (gain_txt, gain_cls) = fmt_signed_change(
+                                s.unrealized_gain_loss.as_deref(),
+                                s.unrealized_gain_loss_pct.as_deref(),
+                            );
+                            let mv_txt = format!("${}", fmt_dollar_str(&s.market_value));
+                            let cost_txt = s
+                                .adjusted_cost
+                                .as_deref()
+                                .map_or_else(|| "—".to_owned(), |c| format!("${}", fmt_dollar_str(c)));
+                            let div_txt = s
+                                .est_annual_div
+                                .as_deref()
+                                .map_or_else(|| "—".to_owned(), |d| format!("${}", fmt_dollar_str(d)));
+                            let yield_txt = s
+                                .current_yield_pct
+                                .as_deref()
+                                .map_or_else(|| "—".to_owned(), |y| format!("{y}%"));
+                            let sub = if s.holding_count > 0 {
+                                format!(
+                                    "{} holding{}",
+                                    s.holding_count,
+                                    if s.holding_count == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                s.account_type.clone()
+                            };
+                            rsx! {
+                                tr {
+                                    key: "{s.account_label}",
+                                    class: "portfolio-summary-row",
+                                    onclick: move |_| on_select_account.call(()),
+                                    td {
+                                        div { class: "account-cell-title", "{s.account_label}" }
+                                        div { class: "account-cell-sub", "{sub}" }
+                                    }
+                                    td { class: "amount", "{mv_txt}" }
+                                    td { class: "{today_cls}", "{today_txt}" }
+                                    td { class: "{gain_cls}", "{gain_txt}" }
+                                    td { class: "amount", "{cost_txt}" }
+                                    td { class: "amount", "{div_txt}" }
+                                    td { class: "amount", "{yield_txt}" }
+                                }
+                            }
+                        }
+                    }
+                }
+                tfoot {
+                    tr { class: "portfolio-total-row",
+                        td { strong { "Portfolio Total" } }
+                        td { class: "amount", strong { "${fmt_decimal_2dp(tot_mv)}" } }
+                        td { class: "{tot_today_cls}", strong { "{tot_today_txt}" } }
+                        td { class: "{tot_gain_cls}", strong { "{tot_gain_txt}" } }
+                        td { class: "amount",
+                            strong {
+                                {if has_cost { format!("${}", fmt_decimal_2dp(tot_cost)) } else { "—".to_owned() }}
+                            }
+                        }
+                        td { class: "amount",
+                            strong {
+                                {if has_div { format!("${}", fmt_decimal_2dp(tot_div)) } else { "—".to_owned() }}
+                            }
+                        }
+                        td { class: "amount", strong { "{tot_yield}" } }
+                    }
+                }
             }
+        }
+    }
+}
 
-            section { class: "portfolio-card portfolio-snapshot",
-                h2 { "Priced Snapshot" }
-                {match &*snapshot.read() {
-                    None => rsx! { p { class: "loading-text", "Loading market snapshot…" } },
-                    Some(Err(_)) => rsx! { p { class: "error-text", "Could not load the market snapshot." } },
-                    Some(Ok(snap)) => rsx! { PricedPositionsTable { rows: snap.positions.clone() } },
-                }}
+/// View 2: Holdings (Per Account) — Morgan Stanley-style columns grouped under
+/// collapsible account header rows inside ONE table.
+#[component]
+fn HoldingsDetailTable(rows: Vec<PricedPositionDto>) -> Element {
+    let mut collapsed = use_signal(BTreeSet::<String>::new);
+
+    if rows.is_empty() {
+        return rsx! {
+            p { class: "empty-text",
+                "No holdings entered yet. Upload brokerage CSVs above to get started."
             }
+        };
+    }
 
-            section { class: "portfolio-card portfolio-ai-review",
-                ReviewPanel { models: models.read().clone() }
+    // Group holdings by account preserving first-seen order.
+    let mut groups: Vec<(String, Vec<PricedPositionDto>)> = Vec::new();
+    for r in rows {
+        if let Some((_, list)) = groups.iter_mut().find(|(a, _)| a == &r.account_label) {
+            list.push(r);
+        } else {
+            groups.push((r.account_label.clone(), vec![r]));
+        }
+    }
+
+    rsx! {
+        div { class: "portfolio-table-wrap",
+            table { class: "positions-table portfolio-unified-table",
+                thead {
+                    tr {
+                        th { "Symbol" }
+                        th { class: "num", "Market Value" }
+                        th { class: "num", "Today's Change" }
+                        th { class: "num", "Last ($) / As Of" }
+                        th { class: "num", "Quantity" }
+                        th { class: "num", "Unrealized Gain/Loss" }
+                        th { class: "num", "Adjusted Cost" }
+                        th { class: "num", "Div. / Share ($)" }
+                        th { class: "num", "Current Yield" }
+                    }
+                }
+                tbody {
+                    for (account, acct_rows) in groups {
+                        {
+                            let is_collapsed = collapsed.read().contains(&account);
+                            let acct_toggle = account.clone();
+                            let acct_mv: Decimal = acct_rows
+                                .iter()
+                                .filter_map(|p| p.market_value.as_deref())
+                                .filter_map(|s| Decimal::from_str(s).ok())
+                                .sum();
+                            let chevron = if is_collapsed { "▸" } else { "▾" };
+                            let count = acct_rows.len();
+                            rsx! {
+                                tr {
+                                    key: "hdr-{account}",
+                                    class: "portfolio-account-group-row",
+                                    onclick: move |_| {
+                                        let mut set = collapsed.read().clone();
+                                        if set.contains(&acct_toggle) {
+                                            set.remove(&acct_toggle);
+                                        } else {
+                                            set.insert(acct_toggle.clone());
+                                        }
+                                        collapsed.set(set);
+                                    },
+                                    td { colspan: "9",
+                                        div { class: "portfolio-account-group-row__inner",
+                                            span { class: "portfolio-account-group-row__title",
+                                                "{chevron} {account} "
+                                                span { class: "muted-text", "({count})" }
+                                            }
+                                            span { class: "portfolio-account-group-row__mv amount",
+                                                "${fmt_decimal_2dp(acct_mv)}"
+                                            }
+                                        }
+                                    }
+                                }
+                                if !is_collapsed {
+                                    for p in acct_rows {
+                                        {
+                                            let mv_txt = p
+                                                .market_value
+                                                .as_deref()
+                                                .map_or_else(|| "—".to_owned(), |m| format!("${}", fmt_dollar_str(m)));
+                                            let (today_txt, today_cls) = fmt_signed_change(
+                                                p.daily_change.as_deref(),
+                                                p.daily_change_pct.as_deref(),
+                                            );
+                                            let last_price = p
+                                                .price
+                                                .as_deref()
+                                                .map_or_else(|| "—".to_owned(), |pr| format!("${}", fmt_dollar_str(pr)));
+                                            let as_of_short = fmt_short_as_of(p.as_of.as_deref());
+                                            let (gain_txt, gain_cls) = fmt_signed_change(
+                                                p.unrealized_gain_loss.as_deref(),
+                                                p.unrealized_gain_loss_pct.as_deref(),
+                                            );
+                                            let cost_txt = p
+                                                .cost_basis
+                                                .as_deref()
+                                                .map_or_else(|| "—".to_owned(), |c| format!("${}", fmt_dollar_str(c)));
+                                            let div_txt = p
+                                                .annual_div_per_share
+                                                .as_deref()
+                                                .map_or_else(|| "—".to_owned(), |d| format!("${d}"));
+                                            let yield_txt = p
+                                                .current_yield_pct
+                                                .as_deref()
+                                                .map_or_else(|| "—".to_owned(), |y| format!("{y}%"));
+                                            let row_cls = if p.is_stale { "holding-row--stale" } else { "" };
+                                            rsx! {
+                                                tr { key: "{account}-{p.ticker}", class: "{row_cls}",
+                                                    td {
+                                                        strong { "{p.ticker}" }
+                                                        if p.drip_enabled {
+                                                            span { class: "badge-mini", " DRIP" }
+                                                        }
+                                                    }
+                                                    td { class: "amount", "{mv_txt}" }
+                                                    td { class: "{today_cls}", "{today_txt}" }
+                                                    td { class: "amount",
+                                                        div { "{last_price}" }
+                                                        if !as_of_short.is_empty() {
+                                                            div { class: "cell-sub", "{as_of_short}" }
+                                                        }
+                                                    }
+                                                    td { class: "amount",
+                                                        div { "{p.shares}" }
+                                                        if p.shares_estimated {
+                                                            span { class: "badge-mini badge-mini--est", title: "{p.estimated_badge.clone().unwrap_or_default()}", "Est." }
+                                                        }
+                                                    }
+                                                    td { class: "{gain_cls}", "{gain_txt}" }
+                                                    td { class: "amount", "{cost_txt}" }
+                                                    td { class: "amount", "{div_txt}" }
+                                                    td { class: "amount", "{yield_txt}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountConfigDraft {
+    account_label: String,
+    holding_count: usize,
+    api_managed: bool,
+    drip_enabled: bool,
+    auto_payroll_enabled: bool,
+    per_paycheck_raw: String,
+    last_synced: Option<String>,
+}
+
+/// View 3: Configurations — one row per account with Source Mode
+/// (`Local CSV / Estimation` vs `Via API`), Account DRIP, and Auto 401(k) /
+/// Payroll settings, saved via ONE **Save Configurations** button.
+#[component]
+fn AccountConfigurationsTable(
+    rows: Vec<PositionDto>,
+    settings: Vec<PayrollContributionSettingDto>,
+    positions: Resource<Result<Vec<PositionDto>, ServerFnError>>,
+    snapshot: Resource<Result<PortfolioSnapshotDto, ServerFnError>>,
+    payroll_settings: Resource<Result<Vec<PayrollContributionSettingDto>, ServerFnError>>,
+) -> Element {
+    let grouped = group_by_account(&rows);
+
+    let build_drafts = || -> BTreeMap<String, AccountConfigDraft> {
+        let mut map = BTreeMap::new();
+        for (acct, acct_rows) in &grouped {
+            let saved = settings.iter().find(|s| s.account_label == *acct);
+            let all_drip = !acct_rows.is_empty() && acct_rows.iter().all(|p| p.drip_enabled);
+            map.insert(
+                acct.clone(),
+                AccountConfigDraft {
+                    account_label: acct.clone(),
+                    holding_count: acct_rows.len(),
+                    api_managed: saved.is_some_and(|s| s.api_managed),
+                    drip_enabled: all_drip,
+                    auto_payroll_enabled: saved
+                        .is_some_and(|s| s.auto_payroll_enabled && !s.api_managed),
+                    per_paycheck_raw: saved
+                        .filter(|s| s.per_paycheck_amount.is_positive())
+                        .map(|s| s.per_paycheck_amount.as_decimal().to_string())
+                        .unwrap_or_default(),
+                    last_synced: saved.and_then(|s| s.last_applied_paycheck_date.clone()),
+                },
+            );
+        }
+        map
+    };
+
+    let mut drafts = use_signal(build_drafts);
+    let mut saving = use_signal(|| false);
+    let mut syncing = use_signal(|| false);
+    let mut feedback = use_signal(|| None::<Result<String, String>>);
+
+    // Ensure newly uploaded accounts appear in the drafts map.
+    {
+        let current = drafts.read().clone();
+        let mut needs_sync = false;
+        for (acct, _) in &grouped {
+            if !current.contains_key(acct) {
+                needs_sync = true;
+                break;
+            }
+        }
+        if needs_sync {
+            drafts.set(build_drafts());
+        }
+    }
+
+    if grouped.is_empty() {
+        return rsx! {
+            p { class: "empty-text",
+                "No investment accounts yet. Upload brokerage CSVs above to configure DRIP, 401(k) payroll estimation, or API mode."
+            }
+        };
+    }
+
+    let on_save_all = move |_| {
+        if *saving.read() {
+            return;
+        }
+        let updates: Vec<AccountConfigUpdateDto> = drafts
+            .read()
+            .values()
+            .map(|d| AccountConfigUpdateDto {
+                account_label: d.account_label.clone(),
+                api_managed: d.api_managed,
+                drip_enabled: d.drip_enabled,
+                auto_payroll_enabled: !d.api_managed && d.auto_payroll_enabled,
+                per_paycheck_amount_raw: d.per_paycheck_raw.clone(),
+            })
+            .collect();
+        saving.set(true);
+        feedback.set(None);
+        let mut pos_res = positions;
+        let mut snap_res = snapshot;
+        let mut ps_res = payroll_settings;
+        spawn(async move {
+            match save_portfolio_account_configs(updates).await {
+                Ok(_) => {
+                    feedback.set(Some(Ok("Account configurations saved.".to_owned())));
+                    pos_res.restart();
+                    snap_res.restart();
+                    ps_res.restart();
+                }
+                Err(e) => {
+                    feedback.set(Some(Err(format!("Could not save configurations: {e}"))));
+                }
+            }
+            saving.set(false);
+        });
+    };
+
+    let any_payroll_enabled = drafts
+        .read()
+        .values()
+        .any(|d| d.auto_payroll_enabled && !d.api_managed);
+
+    let on_sync_paychecks = move |_| {
+        if *syncing.read() {
+            return;
+        }
+        syncing.set(true);
+        feedback.set(None);
+        let mut pos_res = positions;
+        let mut snap_res = snapshot;
+        let mut ps_res = payroll_settings;
+        spawn(async move {
+            match apply_pending_payroll_contributions().await {
+                Ok(res) => {
+                    if res.accounts_updated > 0 {
+                        feedback.set(Some(Ok(format!(
+                            "Applied {} paycheck{} across {} account{}: {}",
+                            res.paychecks_applied,
+                            if res.paychecks_applied == 1 { "" } else { "s" },
+                            res.accounts_updated,
+                            if res.accounts_updated == 1 { "" } else { "s" },
+                            res.details.join("; ")
+                        ))));
+                        pos_res.restart();
+                        snap_res.restart();
+                        ps_res.restart();
+                    } else if !res.details.is_empty() {
+                        feedback.set(Some(Ok(res.details.join("; "))));
+                    } else {
+                        feedback.set(Some(Ok(
+                            "All opted-in payroll accounts are already up to date.".to_owned(),
+                        )));
+                    }
+                }
+                Err(e) => feedback.set(Some(Err(format!("Payroll sync failed: {e}")))),
+            }
+            syncing.set(false);
+        });
+    };
+
+    let draft_list: Vec<AccountConfigDraft> = drafts.read().values().cloned().collect();
+
+    rsx! {
+        div { class: "portfolio-table-wrap",
+            table { class: "positions-table portfolio-unified-table",
+                thead {
+                    tr {
+                        th { "Account" }
+                        th { "Source Mode" }
+                        th { "Account DRIP" }
+                        th { "Auto 401(k) / Payroll" }
+                        th { "Per Paycheck ($)" }
+                        th { "Last Synced" }
+                    }
+                }
+                tbody {
+                    for d in draft_list {
+                        {
+                            let k_mode = d.account_label.clone();
+                            let k_drip = d.account_label.clone();
+                            let k_auto = d.account_label.clone();
+                            let k_amt = d.account_label.clone();
+                            let is_api = d.api_managed;
+                            let count = d.holding_count;
+                            rsx! {
+                                tr { key: "cfg-{d.account_label}",
+                                    td {
+                                        div { class: "account-cell-title", "{d.account_label}" }
+                                        div { class: "account-cell-sub",
+                                            "{count} holding"
+                                            {if count == 1 { "" } else { "s" }}
+                                        }
+                                    }
+                                    td {
+                                        select {
+                                            class: "config-select",
+                                            value: if is_api { "api" } else { "local" },
+                                            disabled: *saving.read(),
+                                            onchange: move |evt: Event<FormData>| {
+                                                let via_api = evt.value() == "api";
+                                                let mut map = drafts.read().clone();
+                                                if let Some(item) = map.get_mut(&k_mode) {
+                                                    item.api_managed = via_api;
+                                                    if via_api {
+                                                        item.auto_payroll_enabled = false;
+                                                    }
+                                                }
+                                                drafts.set(map);
+                                            },
+                                            option { value: "local", "Local CSV / Estimation" }
+                                            option { value: "api", "Via API" }
+                                        }
+                                    }
+                                    td {
+                                        label { class: "config-check-label",
+                                            input {
+                                                r#type: "checkbox",
+                                                checked: d.drip_enabled,
+                                                disabled: *saving.read(),
+                                                onchange: move |evt: Event<FormData>| {
+                                                    let mut map = drafts.read().clone();
+                                                    if let Some(item) = map.get_mut(&k_drip) {
+                                                        item.drip_enabled = evt.checked();
+                                                    }
+                                                    drafts.set(map);
+                                                },
+                                            }
+                                            " DRIP"
+                                        }
+                                    }
+                                    td {
+                                        if is_api {
+                                            span { class: "badge-api", "API supersedes estimates" }
+                                        } else {
+                                            label { class: "config-check-label",
+                                                input {
+                                                    r#type: "checkbox",
+                                                    checked: d.auto_payroll_enabled,
+                                                    disabled: *saving.read(),
+                                                    onchange: move |evt: Event<FormData>| {
+                                                        let mut map = drafts.read().clone();
+                                                        if let Some(item) = map.get_mut(&k_auto) {
+                                                            item.auto_payroll_enabled = evt.checked();
+                                                        }
+                                                        drafts.set(map);
+                                                    },
+                                                }
+                                                " Auto-reinvest"
+                                            }
+                                            if d.auto_payroll_enabled && count != 1 {
+                                                div { class: "cell-sub", "Requires 1 holding" }
+                                            }
+                                        }
+                                    }
+                                    td {
+                                        input {
+                                            r#type: "text",
+                                            inputmode: "decimal",
+                                            class: "payroll-amount-input",
+                                            placeholder: "750.00",
+                                            value: "{d.per_paycheck_raw}",
+                                            disabled: *saving.read() || is_api || !d.auto_payroll_enabled,
+                                            oninput: move |evt: Event<FormData>| {
+                                                let mut map = drafts.read().clone();
+                                                if let Some(item) = map.get_mut(&k_amt) {
+                                                    item.per_paycheck_raw = evt.value();
+                                                }
+                                                drafts.set(map);
+                                            },
+                                        }
+                                    }
+                                    td { class: "muted-text",
+                                        {d.last_synced.clone().unwrap_or_else(|| "—".to_owned())}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "config-save-bar",
+            button {
+                r#type: "button",
+                class: "btn btn--primary",
+                disabled: *saving.read(),
+                onclick: on_save_all,
+                if *saving.read() { "Saving…" } else { "Save Configurations" }
+            }
+            if any_payroll_enabled {
+                button {
+                    r#type: "button",
+                    class: "btn btn--ghost",
+                    disabled: *syncing.read() || *saving.read(),
+                    onclick: on_sync_paychecks,
+                    if *syncing.read() { "Syncing…" } else { "Sync Paychecks to 401(k)" }
+                }
+            }
+            match feedback.read().clone() {
+                Some(Ok(msg)) => rsx! { span { class: "status-text", "{msg}" } },
+                Some(Err(err)) => rsx! { span { class: "error-text", role: "alert", "{err}" } },
+                None => rsx! {},
             }
         }
     }
@@ -313,22 +1160,24 @@ fn ValidationBadge(badge: ValidationBadgeDto) -> Element {
 // Phase 6: read-only chorale Table of the priced snapshot positions
 // ---------------------------------------------------------------------------
 
-/// A flattened priced-position row for the chorale table.
+/// A flattened priced-position row retained for regression tests.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 struct PricedRow {
+    #[allow(dead_code)]
     ticker: String,
+    #[allow(dead_code)]
     account: String,
+    #[allow(dead_code)]
     shares: String,
     price: String,
     market_value: String,
     pct: String,
     stale: bool,
-    /// The server-rendered "estimated since last upload" badge text, or empty for
-    /// a confirmed (`Uploaded`) baseline (`BUDGET-AI-1`, §2.5/§8). Display-only;
-    /// the raw provenance never crossed the wire (`RUST-DIOXUS-10`).
     estimated_badge: String,
 }
 
+#[cfg(test)]
 impl PricedRow {
     fn from_dto(p: &PricedPositionDto) -> Self {
         let dash = || "—".to_owned();
@@ -350,86 +1199,8 @@ impl PricedRow {
     }
 }
 
-/// The chorale column set for the priced-positions table (read-only; sortable).
-fn priced_columns() -> Vec<ColumnDef<PricedRow>> {
-    vec![
-        ColumnDef::new(ColumnId("ticker"), "Ticker", |r: &PricedRow| {
-            CellValue::Text(r.ticker.clone())
-        })
-        .sortable()
-        .initial_width(100.0),
-        ColumnDef::new(ColumnId("account"), "Account", |r: &PricedRow| {
-            CellValue::Text(r.account.clone())
-        })
-        .initial_width(160.0),
-        ColumnDef::new(ColumnId("shares"), "Shares", |r: &PricedRow| {
-            CellValue::Text(r.shares.clone())
-        })
-        .alignment(Alignment::Right)
-        .initial_width(100.0),
-        ColumnDef::new(ColumnId("price"), "Price", |r: &PricedRow| {
-            CellValue::Text(r.price.clone())
-        })
-        .alignment(Alignment::Right)
-        .initial_width(110.0),
-        ColumnDef::new(ColumnId("market_value"), "Market value", |r: &PricedRow| {
-            CellValue::Text(r.market_value.clone())
-        })
-        .alignment(Alignment::Right)
-        .sortable()
-        .initial_width(140.0),
-        ColumnDef::new(ColumnId("pct"), "% of portfolio", |r: &PricedRow| {
-            CellValue::Text(r.pct.clone())
-        })
-        .alignment(Alignment::Right)
-        .initial_width(120.0),
-        ColumnDef::new(ColumnId("stale"), "Stale?", |r: &PricedRow| {
-            CellValue::Text(if r.stale {
-                "stale".to_owned()
-            } else {
-                String::new()
-            })
-        })
-        .initial_width(90.0),
-        // The DRIP "estimated since last upload" badge (§2.5/§8). Empty for a
-        // confirmed baseline; the server rendered the human text (RUST-DIOXUS-10).
-        ColumnDef::new(ColumnId("estimated"), "Share count", |r: &PricedRow| {
-            CellValue::Text(if r.estimated_badge.is_empty() {
-                "confirmed".to_owned()
-            } else {
-                r.estimated_badge.clone()
-            })
-        })
-        .initial_width(280.0),
-    ]
-}
-
-/// Read-only chorale [`Table`] over the snapshot's priced positions.
-#[component]
-fn PricedPositionsTable(rows: Vec<PricedPositionDto>) -> Element {
-    if rows.is_empty() {
-        return rsx! { p { class: "empty-text", "No priced holdings yet." } };
-    }
-    // chorale rows are `(RowId, TRow)`; RowId identity is generated once here so
-    // it is stable across renders (the rows are captured into `use_table`'s
-    // run-once init closure).
-    let priced: Vec<(RowId, PricedRow)> = rows
-        .iter()
-        .map(|p| (RowId::new(), PricedRow::from_dto(p)))
-        .collect();
-    let n = priced.len();
-    let table: UseTableHandle<PricedRow> = use_table(move || {
-        let mut s = TableState::new(priced.clone(), priced_columns());
-        s.page_size = n.max(1);
-        s
-    });
-    rsx! {
-        Table { handle: table, sort_enabled: true }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Phase 7.4: holdings GROUPED BY ACCOUNT, each row a DRIP toggle (§2.7)
+// Account grouping helper
 // ---------------------------------------------------------------------------
 
 /// Group the positions by `account_label`, preserving stable order (accounts in
@@ -458,332 +1229,6 @@ fn group_by_account(rows: &[PositionDto]) -> Vec<(String, Vec<PositionDto>)> {
         .collect()
 }
 
-/// The holdings, GROUPED BY ACCOUNT. Each row carries a DRIP checkbox that
-/// toggles `drip_enabled` inline (`set_drip_enabled`) and persists; on success the
-/// `positions` resource is restarted so the table reflects the new state
-/// (`RUST-DIOXUS-6`/`RUST-DIOXUS-8`: keyed rows).
-#[component]
-fn PositionsByAccount(
-    rows: Vec<PositionDto>,
-    positions: Resource<Result<Vec<PositionDto>, ServerFnError>>,
-    snapshot: Resource<Result<PortfolioSnapshotDto, ServerFnError>>,
-    payroll_settings: Resource<Result<Vec<PayrollContributionSettingDto>, ServerFnError>>,
-) -> Element {
-    if rows.is_empty() {
-        return rsx! { p { class: "empty-text", "No holdings entered yet." } };
-    }
-    let grouped = group_by_account(&rows);
-    let mut saving_acct = use_signal(|| false);
-    let mut drip_error = use_signal(|| None::<String>);
-    let mut syncing_payroll = use_signal(|| false);
-    let mut payroll_sync_msg = use_signal(|| None::<String>);
-
-    let saved_settings: Vec<PayrollContributionSettingDto> = match &*payroll_settings.read() {
-        Some(Ok(list)) => list.clone(),
-        _ => Vec::new(),
-    };
-    let any_payroll_enabled = saved_settings
-        .iter()
-        .any(|s| s.auto_payroll_enabled && !s.api_managed);
-
-    let on_sync_paychecks = move |_| {
-        if *syncing_payroll.read() {
-            return;
-        }
-        syncing_payroll.set(true);
-        payroll_sync_msg.set(None);
-        let mut pos_res = positions;
-        let mut snap_res = snapshot;
-        let mut ps_res = payroll_settings;
-        spawn(async move {
-            match apply_pending_payroll_contributions().await {
-                Ok(res) => {
-                    if res.accounts_updated > 0 {
-                        payroll_sync_msg.set(Some(format!(
-                            "Applied {} paycheck{} across {} account{}: {}",
-                            res.paychecks_applied,
-                            if res.paychecks_applied == 1 { "" } else { "s" },
-                            res.accounts_updated,
-                            if res.accounts_updated == 1 { "" } else { "s" },
-                            res.details.join("; ")
-                        )));
-                        pos_res.restart();
-                        snap_res.restart();
-                        ps_res.restart();
-                    } else if !res.details.is_empty() {
-                        payroll_sync_msg.set(Some(res.details.join("; ")));
-                    } else {
-                        payroll_sync_msg.set(Some(
-                            "All opted-in payroll accounts are already up to date.".to_owned(),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    payroll_sync_msg.set(Some(format!("Payroll sync failed: {e}")));
-                }
-            }
-            syncing_payroll.set(false);
-        });
-    };
-
-    rsx! {
-        div { class: "positions-by-account",
-            if any_payroll_enabled {
-                div { class: "payroll-sync-bar",
-                    button {
-                        r#type: "button",
-                        class: "btn-secondary",
-                        disabled: *syncing_payroll.read(),
-                        onclick: on_sync_paychecks,
-                        if *syncing_payroll.read() { "Syncing paychecks…" } else { "Sync Paychecks to 401(k)" }
-                    }
-                }
-            }
-            if let Some(msg) = payroll_sync_msg.read().clone() {
-                p { class: "status-text", "{msg}" }
-            }
-            if let Some(err) = drip_error.read().clone() {
-                p { class: "error-text", role: "alert", "{err}" }
-            }
-            for (account , account_rows) in grouped {
-                {
-                    let all_drip = !account_rows.is_empty() && account_rows.iter().all(|p| p.drip_enabled);
-                    let account_for_toggle = account.clone();
-                    let holding_count = account_rows.len();
-                    let acct_setting = saved_settings
-                        .iter()
-                        .find(|s| s.account_label == account)
-                        .cloned();
-                    rsx! {
-                        section { key: "{account}", class: "account-group",
-                            div { class: "account-group-header",
-                                h3 { "{account}" }
-                                label { class: "account-drip-toggle",
-                                    input {
-                                        r#type: "checkbox",
-                                        checked: all_drip,
-                                        disabled: *saving_acct.read(),
-                                        onchange: move |evt: Event<FormData>| {
-                                            if *saving_acct.read() {
-                                                return;
-                                            }
-                                            let enabled = evt.checked();
-                                            let acct = account_for_toggle.clone();
-                                            let mut pos_res = positions;
-                                            saving_acct.set(true);
-                                            drip_error.set(None);
-                                            spawn(async move {
-                                                if let Err(e) = set_account_drip_enabled(acct, enabled).await {
-                                                    drip_error.set(Some(format!("Could not update account DRIP: {e}")));
-                                                }
-                                                pos_res.restart();
-                                                saving_acct.set(false);
-                                            });
-                                        },
-                                    }
-                                    " Account DRIP (all holdings)"
-                                }
-                            }
-                            AccountPayrollControls {
-                                account_label: account.clone(),
-                                holding_count,
-                                setting: acct_setting,
-                                payroll_settings,
-                            }
-                            table { class: "positions-table",
-                                thead {
-                                    tr {
-                                        th { "Ticker" }
-                                        th { "Type" }
-                                        th { "Shares" }
-                                        th { "Cost basis" }
-                                        th { "DRIP" }
-                                    }
-                                }
-                                tbody {
-                                    for p in account_rows {
-                                        PositionRow { key: "{p.id}", position: p.clone(), positions }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Per-account 401(k) / payroll contribution estimation controls.
-///
-/// Lets the user opt a single-holding account into automatic per-paycheck
-/// reinvestment estimation until a brokerage API link supersedes it.
-#[component]
-fn AccountPayrollControls(
-    account_label: String,
-    holding_count: usize,
-    setting: Option<PayrollContributionSettingDto>,
-    payroll_settings: Resource<Result<Vec<PayrollContributionSettingDto>, ServerFnError>>,
-) -> Element {
-    let api_managed = setting.as_ref().is_some_and(|s| s.api_managed);
-    let initial_enabled = setting.as_ref().is_some_and(|s| s.auto_payroll_enabled);
-    let initial_amount = setting
-        .as_ref()
-        .filter(|s| s.per_paycheck_amount.is_positive())
-        .map(|s| s.per_paycheck_amount.as_decimal().to_string())
-        .unwrap_or_default();
-    let last_synced = setting
-        .as_ref()
-        .and_then(|s| s.last_applied_paycheck_date.clone());
-
-    let mut enabled = use_signal(move || initial_enabled);
-    let mut amount_text = use_signal(move || initial_amount);
-    let mut saving = use_signal(|| false);
-    let mut feedback = use_signal(|| None::<Result<String, String>>);
-
-    if api_managed {
-        return rsx! {
-            div { class: "account-payroll-controls",
-                span { class: "badge badge-api",
-                    "API-managed — live brokerage sync supersedes manual estimation"
-                }
-            }
-        };
-    }
-
-    let acct_for_save = account_label.clone();
-    let on_save = move |_| {
-        if *saving.read() {
-            return;
-        }
-        let acct = acct_for_save.clone();
-        let is_enabled = *enabled.read();
-        let raw_amt = amount_text.read().clone();
-        let mut ps_res = payroll_settings;
-        saving.set(true);
-        feedback.set(None);
-        spawn(async move {
-            match save_payroll_contribution_setting(acct, is_enabled, raw_amt).await {
-                Ok(saved) => {
-                    enabled.set(saved.auto_payroll_enabled);
-                    if saved.per_paycheck_amount.is_positive() {
-                        amount_text.set(saved.per_paycheck_amount.as_decimal().to_string());
-                    }
-                    feedback.set(Some(Ok(if saved.auto_payroll_enabled {
-                        format!(
-                            "Saved: +{} per paycheck (auto-reinvested)",
-                            saved.per_paycheck_amount
-                        )
-                    } else {
-                        "Auto-payroll estimation disabled.".to_owned()
-                    })));
-                    ps_res.restart();
-                }
-                Err(e) => {
-                    feedback.set(Some(Err(format!("{e}"))));
-                }
-            }
-            saving.set(false);
-        });
-    };
-
-    rsx! {
-        div { class: "account-payroll-controls",
-            label { class: "account-payroll-toggle",
-                input {
-                    r#type: "checkbox",
-                    checked: *enabled.read(),
-                    disabled: *saving.read(),
-                    onchange: move |evt: Event<FormData>| {
-                        enabled.set(evt.checked());
-                    },
-                }
-                " Auto 401(k) / payroll contribution"
-            }
-            if *enabled.read() || !amount_text.read().is_empty() {
-                span { class: "account-payroll-amount-group",
-                    label {
-                        "Per paycheck ($): "
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "payroll-amount-input",
-                            placeholder: "750.00",
-                            value: "{amount_text}",
-                            disabled: *saving.read(),
-                            oninput: move |evt: Event<FormData>| {
-                                amount_text.set(evt.value());
-                            },
-                        }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "btn-secondary btn-sm",
-                        disabled: *saving.read(),
-                        onclick: on_save,
-                        if *saving.read() { "Saving…" } else { "Save" }
-                    }
-                }
-            }
-            if *enabled.read() && holding_count != 1 {
-                span { class: "muted-text",
-                    " (Auto-reinvest requires exactly 1 holding; this account has {holding_count}.)"
-                }
-            }
-            if let Some(date) = last_synced {
-                span { class: "muted-text", " Last synced: {date}" }
-            }
-            match feedback.read().clone() {
-                Some(Ok(msg)) => rsx! { span { class: "status-text", " {msg}" } },
-                Some(Err(err)) => rsx! { span { class: "error-text", role: "alert", " {err}" } },
-                None => rsx! {},
-            }
-        }
-    }
-}
-
-/// One holdings row with an inline DRIP checkbox (`§2.7`). Toggling calls the
-/// gated `set_drip_enabled` server fn; on success the parent `positions` resource
-/// is restarted so the persisted state re-renders. The checkbox is disabled while
-/// the toggle is in flight (debounce).
-#[component]
-fn PositionRow(
-    position: PositionDto,
-    positions: Resource<Result<Vec<PositionDto>, ServerFnError>>,
-) -> Element {
-    let mut saving = use_signal(|| false);
-    let id = position.id;
-    let on_toggle = move |evt: Event<FormData>| {
-        if *saving.read() {
-            return;
-        }
-        let enabled = evt.checked();
-        saving.set(true);
-        spawn(async move {
-            let _ = set_drip_enabled(id, enabled).await;
-            // Re-read so the table reflects the persisted state (survives uploads).
-            positions.restart();
-            saving.set(false);
-        });
-    };
-    rsx! {
-        tr {
-            td { "{position.ticker}" }
-            td { "{position.account_type}" }
-            td { "{position.shares}" }
-            td { {position.cost_basis.clone().unwrap_or_else(|| "—".to_owned())} }
-            td {
-                input {
-                    r#type: "checkbox",
-                    checked: position.drip_enabled,
-                    disabled: *saving.read(),
-                    onchange: on_toggle,
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Phase 7.4: simple line-parser unit-test helper (retained for regression tests)
 // ---------------------------------------------------------------------------
@@ -807,49 +1252,6 @@ fn parse_upload_text(text: &str) -> Vec<crate::services::portfolio_review::Uploa
             })
         })
         .collect()
-}
-
-/// The read-only cash-balances list + Total Cash, Reserved Buffer, and
-/// Available Cash (`Total − Reserved`) summary (`BUDGET-CASH-1`, `BUDGET-MONEY-1`).
-#[component]
-fn CashBalancesPanel(rows: Vec<CashBalanceDto>) -> Element {
-    let summary = summarize_cash_balances(&rows);
-    rsx! {
-        if rows.is_empty() {
-            p { class: "empty-text", "No cash balances entered yet." }
-        } else {
-            table { class: "cash-balances-table",
-                thead {
-                    tr {
-                        th { "Account" }
-                        th { "Balance" }
-                        th { "Reserved" }
-                    }
-                }
-                tbody {
-                    for b in &rows {
-                        tr { key: "{b.account_label}",
-                            td { "{b.account_label}" }
-                            td { "{b.balance}" }
-                            td { {if b.reserved { "yes" } else { "no" }} }
-                        }
-                    }
-                }
-            }
-            div { class: "buffer-total",
-                p {
-                    strong { "Total cash: " }
-                    "${summary.total_cash}"
-                    " · "
-                    strong { "Reserved buffer: " }
-                    "${summary.reserved_buffer}"
-                    " · "
-                    strong { "Available cash: " }
-                    "${summary.available_cash}"
-                }
-            }
-        }
-    }
 }
 
 /// Exact-Decimal summary of non-budget cash accounts (`BUDGET-CASH-1`, `BUDGET-MONEY-1`).
@@ -951,7 +1353,36 @@ mod tests {
             is_stale: stale,
             shares_estimated: false,
             estimated_badge: None,
+            cost_basis: None,
+            unrealized_gain_loss: None,
+            unrealized_gain_loss_pct: None,
+            daily_change: None,
+            daily_change_pct: None,
+            annual_div_per_share: None,
+            current_yield_pct: None,
+            drip_enabled: false,
         }
+    }
+
+    #[test]
+    fn aggregate_account_summary_rolls_up_gain_daily_change_and_yield() {
+        let mut p1 = priced_dto("VOO", Some("5000.00"), false);
+        p1.account_label = "Morgan Stanley ••••3329".to_owned();
+        p1.shares = "10".to_owned();
+        p1.cost_basis = Some("4000.00".to_owned());
+        p1.daily_change = Some("50.00".to_owned());
+        p1.annual_div_per_share = Some("6.50".to_owned());
+
+        let cash = vec![balance("Morgan Stanley ••••3329", "500.00", false)];
+        let summaries = crate::services::portfolio_review::compute_account_summaries(&[p1], &cash);
+        assert_eq!(summaries.len(), 1);
+        let s = &summaries[0];
+        assert_eq!(s.market_value, "5500.00");
+        assert_eq!(s.adjusted_cost.as_deref(), Some("4000.00"));
+        assert_eq!(s.unrealized_gain_loss.as_deref(), Some("1000.00"));
+        assert_eq!(s.unrealized_gain_loss_pct.as_deref(), Some("25.00"));
+        assert_eq!(s.today_change.as_deref(), Some("50.00"));
+        assert_eq!(s.est_annual_div.as_deref(), Some("65.00"));
     }
 
     #[test]

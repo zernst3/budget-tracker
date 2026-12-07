@@ -126,6 +126,8 @@ fn parse_stooq_csv(csv: &str) -> Option<PriceQuote> {
             source: STOOQ_SOURCE.to_owned(),
         },
         as_of: chrono::Utc::now(),
+        daily_change: None,
+        daily_change_pct: None,
     })
 }
 

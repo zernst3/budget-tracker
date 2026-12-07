@@ -555,6 +555,8 @@ impl MarketDataProvider for FlatMarket {
                 source: "flat".to_owned(),
             },
             as_of: Utc::now(),
+            daily_change: None,
+            daily_change_pct: None,
         }))
     }
 }

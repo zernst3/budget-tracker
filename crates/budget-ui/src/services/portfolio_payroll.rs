@@ -38,6 +38,22 @@ pub struct PayrollContributionSettingDto {
     pub api_managed: bool,
 }
 
+/// One account row submitted by the single-table **Configurations** Save action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfigUpdateDto {
+    /// Portfolio account label.
+    pub account_label: String,
+    /// `false` = Local CSV / Estimation; `true` = Via API (disables estimation).
+    pub api_managed: bool,
+    /// Account-wide DRIP toggle (applied to all holdings in this account).
+    pub drip_enabled: bool,
+    /// Auto 401(k) / payroll contribution estimation toggle (forced `false` when
+    /// `api_managed == true`).
+    pub auto_payroll_enabled: bool,
+    /// Per-paycheck dollar amount input string (e.g. `"750.00"`).
+    pub per_paycheck_amount_raw: String,
+}
+
 /// Summary of applying pending payroll paychecks to opted-in portfolio accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyPayrollResultDto {
@@ -251,6 +267,151 @@ pub async fn save_payroll_contribution_setting(
         });
 
     Ok(updated)
+}
+
+/// Save all account configuration rows from the `/portfolio` **Configurations**
+/// table view in one action (`BUDGET-AUTH-GATE-1`, `ARCH-BOUNDARY-VALIDATION-1`).
+///
+/// Updates source mode (`Local CSV / Estimation` vs `Via API`), account-wide
+/// DRIP flag, and 401(k)/payroll contribution settings. When `api_managed` is
+/// `true`, `auto_payroll_enabled` is mechanically forced to `false` so live
+/// brokerage API sync always supersedes manual estimation.
+///
+/// # Errors
+/// Returns `ServerFnError` (401) if unauthenticated, 400 on invalid input, or
+/// 500/503 on database failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn save_portfolio_account_configs(
+    configs: Vec<AccountConfigUpdateDto>,
+) -> Result<Vec<PayrollContributionSettingDto>, ServerFnError> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+    let Some(db) = state.settings_db.as_deref() else {
+        return Err(ServerFnError::ServerError {
+            message: "portfolio account settings database is unavailable".to_owned(),
+            code: 503,
+            details: None,
+        });
+    };
+
+    // Validate all rows first before writing any mutations.
+    let mut validated: Vec<(String, bool, bool, bool, Money)> = Vec::with_capacity(configs.len());
+    for cfg in configs {
+        let clean_label =
+            crate::services::portfolio_csv::sanitize_account_label(&cfg.account_label);
+        if clean_label.is_empty() {
+            return Err(ServerFnError::ServerError {
+                message: "account_label must not be empty".to_owned(),
+                code: 400,
+                details: None,
+            });
+        }
+        let amount =
+            parse_non_negative_dollar_input(&cfg.per_paycheck_amount_raw).map_err(|e| {
+                ServerFnError::ServerError {
+                    message: format!("{clean_label}: {e}"),
+                    code: 400,
+                    details: None,
+                }
+            })?;
+        // Invariant: Via API always disables local payroll estimation.
+        let effective_payroll = if cfg.api_managed {
+            false
+        } else {
+            cfg.auto_payroll_enabled
+        };
+        if effective_payroll && !amount.is_positive() {
+            return Err(ServerFnError::ServerError {
+                message: format!(
+                    "{clean_label}: enter a positive per-paycheck dollar amount to enable auto-estimation"
+                ),
+                code: 400,
+                details: None,
+            });
+        }
+        validated.push((
+            clean_label,
+            cfg.api_managed,
+            cfg.drip_enabled,
+            effective_payroll,
+            amount,
+        ));
+    }
+
+    // Load user's positions once to apply account-wide DRIP updates.
+    let positions = state
+        .position_source
+        .positions_for_user(user.id())
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: format!("failed to load positions: {e}"),
+            code: 500,
+            details: None,
+        })?;
+
+    for (acct_label, api_managed, drip_enabled, auto_payroll_enabled, amount) in validated {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r"
+            INSERT INTO portfolio_account_settings (
+                user_id,
+                account_label,
+                auto_payroll_enabled,
+                per_paycheck_amount,
+                api_managed,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (user_id, account_label) DO UPDATE SET
+                auto_payroll_enabled = EXCLUDED.auto_payroll_enabled,
+                per_paycheck_amount = EXCLUDED.per_paycheck_amount,
+                api_managed = EXCLUDED.api_managed,
+                updated_at = NOW()
+            ",
+            vec![
+                user.id().value().into(),
+                acct_label.clone().into(),
+                auto_payroll_enabled.into(),
+                amount.as_decimal().into(),
+                api_managed.into(),
+            ],
+        );
+        db.execute(stmt)
+            .await
+            .map_err(|e| ServerFnError::ServerError {
+                message: format!("failed to save config for '{acct_label}': {e}"),
+                code: 500,
+                details: None,
+            })?;
+
+        for pos in positions.iter().filter(|p| p.account_label == acct_label) {
+            if pos.drip_enabled != drip_enabled {
+                state
+                    .position_source
+                    .set_drip_enabled(user.id(), pos.id, drip_enabled)
+                    .await
+                    .map_err(|e| ServerFnError::ServerError {
+                        message: format!("failed to update DRIP for '{acct_label}': {e}"),
+                        code: 500,
+                        details: None,
+                    })?;
+            }
+        }
+    }
+
+    load_settings_for_user(db, user.id())
+        .await
+        .map_err(|e| ServerFnError::ServerError {
+            message: e,
+            code: 500,
+            details: None,
+        })
 }
 
 /// Apply any unapplied settled payroll paychecks (`IncomeKind::Budgeted`) to
