@@ -85,14 +85,22 @@ pub fn PastePendingDialog(
                 }
             },
             div {
-                class: "modal-card",
+                class: "modal-dialog",
                 role: "dialog",
                 aria_modal: "true",
-                aria_label: "Paste Pending Transactions",
+                aria_labelledby: "paste-pending-dialog-title",
+                tabindex: "-1",
+                onmounted: move |evt| {
+                    spawn(async move {
+                        let _ = evt.set_focus(true).await;
+                    });
+                },
                 onclick: move |evt| evt.stop_propagation(),
 
-                div { class: "modal-card__head",
-                    h2 { class: "modal-card__title", "Paste Pending Transactions" }
+                div { class: "modal-dialog__header",
+                    h2 { id: "paste-pending-dialog-title", class: "modal-dialog__title",
+                        "Paste Pending Transactions"
+                    }
                     button {
                         r#type: "button",
                         class: "btn--ghost",
@@ -102,23 +110,25 @@ pub fn PastePendingDialog(
                     }
                 }
 
-                p { class: "text-muted", style: "margin-bottom: 0.75rem;",
-                    "Paste your Bank of America / Synchrony Pending table directly from your browser (or an Amazon order email). Extracted items land in the Pending Triage inbox below so you can Auto-Fill and triage them just like closed CSV transactions."
-                }
-
                 form { onsubmit: on_submit,
-                    textarea {
-                        class: "assistant-input",
-                        rows: 8,
-                        placeholder: "Paste Bank of America / Synchrony pending rows or an order confirmation email...",
-                        value: "{raw_text}",
-                        disabled: *submitting.read(),
-                        oninput: move |evt| raw_text.set(evt.value()),
+                    div { class: "modal-dialog__body",
+                        p { class: "text-muted", style: "margin: 0 0 0.75rem;",
+                            "Paste your Bank of America / Synchrony Pending table directly from your browser (or an Amazon order email). Extracted items land in the Pending Triage inbox below so you can Auto-Fill and triage them just like closed CSV transactions."
+                        }
+                        textarea {
+                            class: "assistant-input",
+                            style: "width: 100%; box-sizing: border-box;",
+                            rows: 8,
+                            placeholder: "Paste Bank of America / Synchrony pending rows or an order confirmation email...",
+                            value: "{raw_text}",
+                            disabled: *submitting.read(),
+                            oninput: move |evt| raw_text.set(evt.value()),
+                        }
+                        if let Some(err) = error_msg.read().as_ref() {
+                            p { class: "text-error", role: "alert", style: "margin-top: 0.5rem;", "{err}" }
+                        }
                     }
-                    if let Some(err) = error_msg.read().as_ref() {
-                        p { class: "text-error", role: "alert", style: "margin-top: 0.5rem;", "{err}" }
-                    }
-                    div { style: "display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 0.75rem;",
+                    div { class: "modal-dialog__footer",
                         button {
                             r#type: "button",
                             class: "btn--ghost",
