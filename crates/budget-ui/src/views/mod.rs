@@ -2,6 +2,7 @@
 //! primitives from [`crate::components`]; primitives never compose views.
 
 mod account;
+mod annual_actuals_card;
 mod assistant_panel;
 mod backup_card;
 mod budget_settings_panel;
@@ -14,6 +15,7 @@ mod portfolio_intake_panel;
 mod portfolio_review;
 
 pub use account::AccountView;
+pub use annual_actuals_card::AnnualActualsCard;
 pub use assistant_panel::BudgetAssistantPanel;
 pub use backup_card::BackupCard;
 pub use budget_settings_panel::BudgetSettingsPanel;

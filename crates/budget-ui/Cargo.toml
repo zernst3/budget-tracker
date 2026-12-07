@@ -88,6 +88,13 @@ name = "seed-local-demo"
 path = "src/bin/seed_local_demo.rs"
 required-features = ["server"]
 
+# Idempotent closed historical spreadsheet backfill CLI
+# (`BUDGET-CUTOVER-1` historical backfill carve-out, `ORCH-CONTEXT-OVERRIDE-1`).
+[[bin]]
+name = "backfill-historical"
+path = "src/bin/backfill_historical.rs"
+required-features = ["server"]
+
 # The AuthedUser-gate integration test (server-side code). It runs on native
 # (not wasm32), so the server deps in the not-wasm32 target block are available
 # automatically — no required-features needed.

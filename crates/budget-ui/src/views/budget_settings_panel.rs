@@ -72,6 +72,7 @@ pub fn BudgetSettingsPanel() -> Element {
                         refresh.set(refresh().wrapping_add(1));
                     },
                 }
+                crate::views::AnnualActualsCard {}
                 CategoriesSettingsCard {
                     budget_id: data.budget_id,
                     budget_name: data.budget_name,

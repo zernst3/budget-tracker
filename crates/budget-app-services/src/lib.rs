@@ -16,6 +16,7 @@ pub mod deficit_financing;
 pub mod error;
 pub mod expected_expense;
 pub mod fund;
+pub mod historical_backfill;
 pub mod income;
 pub mod month_lifecycle;
 pub mod onboarding;
@@ -35,6 +36,11 @@ pub use deficit_financing::{DeficitFinancingOffer, DeficitFinancingService};
 pub use error::ServiceError;
 pub use expected_expense::ExpectedExpenseService;
 pub use fund::{BufferHealth, FundService, LargePurchaseResolution};
+pub use historical_backfill::{
+    AnnualActualsReport, AnnualCategoryActual, HistoricalEntry, ParsedHistoricalMonth,
+    compute_annual_actuals_report, normalize_historical_category_name, parse_monthly_sheet_tsv,
+    parse_sheet_money,
+};
 pub use income::{
     ConfigDrivenIncomeExpectation, FixedExpectation, IncomeExpectation, IncomeSurplusRouter,
     IncomeSurplusRouting, SemimonthlyFixedExpectation, UnwiredIncomeStub,

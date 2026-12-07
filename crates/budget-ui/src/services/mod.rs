@@ -15,6 +15,7 @@
 //! Phase B4 adds the `ensure_month` lazy-init server function.
 
 pub mod account;
+pub mod annual_actuals;
 pub mod assistant;
 pub mod auth;
 pub mod backup;
