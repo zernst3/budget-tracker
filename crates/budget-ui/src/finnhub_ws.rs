@@ -155,6 +155,10 @@ async fn run_finnhub_ws_loop(
     api_key: String,
     mut sub_rx: mpsc::UnboundedReceiver<String>,
 ) {
+    // Install the ring CryptoProvider once when both `ring` and `aws-lc-rs` are
+    // present in the workspace dependency graph (rustls 0.23 requirement).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let url = format!("wss://ws.finnhub.io?token={api_key}");
     let mut backoff_secs = 2u64;
 

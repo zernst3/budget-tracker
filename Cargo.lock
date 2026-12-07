@@ -647,6 +647,7 @@ dependencies = [
  "http",
  "qrcode",
  "rust_decimal",
+ "rustls",
  "sea-orm",
  "serde",
  "serde_json",
