@@ -19,6 +19,7 @@ At the top of `/budget` (and in the Envelope Summary footer) you always see two 
 ### Ledger Table & Bottom `Pending` Row
 - Closed transactions are grouped chronologically by date (`2026-12-01`, `2026-12-02`, …).
 - All open unposted charges (`pending` or unmatched `expected`) appear together in the **`Pending`** row at the **bottom** of the table.
+- **Inline edits, Transfer toggle, & Delete on `/budget`:** Expand any day (or `Pending`) and click a row's **Category** cell to reassign its category, choose **`— Transfer / Card Payment (no expense) —`** (keeps the row tracked in the ledger for cash flow with `$0.00` expense/income impact), or choose **`— Delete transaction —`** to remove an accidental or duplicate entry from an open month.
 - **Last-Business-Day Pending Rollover:** Any pending charge initiated on or after the last US bank business day of a month (for example, Friday Jan 29 when Jan 31 is Sunday, or Friday Dec 31 when Jan 1 is Saturday) is automatically excluded from the closing month's `Pending` row, Committed totals, and closing rollover, and appears in the **next month's** `Pending` row instead.
 
 ### Budget Assistant (`/budget`)
@@ -42,7 +43,8 @@ The Budget Assistant understands both **questions about how the app works** (it 
   - **Pay directly (default):** Normal monthly expense in the chosen category.
   - **Pay from savings:** Draws from a tracked savings/sinking fund (does not re-charge the monthly budget because the money was already expensed when contributed).
   - **Spread over N months:** Finances a large or annual purchase from your buffer fund via a `repayment_obligation`, spreading the budget impact across `N` monthly installments.
-  - **Transfer / card payment:** Internal account movement (e.g., credit card autopay); excluded from both expenses and income.
+  - **Transfer / card payment:** Internal account movement (e.g., credit card autopay, Synchrony Automatic Payment); tracked in the ledger for cash-flow visibility with `$0.00` impact on expenses and income. Rows matching common card-payment descriptions (`Automatic Payment`, `AUTOPAY`, `Payment Thank You`) pre-select this treatment automatically.
+  - **Delete (on `/pending`):** Click **Delete** next to **Triage** on any inbox row to remove an accidental or duplicate entry cleanly.
   - **Count as income:** Unplanned inflow (cashback, points redemption, refund/gift); adds to the month's income.
   - **Paycheck / budgeted income:** Regular paycheck; reconciles against your expected monthly net pay without double-counting.
 - Triaging a **`Pending`** row assigns its category/treatment and moves it out of `/pending` while keeping its status `Pending` — so it shows in `/budget`'s bottom `Pending` row and **Committed** totals while staying out of **Actual (Closed Only)**.

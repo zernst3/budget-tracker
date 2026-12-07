@@ -84,6 +84,144 @@ pub struct InlineEditResult {
 // Server function (native only; the `#[server]` macro strips the body on wasm)
 // ---------------------------------------------------------------------------
 
+/// Delete a user-owned non-rollover transaction in an open month (from `/pending`
+/// or `/budget`), gated by session auth (`BUDGET-AUTH-GATE-1`,
+/// `BUDGET-ROLLOVER-INTEGRITY-1`).
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 400 on malformed id, unknown/unowned
+/// transaction, system rollover row, or closed month; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn delete_ledger_transaction(
+    transaction_id: String,
+) -> Result<(), dioxus::prelude::ServerFnError> {
+    use budget_domain::enums::MonthStatus;
+    use budget_domain::ids::TransactionId;
+
+    use crate::server_state::MonthViewState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = MonthViewState::extract().await?;
+
+    let txn_uuid = uuid::Uuid::parse_str(transaction_id.trim())
+        .map_err(|_| bad_request("malformed transaction_id"))?;
+    let txn_id = TransactionId::new(txn_uuid);
+
+    let Some(txn) = state
+        .transactions
+        .find_by_id(txn_id)
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Err(bad_request("transaction not found"));
+    };
+    if txn.user_id != user.id() {
+        return Err(bad_request("transaction not found"));
+    }
+    if txn.is_rollover {
+        return Err(bad_request(
+            "system rollover transactions cannot be deleted (BUDGET-ROLLOVER-INTEGRITY-1)",
+        ));
+    }
+    let Some(month) = state
+        .months
+        .find_by_id(txn.month_id)
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Err(bad_request("month not found"));
+    };
+    if month.status != MonthStatus::Open {
+        return Err(bad_request(
+            "cannot delete a transaction from a closed month",
+        ));
+    }
+
+    state
+        .transactions
+        .delete(txn.id, None)
+        .await
+        .map_err(|e| internal_error(&e))?;
+
+    Ok(())
+}
+
+/// Mark or unmark a user-owned non-rollover transaction in an open month as an
+/// internal transfer / credit-card payment (`BUDGET-TRANSFER-EXCLUDE-1`,
+/// `BUDGET-AUTH-GATE-1`).
+///
+/// When `is_transfer = true`, the transaction stays visible in the ledger for
+/// cash-flow tracking while its `category_id` and `income_kind` are cleared so
+/// its expense and income impact is strictly `$0.00`.
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 400 on malformed id, unknown/unowned
+/// transaction, system rollover row, or closed month; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn set_transaction_transfer(
+    transaction_id: String,
+    is_transfer: bool,
+) -> Result<(), dioxus::prelude::ServerFnError> {
+    use budget_domain::enums::MonthStatus;
+    use budget_domain::ids::TransactionId;
+
+    use crate::server_state::MonthViewState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = MonthViewState::extract().await?;
+
+    let txn_uuid = uuid::Uuid::parse_str(transaction_id.trim())
+        .map_err(|_| bad_request("malformed transaction_id"))?;
+    let txn_id = TransactionId::new(txn_uuid);
+
+    let Some(mut txn) = state
+        .transactions
+        .find_by_id(txn_id)
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Err(bad_request("transaction not found"));
+    };
+    if txn.user_id != user.id() {
+        return Err(bad_request("transaction not found"));
+    }
+    if txn.is_rollover {
+        return Err(bad_request(
+            "system rollover transactions cannot be marked as transfers",
+        ));
+    }
+    let Some(month) = state
+        .months
+        .find_by_id(txn.month_id)
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Err(bad_request("month not found"));
+    };
+    if month.status != MonthStatus::Open {
+        return Err(bad_request("cannot modify a transaction in a closed month"));
+    }
+
+    txn.is_transfer = is_transfer;
+    if is_transfer {
+        txn.category_id = None;
+        txn.income_kind = None;
+    }
+    txn.updated_at = chrono::Utc::now();
+
+    state
+        .transactions
+        .save(&txn, None)
+        .await
+        .map_err(|e| internal_error(&e))?;
+
+    Ok(())
+}
+
 /// Update a transaction's **category** and/or **comment** inline from the
 /// month ledger (`SPEC §7`), gated by session auth (`BUDGET-AUTH-GATE-1`).
 ///

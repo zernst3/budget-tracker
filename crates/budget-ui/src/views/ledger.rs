@@ -54,8 +54,8 @@ use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
-    MonthLedgerDto, ensure_month, get_envelope_summary, get_month_ledger, logout,
-    update_transaction_inline,
+    MonthLedgerDto, delete_ledger_transaction, ensure_month, get_envelope_summary,
+    get_month_ledger, logout, set_transaction_transfer, update_transaction_inline,
 };
 use crate::views::BudgetAssistantPanel;
 
@@ -491,6 +491,7 @@ pub fn LedgerView() -> Element {
                                     key: "{table_key}",
                                     dto: dto.clone(),
                                     summary: summary.read().clone(),
+                                    on_mutated: move |()| refresh.set(refresh().wrapping_add(1)),
                                 }
                             }
                         }
@@ -748,19 +749,26 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
 // Parent ledger table (day rows + detail_renderer mounting the child table)
 // ---------------------------------------------------------------------------
 
+const LEDGER_ACTION_MARK_TRANSFER: &str = "— Transfer / Card Payment (no expense) —";
+const LEDGER_ACTION_DELETE: &str = "— Delete transaction —";
+
 #[component]
 fn LedgerTable(
     dto: MonthLedgerDto,
     /// The summary fetch result, used to derive the category-name options for
     /// the inline Select editor (the child tables share one option list).
     summary: Option<Result<EnvelopeSummaryDto, ServerFnError>>,
+    /// Fired after a category edit, transfer toggle, or delete so the parent
+    /// refreshes both the Envelope Summary and Ledger tables.
+    on_mutated: EventHandler<()>,
 ) -> Element {
     // Category-name options for the inline Select editor (cheat-sheet §3) AND the
     // name -> id resolution the commit handler needs (the Select editor commits a
     // category NAME; the server fn `update_transaction_inline` takes a category
     // id). Both derive from the envelope summary; empty until it loads (the
     // editor then offers no options, harmless).
-    let (category_options, name_to_id): (Vec<String>, HashMap<String, String>) = match &summary {
+    let (mut category_options, name_to_id): (Vec<String>, HashMap<String, String>) = match &summary
+    {
         Some(Ok(s)) => (
             s.categories.iter().map(|c| c.name.clone()).collect(),
             s.categories
@@ -770,6 +778,8 @@ fn LedgerTable(
         ),
         _ => (vec![], HashMap::new()),
     };
+    category_options.push(LEDGER_ACTION_MARK_TRANSFER.to_owned());
+    category_options.push(LEDGER_ACTION_DELETE.to_owned());
 
     // Stable parent rows + the category options, captured into the table init.
     let day_rows = build_day_rows(&dto);
@@ -805,6 +815,7 @@ fn LedgerTable(
                         transactions: day.transactions.clone(),
                         category_options: opts,
                         name_to_id,
+                        on_mutated,
                     }
                 }
             }),
@@ -823,11 +834,12 @@ fn DayDetail(
     /// Category NAME -> id map, resolving the `Select` editor's committed name
     /// to the category id the inline-edit server function expects.
     name_to_id: HashMap<String, String>,
+    on_mutated: EventHandler<()>,
 ) -> Element {
     if transactions.is_empty() {
         return rsx! {
             p { class: "text-muted", style: "margin: 0.5rem 0.75rem; font-size: 0.875rem;",
-                "No pending orders yet — paste an Amazon or store order confirmation email into the Budget Assistant above to track it here."
+                "No pending orders yet — use Paste Pending on /pending or paste an order email into the Budget Assistant above."
             }
         };
     }
@@ -872,6 +884,34 @@ fn DayDetail(
             let Some(txn_id) = id_map.read().get(&edit.row_id).cloned() else {
                 return;
             };
+
+            // Special inline row actions from the Category selector:
+            // Mark as Transfer (cash-flow tracked, $0 expense impact) or Delete.
+            if edit.column_id.0 == "category" && edit.value == LEDGER_ACTION_MARK_TRANSFER {
+                edit_error.set(None);
+                spawn(async move {
+                    match set_transaction_transfer(txn_id, true).await {
+                        Ok(()) => on_mutated.call(()),
+                        Err(err) => {
+                            edit_error.set(Some(format!("Could not mark as transfer: {err}")));
+                        }
+                    }
+                });
+                return;
+            }
+            if edit.column_id.0 == "category" && edit.value == LEDGER_ACTION_DELETE {
+                edit_error.set(None);
+                spawn(async move {
+                    match delete_ledger_transaction(txn_id).await {
+                        Ok(()) => on_mutated.call(()),
+                        Err(err) => {
+                            edit_error.set(Some(format!("Could not delete transaction: {err}")));
+                        }
+                    }
+                });
+                return;
+            }
+
             let Some((next_row, req)) = plan_inline_edit(
                 &prev_row,
                 &txn_id,
@@ -888,25 +928,32 @@ fn DayDetail(
             let row_id = edit.row_id;
             let edited_col = edit.column_id.0;
             spawn(async move {
-                if let Err(err) = update_transaction_inline(req).await {
-                    // Revert ONLY the column that failed on the current row so
-                    // an in-flight edit to another column is not clobbered.
-                    let latest = table
-                        .signal()
-                        .read()
-                        .rows
-                        .iter()
-                        .find(|(id, _)| *id == row_id)
-                        .map(|(_, r)| r.clone());
-                    if let Some(mut reverted) = latest {
-                        match edited_col {
-                            "category" => reverted.category = prev_row.category,
-                            "comment" => reverted.comment = prev_row.comment,
-                            _ => {}
+                match update_transaction_inline(req).await {
+                    Ok(_) => {
+                        if edited_col == "category" {
+                            on_mutated.call(());
                         }
-                        table.update_row(row_id, reverted);
                     }
-                    edit_error.set(Some(format!("Could not save edit: {err}")));
+                    Err(err) => {
+                        // Revert ONLY the column that failed on the current row so
+                        // an in-flight edit to another column is not clobbered.
+                        let latest = table
+                            .signal()
+                            .read()
+                            .rows
+                            .iter()
+                            .find(|(id, _)| *id == row_id)
+                            .map(|(_, r)| r.clone());
+                        if let Some(mut reverted) = latest {
+                            match edited_col {
+                                "category" => reverted.category = prev_row.category,
+                                "comment" => reverted.comment = prev_row.comment,
+                                _ => {}
+                            }
+                            table.update_row(row_id, reverted);
+                        }
+                        edit_error.set(Some(format!("Could not save edit: {err}")));
+                    }
                 }
             });
         });

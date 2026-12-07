@@ -58,7 +58,10 @@ pub use ledger::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, LedgerTransactionDto, MonthLedgerDto,
     get_envelope_summary, get_month_ledger,
 };
-pub use ledger_edit::{InlineEditRequest, InlineEditResult, update_transaction_inline};
+pub use ledger_edit::{
+    InlineEditRequest, InlineEditResult, delete_ledger_transaction, set_transaction_transfer,
+    update_transaction_inline,
+};
 pub use month_view::ensure_month;
 pub use passkey::{
     finish_passkey_authentication, finish_passkey_registration, start_passkey_authentication,

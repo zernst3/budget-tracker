@@ -66,8 +66,8 @@ use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
     CsvScanResultDto, EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
-    TriageSuggestionDto, get_envelope_summary, get_pending_inbox, list_funds, logout, pull,
-    scan_bank_csv_folder, suggest_pending_triage, triage_transaction,
+    TriageSuggestionDto, delete_ledger_transaction, get_envelope_summary, get_pending_inbox,
+    list_funds, logout, pull, scan_bank_csv_folder, suggest_pending_triage, triage_transaction,
 };
 use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
 use crate::views::ledger::fmt_currency;
@@ -588,6 +588,36 @@ fn PendingRowCard(
         });
     };
 
+    let id_for_delete = row.id.clone();
+    let on_delete = move |_| {
+        let id = id_for_delete.clone();
+        {
+            let mut map = drafts.write();
+            let d = map.entry(id.clone()).or_default();
+            if d.submitting {
+                return;
+            }
+            d.submitting = true;
+            d.error = None;
+        }
+        let mut drafts_w = drafts;
+        let mut refresh_w = refresh;
+        spawn(async move {
+            match delete_ledger_transaction(id.clone()).await {
+                Ok(()) => {
+                    drafts_w.write().remove(&id);
+                    refresh_w.set(refresh_w() + 1);
+                }
+                Err(e) => {
+                    let mut map = drafts_w.write();
+                    let d = map.entry(id.clone()).or_default();
+                    d.submitting = false;
+                    d.error = Some(format!("Delete failed: {e}"));
+                }
+            }
+        });
+    };
+
     // The amount on a pending row is an expense (negative). Apply the negative-amount
     // class so it is visually distinct (red).
     let amount_class = if row.amount.is_negative() {
@@ -742,12 +772,19 @@ fn PendingRowCard(
                     }
                 }
 
-                // Submit.
+                // Submit & Delete.
                 button {
                     class: "triage-btn",
                     disabled: draft.submitting,
                     onclick: on_submit,
                     if draft.submitting { "Triaging…" } else { "Triage" }
+                }
+                button {
+                    r#type: "button",
+                    class: "btn--ghost",
+                    disabled: draft.submitting,
+                    onclick: on_delete,
+                    "Delete"
                 }
             }
 

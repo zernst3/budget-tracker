@@ -102,12 +102,13 @@ impl From<&Transaction> for PendingTransaction {
             description: t.description.clone(),
             account_id: t.account_id,
             // SPEC §4.11 D10: compute the suggestion from the captured Plaid category
-            // (None -> false). This is the ONLY place the suggestion is derived; it
-            // never writes is_transfer (the user confirms at triage).
+            // OR common credit-card autopay/payment descriptions. Suggestion only;
+            // never auto-writes `is_transfer` (the user confirms at triage).
             suggested_transfer: t
                 .plaid_category
                 .as_deref()
-                .is_some_and(budget_domain::plaid_category_suggests_transfer),
+                .is_some_and(budget_domain::plaid_category_suggests_transfer)
+                || description_suggests_transfer(&t.description),
             // SPEC §4.12 / BUDGET-POINTS-INCOME-1: compute the income suggestion from
             // the captured Plaid category (None -> false). Suggestion only; it never
             // writes income_kind (the user confirms at triage).
@@ -118,6 +119,25 @@ impl From<&Transaction> for PendingTransaction {
             is_pending: t.status == budget_domain::enums::TransactionStatus::Pending,
         }
     }
+}
+
+/// Deterministic description-based transfer/card-payment hint (suggestion only,
+/// never auto-applied) so rows like `"Automatic Payment"` or `"AUTOPAY"` pre-
+/// select `Transfer / card payment` on `/pending`.
+#[must_use]
+fn description_suggests_transfer(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    [
+        "automatic payment",
+        "autopay",
+        "payment thank you",
+        "payment - thank you",
+        "online payment",
+        "credit crd",
+        "card payment",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 /// The treatment applied to a pending transaction at triage (`SPEC §7` / `§4.8` /
