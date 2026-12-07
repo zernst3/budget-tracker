@@ -160,6 +160,12 @@ pub fn PortfolioReviewView() -> Element {
     let net_worth_total = snap_opt
         .as_ref()
         .map_or_else(|| "0.00".to_owned(), |s| fmt_dollar_str(&s.net_worth.total));
+    let unpaid_committed_opt = snap_opt.as_ref().and_then(|s| {
+        Decimal::from_str(s.net_worth.liabilities.trim())
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+            .map(fmt_decimal_2dp)
+    });
     let invested_total = snap_opt.as_ref().map_or_else(
         || "0.00".to_owned(),
         |s| fmt_dollar_str(&s.net_worth.total_positions),
@@ -267,6 +273,11 @@ pub fn PortfolioReviewView() -> Element {
                 div { class: "portfolio-kpi",
                     span { class: "portfolio-kpi__label", "Net Worth" }
                     strong { class: "portfolio-kpi__value", "${net_worth_total}" }
+                    if let Some(unpaid) = unpaid_committed_opt {
+                        span { class: "portfolio-kpi__sub amount--negative",
+                            "Less unpaid committed: -${unpaid}"
+                        }
+                    }
                 }
                 div { class: "portfolio-kpi",
                     span { class: "portfolio-kpi__label", "Invested Holdings" }

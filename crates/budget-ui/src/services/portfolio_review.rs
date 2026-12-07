@@ -1825,6 +1825,18 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
             snapshot.net_worth.total_cash + total_positions - snapshot.net_worth.liabilities;
     }
 
+    // Subtract unpaid committed expenses (open-month Pending + unmatched
+    // Expected outflows + active repayment_obligations remaining_amount) from
+    // Net Worth (`liabilities`).
+    let unpaid_committed = if let Some(db) = state.settings_db.as_deref() {
+        load_unpaid_committed_liabilities(db, user.id()).await
+    } else {
+        budget_domain::money::Money::ZERO
+    };
+    snapshot.net_worth.liabilities = unpaid_committed;
+    snapshot.net_worth.total =
+        snapshot.net_worth.total_cash + snapshot.net_worth.total_positions - unpaid_committed;
+
     // Single aggregate query for trailing 12-month dividends per share
     // (`SPIRIT-OPTIMIZE-1`: zero N+1).
     let trailing_divs = if let Some(db) = state.settings_db.as_deref() {
@@ -1834,6 +1846,51 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     };
 
     Ok(snapshot_to_dto_with_dividends(&snapshot, &trailing_divs))
+}
+
+#[cfg(feature = "server")]
+async fn load_unpaid_committed_liabilities(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+) -> budget_domain::money::Money {
+    use budget_domain::money::Money;
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT
+            COALESCE((
+                SELECT SUM(ABS(t.amount))
+                FROM transactions t
+                JOIN months m ON m.id = t.month_id
+                WHERE m.user_id = $1
+                  AND m.status = 'open'
+                  AND t.status IN ('pending', 'expected')
+                  AND t.matched_transaction_id IS NULL
+                  AND t.is_transfer = false
+                  AND t.income_kind IS NULL
+                  AND t.amount < 0
+            ), 0)
+            +
+            COALESCE((
+                SELECT SUM(ro.remaining_amount)
+                FROM repayment_obligations ro
+                WHERE ro.user_id = $1
+                  AND ro.status = 'active'
+                  AND ro.remaining_amount > 0
+            ), 0) AS unpaid_committed
+        ",
+        vec![user_id.value().into()],
+    );
+    if let Ok(Some(row)) = db.query_one(stmt).await
+        && let Ok(dec) = row.try_get::<Decimal>("", "unpaid_committed")
+        && dec > Decimal::ZERO
+    {
+        return Money::from_decimal(dec).round_to_cents();
+    }
+    Money::ZERO
 }
 
 #[cfg(feature = "server")]
