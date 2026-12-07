@@ -70,7 +70,8 @@ use crate::views::BudgetAssistantPanel;
 /// recomputed here. `date_iso` (`YYYY-MM-DD`) drives the date cell.
 #[derive(Clone, PartialEq)]
 struct DayRow {
-    date: chrono::NaiveDate,
+    /// Display label in the Date column (`"Pending"` or ISO `"YYYY-MM-DD"`).
+    date_label: String,
     /// The day's transactions, carried so the detail renderer can build the
     /// child table without an extra fetch (the ledger fetch already returned
     /// them).
@@ -98,9 +99,9 @@ struct TxnRow {
     amount_f64: f64,
     /// `true` for an internal account movement (credit-card payment,
     /// checking-to-savings transfer) — `BUDGET-TRANSFER-EXCLUDE-1`.
-    /// Drives the "Transfer" badge column; the row is already excluded from
-    /// the day-total server-side.
     is_transfer: bool,
+    /// Lowercase settlement status (`"settled"` / `"expected"` / `"pending"`).
+    status: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -159,9 +160,8 @@ pub(crate) fn fmt_currency(m: budget_domain::Money) -> String {
 fn day_columns() -> Vec<ColumnDef<DayRow>> {
     vec![
         ColumnDef::new(ColumnId("date"), "Date", |d: &DayRow| {
-            CellValue::Date(d.date)
+            CellValue::Text(d.date_label.clone())
         })
-        .render_kind(RenderKind::Date)
         .sortable()
         .initial_width(160.0),
         ColumnDef::new(ColumnId("total"), "Day total", |d: &DayRow| {
@@ -205,6 +205,8 @@ fn txn_columns(category_options: Vec<String>) -> Vec<ColumnDef<TxnRow>> {
         ColumnDef::new(ColumnId("type"), "Type", |t: &TxnRow| {
             if t.is_transfer {
                 CellValue::Text("Transfer".to_owned())
+            } else if t.status == "expected" || t.status == "pending" {
+                CellValue::Text("Pending".to_owned())
             } else {
                 CellValue::Text(String::new())
             }
@@ -308,10 +310,15 @@ fn build_day_rows(dto: &MonthLedgerDto) -> Vec<(RowId, DayRow)> {
     dto.days
         .iter()
         .map(|d: &DayLedgerDto| {
+            let date_label = if d.date == "Pending" && !d.transactions.is_empty() {
+                format!("Pending ({})", d.transactions.len())
+            } else {
+                d.date.clone()
+            };
             (
                 RowId::new(),
                 DayRow {
-                    date: parse_iso_date(&d.date),
+                    date_label,
                     transactions: d.transactions.clone(),
                     total_expense_f64: money_to_cell_f64(d.total_expense),
                 },
@@ -341,6 +348,7 @@ fn build_txn_rows(
                 comment: t.comment.clone().unwrap_or_default(),
                 amount_f64: money_to_cell_f64(t.amount),
                 is_transfer: t.is_transfer,
+                status: t.status.clone(),
             },
         ));
     }
@@ -417,12 +425,8 @@ pub fn LedgerView() -> Element {
     let (py, pm) = prev_month(year, month);
     let (ny, nm) = next_month(year, month);
     let label = month_label(year, month);
-    let month_total = match &*summary.read() {
-        Some(Ok(dto)) if dto.month_exists => Some(dto.month_expenses),
-        _ => None,
-    };
-    let month_net = match &*summary.read() {
-        Some(Ok(dto)) if dto.month_exists => Some(dto.income_minus_expenses),
+    let summary_totals = match &*summary.read() {
+        Some(Ok(dto)) if dto.month_exists => Some(dto.clone()),
         _ => None,
     };
 
@@ -435,10 +439,12 @@ pub fn LedgerView() -> Element {
 
                 MonthNavBar {
                     label,
-                    month_total,
-                    month_net,
                     on_prev: move |()| { nav_year.set(py); nav_month.set(pm); },
                     on_next: move |()| { nav_year.set(ny); nav_month.set(nm); },
+                }
+
+                if let Some(totals_dto) = summary_totals {
+                    LedgerTotalsBar { dto: totals_dto }
                 }
 
                 BudgetAssistantPanel {
@@ -496,13 +502,7 @@ pub fn LedgerView() -> Element {
 }
 
 #[component]
-fn MonthNavBar(
-    label: String,
-    month_total: Option<budget_domain::Money>,
-    month_net: Option<budget_domain::Money>,
-    on_prev: EventHandler<()>,
-    on_next: EventHandler<()>,
-) -> Element {
+fn MonthNavBar(label: String, on_prev: EventHandler<()>, on_next: EventHandler<()>) -> Element {
     rsx! {
         div { class: "month-nav",
             button {
@@ -516,33 +516,59 @@ fn MonthNavBar(
                 onclick: move |_| on_next.call(()),
                 "Next >"
             }
-            if month_total.is_some() || month_net.is_some() {
-                div { class: "month-nav__totals",
-                    if let Some(total) = month_total {
-                        span { class: "month-nav__total",
-                            span { class: "envelope-rolling-label", "Spent + Assumed:" }
-                            span {
-                                class: if total.is_negative() {
-                                    "month-nav__total-val amount--negative"
-                                } else {
-                                    "month-nav__total-val amount--positive"
-                                },
-                                "{fmt_currency(total)}"
-                            }
-                        }
+        }
+    }
+}
+
+/// Top two-row totals card contrasting closed-only actual spend against total
+/// committed spend (closed + assumed fixed bills + pending orders).
+#[component]
+fn LedgerTotalsBar(dto: EnvelopeSummaryDto) -> Element {
+    let actual_spent_cls = if dto.actual_spent.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    let actual_rem_cls = if dto.actual_remaining.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    let committed_spent_cls = if dto.month_expenses.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    let committed_rem_cls = if dto.income_minus_expenses.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    rsx! {
+        section { class: "ledger-totals-bar", aria_label: "Monthly spending totals",
+            div { class: "ledger-totals-row",
+                span { class: "ledger-totals-row__heading", "Actual (Closed Only)" }
+                div { class: "ledger-totals-row__metrics",
+                    span { class: "month-nav__total",
+                        span { class: "envelope-rolling-label", "Spent:" }
+                        span { class: "{actual_spent_cls}", "{fmt_currency(dto.actual_spent)}" }
                     }
-                    if let Some(net) = month_net {
-                        span { class: "month-nav__total month-nav__total--highlight",
-                            span { class: "envelope-rolling-label", "Total Remainder:" }
-                            span {
-                                class: if net.is_negative() {
-                                    "month-nav__total-val amount--negative"
-                                } else {
-                                    "month-nav__total-val amount--positive"
-                                },
-                                "{fmt_currency(net)}"
-                            }
-                        }
+                    span { class: "month-nav__total",
+                        span { class: "envelope-rolling-label", "Remaining:" }
+                        span { class: "{actual_rem_cls}", "{fmt_currency(dto.actual_remaining)}" }
+                    }
+                }
+            }
+            div { class: "ledger-totals-row ledger-totals-row--committed",
+                span { class: "ledger-totals-row__heading", "Committed (Spent + Assumed + Pending)" }
+                div { class: "ledger-totals-row__metrics",
+                    span { class: "month-nav__total",
+                        span { class: "envelope-rolling-label", "Committed:" }
+                        span { class: "{committed_spent_cls}", "{fmt_currency(dto.month_expenses)}" }
+                    }
+                    span { class: "month-nav__total month-nav__total--highlight",
+                        span { class: "envelope-rolling-label", "Total Remainder:" }
+                        span { class: "{committed_rem_cls}", "{fmt_currency(dto.income_minus_expenses)}" }
                     }
                 }
             }
@@ -622,6 +648,11 @@ fn EnvelopeSummary(
                                 } else {
                                     "amount amount--positive"
                                 };
+                                let actual_rem_class = if dto.actual_remaining.is_negative() {
+                                    "amount amount--negative"
+                                } else {
+                                    "amount amount--positive"
+                                };
                                 let net_class = if dto.income_minus_expenses.is_negative() {
                                     "amount amount--negative"
                                 } else {
@@ -637,9 +668,15 @@ fn EnvelopeSummary(
                                             td { class: "amount", "{fmt_currency(tot_spent)}" }
                                             td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
                                         }
+                                        tr { class: "envelope-row--total",
+                                            td { "Actual (Closed Only)" }
+                                            td { class: "amount", "{fmt_currency(dto.effective_income)}" }
+                                            td { class: "amount", "{fmt_currency(dto.actual_spent)}" }
+                                            td { class: "{actual_rem_class}", "{fmt_currency(dto.actual_remaining)}" }
+                                        }
                                         tr { class: "envelope-row--cashflow",
                                             td {
-                                                "Total Remainder (Income − Expenses) "
+                                                "Committed (Spent + Assumed + Pending) "
                                                 span { class: "envelope-toggle__hint",
                                                     "(received {fmt_currency(received_total)})"
                                                 }
@@ -772,6 +809,14 @@ fn DayDetail(
     /// to the category id the inline-edit server function expects.
     name_to_id: HashMap<String, String>,
 ) -> Element {
+    if transactions.is_empty() {
+        return rsx! {
+            p { class: "text-muted", style: "margin: 0.5rem 0.75rem; font-size: 0.875rem;",
+                "No pending orders yet — paste an Amazon or store order confirmation email into the Budget Assistant above to track it here."
+            }
+        };
+    }
+
     let (txn_rows, id_map) = build_txn_rows(&transactions);
     let n = txn_rows.len();
     let opts = category_options.clone();
@@ -965,6 +1010,7 @@ fn ledger_table_key(dto: &MonthLedgerDto) -> String {
         feed(&(day.transactions.len() as u64).to_le_bytes());
         for txn in &day.transactions {
             feed(txn.id.as_bytes());
+            feed(txn.status.as_bytes());
             feed(txn.amount.as_decimal().to_string().as_bytes());
             feed(txn.category_name.as_deref().unwrap_or("").as_bytes());
             feed(txn.comment.as_deref().unwrap_or("").as_bytes());
@@ -988,6 +1034,7 @@ mod inline_edit_tests {
             comment: "weekly run".to_owned(),
             amount_f64: -45.50,
             is_transfer: false,
+            status: "settled".to_owned(),
         }
     }
 

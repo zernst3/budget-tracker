@@ -85,9 +85,9 @@ pub fn BudgetAssistantPanel(
     rsx! {
         section { class: "assistant-card",
             form { class: "assistant-card__row", onsubmit: on_submit,
-                input {
-                    class: "assistant-card__input",
-                    r#type: "text",
+                textarea {
+                    class: "assistant-card__input assistant-card__textarea",
+                    rows: "2",
                     value: "{instruction}",
                     disabled: busy,
                     oninput: move |e| {
@@ -97,7 +97,7 @@ pub fn BudgetAssistantPanel(
                             proposal.set(None);
                         }
                     },
-                    placeholder: "Ask Budget Assistant — e.g. \"I'm buying a $3,000 piano keyboard, spread over 4 months\" or \"Put $400 into Piano fund\"",
+                    placeholder: "Ask Budget Assistant or paste an Amazon/order confirmation email — e.g. \"Add this Amazon order as a pending payment\"",
                 }
                 button {
                     class: "pull-btn",

@@ -119,13 +119,7 @@ pub async fn propose_budget_action(
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
-    let trimmed = instruction.trim();
-    if trimmed.is_empty() {
-        return Err(bad_request("enter an instruction for the budget assistant"));
-    }
-    if trimmed.chars().count() > 1000 {
-        return Err(bad_request("instruction must be 1,000 characters or fewer"));
-    }
+    let trimmed = validate_assistant_instruction(&instruction)?;
 
     let month_view = MonthViewState::extract().await?;
     let triage = TriageState::extract().await?;
@@ -1064,6 +1058,26 @@ fn internal_error(message: &str) -> dioxus::prelude::ServerFnError {
     }
 }
 
+/// Maximum length accepted for a budget assistant instruction or pasted order
+/// confirmation email (`ARCH-BOUNDARY-VALIDATION-1`).
+#[cfg(feature = "server")]
+const MAX_ASSISTANT_INSTRUCTION_CHARS: usize = 8_000;
+
+/// Validate and trim an assistant instruction at the server boundary.
+#[cfg(feature = "server")]
+fn validate_assistant_instruction(raw: &str) -> Result<&str, dioxus::prelude::ServerFnError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request("enter an instruction for the budget assistant"));
+    }
+    if trimmed.chars().count() > MAX_ASSISTANT_INSTRUCTION_CHARS {
+        return Err(bad_request(
+            "instruction or pasted email must be 8,000 characters or fewer",
+        ));
+    }
+    Ok(trimmed)
+}
+
 #[cfg(all(test, feature = "server"))]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -1183,5 +1197,17 @@ mod tests {
         let mut draw = settled;
         draw.is_fund_draw = true;
         assert!(validate_match_pair(owner, &ph, &draw).is_err());
+    }
+
+    #[test]
+    fn validate_assistant_instruction_allows_pasted_emails_up_to_8000_chars() {
+        assert!(validate_assistant_instruction("   ").is_err());
+        let at_limit = "a".repeat(MAX_ASSISTANT_INSTRUCTION_CHARS);
+        assert_eq!(
+            validate_assistant_instruction(&at_limit).expect("at limit"),
+            at_limit.as_str()
+        );
+        let over_limit = "a".repeat(MAX_ASSISTANT_INSTRUCTION_CHARS + 1);
+        assert!(validate_assistant_instruction(&over_limit).is_err());
     }
 }

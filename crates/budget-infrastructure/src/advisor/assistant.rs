@@ -288,9 +288,9 @@ pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> Str
     let mut out = String::new();
     out.push_str(
         "You are a personal budget assistant. Convert the user's plain-English request \
-         into ONE structured proposal using ONLY exact IDs from the context below.\n\
+         or pasted order confirmation email into ONE structured proposal using ONLY exact IDs from the context below.\n\
          Actions:\n\
-         - `create_expected_placeholder`: Reserve an upcoming planned expense (needs date, positive amount, description, category_id).\n\
+         - `create_expected_placeholder`: Reserve an upcoming planned expense OR an unposted/pending purchase (including pasted Amazon or store order confirmation emails, or requests to 'add as a pending payment'). Needs date, positive amount (the grand order total), concise merchant/item description, and category_id.\n\
          - `record_large_purchase_spread`: Record a large purchase financed from a buffer fund (is_buffer=true) and repaid over N months (2-24).\n\
          - `contribute_to_fund`: Front-load money into an existing savings/buffer fund from rolling Other (needs date, positive amount, fund_id).\n\
          - `create_savings_fund`: Create a new $0-balance savings fund (needs fund_name).\n\
@@ -298,8 +298,9 @@ pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> Str
          - `clarify`: Use when required info (like amount or target fund) is missing or ambiguous.\n\
          Rules:\n\
          1. Format `amount` as an exact positive decimal string like \"3000.00\" (no $ sign).\n\
-         2. Format `date` as ISO YYYY-MM-DD using `today` below to resolve relative dates.\n\
-         3. Never invent IDs. If a requested savings fund does not exist yet, propose `create_savings_fund` or `clarify`.\n\n",
+         2. Format `date` as ISO YYYY-MM-DD using `today` below to resolve relative dates or when an email omits the order date.\n\
+         3. For pasted order emails, extract the Grand Total / Order Total (not individual line subtotals unless there is only one amount), pick the best-matching category (or the rollover Other bucket if unsure), and write a short clean description (e.g. \"Amazon order — USB-C hub\").\n\
+         4. Never invent IDs. If a requested savings fund does not exist yet, propose `create_savings_fund` or `clarify`.\n\n",
     );
 
     out.push_str(&format!("today: {}\n\n=== CATEGORIES ===\n", ctx.today));
@@ -616,7 +617,7 @@ pub fn propose_budget_action_heuristic(
     ctx: &AssistantContext,
 ) -> AssistantProposal {
     let lower = instruction.to_ascii_lowercase();
-    let amount = extract_first_dollar_amount(instruction);
+    let amount = extract_order_total_or_first_amount(instruction);
     let date = extract_iso_date(instruction).unwrap_or_else(|| ctx.today.to_string());
     let wire = heuristic_wire_proposal(instruction, &lower, amount, date, ctx);
     validate_and_normalize_proposal(wire, ctx)
@@ -686,7 +687,12 @@ fn heuristic_wire_proposal(
             .map(|f| f.id.clone());
         return w;
     }
-    if lower.contains("placeholder") || lower.contains("reserve") || lower.contains("expect") {
+    if lower.contains("placeholder")
+        || lower.contains("reserve")
+        || lower.contains("expect")
+        || lower.contains("pending")
+        || lower.contains("order")
+    {
         let mut w = empty_wire("create_expected_placeholder");
         w.date = Some(date);
         w.amount = amount;
@@ -739,6 +745,24 @@ fn clarify(question: String) -> AssistantProposal {
         summary: question.clone(),
         action: AssistantAction::Clarify { question },
     }
+}
+
+/// Prefer an explicit `Grand Total` / `Order Total` / `Total` line in a pasted
+/// multi-line order confirmation email before falling back to the first `$`
+/// amount in the prompt.
+fn extract_order_total_or_first_amount(s: &str) -> Option<String> {
+    for line in s.lines() {
+        let lower = line.to_ascii_lowercase();
+        if (lower.contains("grand total")
+            || lower.contains("order total")
+            || lower.contains("total:"))
+            && !lower.contains("subtotal")
+            && let Some(amt) = extract_first_dollar_amount(line)
+        {
+            return Some(amt);
+        }
+    }
+    extract_first_dollar_amount(s)
 }
 
 fn extract_first_dollar_amount(s: &str) -> Option<String> {
@@ -1017,5 +1041,21 @@ mod tests {
         let wire = parse_assistant_gemini_response(raw).expect("parses JSON");
         assert_eq!(wire.action_type, "create_savings_fund");
         assert_eq!(wire.fund_name.as_deref(), Some("Piano"));
+    }
+
+    #[test]
+    fn heuristic_treats_pasted_pending_amazon_order_email_as_expected_placeholder() {
+        let ctx = sample_ctx();
+        let email = "Add as a pending payment:\nAmazon.com Order Confirmation\nSubtotal: $42.00\nEstimated tax: $6.20\nOrder Total: $48.20\nArriving Dec 9 — Travel adapter";
+        let proposal = propose_budget_action_heuristic(email, &ctx);
+        assert!(
+            matches!(
+                proposal.action,
+                AssistantAction::CreateExpectedPlaceholder { amount, .. }
+                if amount == Money::from_minor(4_820)
+            ),
+            "expected CreateExpectedPlaceholder for $48.20 Order Total, got {:?}",
+            proposal.action
+        );
     }
 }

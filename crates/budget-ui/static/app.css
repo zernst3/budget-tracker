@@ -306,6 +306,50 @@ body {
   font-weight: 700;
 }
 
+.ledger-totals-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+  padding: 0.75rem 1rem;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.ledger-totals-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+}
+
+.ledger-totals-row--committed {
+  padding-top: 0.5rem;
+  border-top: 1px solid #e2e8f0;
+}
+
+.ledger-totals-row__heading {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.ledger-totals-row__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem 1.25rem;
+}
+
+.assistant-card__textarea {
+  font-family: inherit;
+  line-height: 1.4;
+  resize: vertical;
+  min-height: 2.75rem;
+}
+
 /* ----- Budget & income settings ----- */
 .settings-income-row {
   display: flex;

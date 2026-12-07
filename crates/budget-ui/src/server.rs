@@ -391,6 +391,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         )
         // Dioxus fullstack app: SSR HTML + client bundle + server functions
         .serve_dioxus_application(config, crate::App)
+        // Revalidate unversioned WASM/JS bundles on reload so browsers never
+        // stay pinned to a stale client bundle after a rebuild (ARCH-MIDDLEWARE-FIRST-1).
+        .layer(axum::middleware::from_fn(revalidate_wasm_assets))
         // Body limit (ARCH-MIDDLEWARE-FIRST-1, ARCH-BOUNDARY-VALIDATION-1):
         // Axum's 2 MiB default would silently reject multi-file CSV uploads
         // up to our 10 MiB combined limit (+ JSON escaping overhead).
@@ -412,4 +415,48 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     };
 
     Ok(router)
+}
+
+/// Returns `true` for unversioned frontend assets that must revalidate on
+/// reload (`Cache-Control: no-cache`) so rebuilds take effect immediately.
+#[must_use]
+fn is_no_cache_asset_path(path: &str) -> bool {
+    path == "/app.css"
+        || path == "/service-worker.js"
+        || path.starts_with("/wasm/")
+        || path.starts_with("/assets/")
+}
+
+/// Ensure unversioned `/app.css`, `/service-worker.js`, `/wasm/*`, and
+/// `/assets/*` client assets always carry `Cache-Control: no-cache` in one
+/// middleware (`ARCH-MIDDLEWARE-FIRST-1`).
+async fn revalidate_wasm_assets(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let should_revalidate = is_no_cache_asset_path(req.uri().path());
+    let mut res = next.run(req).await;
+    if should_revalidate {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_cache_asset_path;
+
+    #[test]
+    fn no_cache_asset_matcher_covers_unversioned_shell_and_wasm_paths() {
+        assert!(is_no_cache_asset_path("/app.css"));
+        assert!(is_no_cache_asset_path("/service-worker.js"));
+        assert!(is_no_cache_asset_path("/wasm/budget-server.js"));
+        assert!(is_no_cache_asset_path("/wasm/budget-server_bg.wasm"));
+        assert!(is_no_cache_asset_path("/assets/app.css"));
+        assert!(!is_no_cache_asset_path("/budget"));
+        assert!(!is_no_cache_asset_path("/api/health"));
+    }
 }
