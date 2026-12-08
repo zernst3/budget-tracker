@@ -177,3 +177,39 @@ async fn sandbox_banking_and_investments_smoke_test() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "verifies live AzureKeyVault RBAC auth against KEY_VAULT_URL (read-only 404 probe)"]
+async fn azure_key_vault_read_auth_smoke_test() {
+    use budget_domain::auth::SecretVault;
+    use budget_infrastructure::auth::AzureKeyVault;
+
+    let env_map = load_env_map();
+    let url = env_or_file(&env_map, "KEY_VAULT_URL")
+        .unwrap_or_else(|| "https://budgettrackerprodkv.vault.azure.net/".to_owned());
+
+    let vault_res = AzureKeyVault::new(&url);
+    assert!(
+        vault_res.is_ok(),
+        "AzureKeyVault::new failed: {:?}",
+        vault_res.err()
+    );
+    let Ok(vault) = vault_res else { return };
+
+    // Read-only probe for a non-existent secret name: proves Azure CLI / Managed
+    // Identity OAuth + RBAC `Key Vault Secrets User` succeeded (404 NotFound,
+    // NOT 401/403 Forbidden) without writing any clutter into the vault.
+    let res = vault.get_secret("probe-nonexistent-secret-000").await;
+    println!("[KEY VAULT PROBE] url={url} result={res:?}");
+    assert!(
+        res.is_err(),
+        "probe secret should not exist, got unexpected Ok"
+    );
+    if let Err(err) = res {
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("403") && !msg.contains("401") && !msg.contains("Forbidden"),
+            "Key Vault auth/RBAC failed: {msg}"
+        );
+    }
+}

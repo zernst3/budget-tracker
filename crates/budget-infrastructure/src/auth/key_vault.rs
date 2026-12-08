@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use azure_core::credentials::TokenCredential;
-use azure_identity::ManagedIdentityCredential;
+use azure_identity::{AzureCliCredential, ManagedIdentityCredential};
 use azure_security_keyvault_secrets::SecretClient;
 use azure_security_keyvault_secrets::models::SetSecretParameters;
 
@@ -36,15 +36,27 @@ pub struct AzureKeyVault {
 
 impl AzureKeyVault {
     /// Build the client against `vault_url` (e.g.
-    /// `https://budget-portal-kv-prod.vault.azure.net/`) using the ambient
-    /// **system-assigned managed identity**.
+    /// `https://budgettrackerprodkv.vault.azure.net/`).
+    ///
+    /// Uses **Managed Identity** when running on Azure (`IDENTITY_ENDPOINT` /
+    /// `MSI_ENDPOINT` / `AZURE_CLIENT_ID` present), and falls back to
+    /// [`AzureCliCredential`] (`az login`) for local development so local runs
+    /// authenticate in milliseconds instead of timing out against Azure IMDS.
     ///
     /// # Errors
-    /// [`AuthError::SecretVault`] if the managed-identity credential cannot be
-    /// constructed or the client cannot bind to the endpoint.
+    /// [`AuthError::SecretVault`] if the credential cannot be constructed or
+    /// the client cannot bind to the endpoint.
     pub fn new(vault_url: &str) -> Result<Self, AuthError> {
-        let credential = ManagedIdentityCredential::new(None)
-            .map_err(|e| AuthError::SecretVault(format!("managed identity: {e}")))?;
+        let on_azure_mi = std::env::var_os("IDENTITY_ENDPOINT").is_some()
+            || std::env::var_os("MSI_ENDPOINT").is_some()
+            || std::env::var_os("AZURE_CLIENT_ID").is_some();
+        let credential: Arc<dyn TokenCredential> = if on_azure_mi {
+            ManagedIdentityCredential::new(None)
+                .map_err(|e| AuthError::SecretVault(format!("managed identity: {e}")))?
+        } else {
+            AzureCliCredential::new(None)
+                .map_err(|e| AuthError::SecretVault(format!("azure cli credential: {e}")))?
+        };
         Self::with_credential(vault_url, credential)
     }
 

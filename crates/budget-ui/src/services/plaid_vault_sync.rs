@@ -189,6 +189,53 @@ pub fn is_plaid_cash_holding(
     is_cash_equiv.unwrap_or(false) && sec_type.is_empty()
 }
 
+/// Derive a valid domain [`budget_domain::portfolio::Ticker`] for a Plaid
+/// investment holding, falling back to a deterministic uppercase slug when a
+/// workplace 401(k) CIT fund has `ticker_symbol: None`.
+///
+/// Returns `(ticker, is_synthetic)` so callers know whether to seed
+/// `manual_unit_price` + `benchmark_base_price` (`SPY`) for S&P 500 proxy pricing.
+#[must_use]
+pub fn derive_plaid_ticker(
+    ticker_symbol: Option<&str>,
+    security_name: Option<&str>,
+    security_id: &str,
+) -> Option<(budget_domain::portfolio::Ticker, bool)> {
+    use budget_domain::portfolio::Ticker;
+
+    if let Some(raw) = ticker_symbol.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(t) = Ticker::try_new(raw)
+    {
+        return Some((t, false));
+    }
+
+    // Build a deterministic 2..=10-char uppercase alphanumeric slug from
+    // `security_name` (or `security_id` suffix) so unpriced 401(k) CITs still
+    // upsert cleanly into `positions` and receive S&P 500 proxy valuation.
+    let source = security_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(security_id);
+    let mut slug: String = source
+        .chars()
+        .filter(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_uppercase())
+        .take(10)
+        .collect();
+    if slug.len() < 2 {
+        slug = security_id
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .map(|c| c.to_ascii_uppercase())
+            .take(10)
+            .collect();
+    }
+    if slug.is_empty() {
+        slug = "FUND".to_owned();
+    }
+    Ticker::try_new(&slug).ok().map(|t| (t, true))
+}
+
 /// Check whether the read-only Plaid Key Vault sync is configured
 /// (`BUDGET-AUTH-GATE-1`). Returns only non-secret status metadata.
 ///
@@ -260,7 +307,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
     use rust_decimal::Decimal;
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-    use crate::server_state::{AppState, MonthViewState, PortfolioState};
+    use crate::server_state::{AppState, MonthViewState, PortfolioState, TriageState};
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
@@ -339,6 +386,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
         })?;
     let month_view = MonthViewState::extract().await?;
     let portfolio = PortfolioState::extract().await?;
+    let triage = TriageState::extract().await.ok();
 
     let tracking_start = app
         .users
@@ -395,10 +443,31 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
 
         match tref.product {
             PlaidTokenProduct::Transactions => {
+                let mut plaid_acct_to_domain_id: HashMap<String, budget_domain::ids::AccountId> =
+                    HashMap::new();
+
                 // 1) Depository cash balances -> cash_balances (Personal Cash)
+                //    + resolve/create Account rows so `/pending` shows bank/card labels.
                 match api.get_accounts_balance(&access_token).await {
                     Ok(bal_resp) => {
                         for acct in &bal_resp.accounts {
+                            if let Some(acct_repo) =
+                                triage.as_ref().and_then(|t| t.accounts.as_deref())
+                                && let Some(domain_aid) = resolve_or_create_plaid_account(
+                                    acct_repo,
+                                    user.id(),
+                                    &inst_name,
+                                    acct.mask.as_deref(),
+                                    map_plaid_account_type(
+                                        &acct.account_type,
+                                        acct.subtype.as_deref(),
+                                    ),
+                                )
+                                .await
+                            {
+                                plaid_acct_to_domain_id.insert(acct.account_id.clone(), domain_aid);
+                            }
+
                             let ty = acct.account_type.to_ascii_lowercase();
                             if ty == "depository"
                                 && let Some(curr) = acct.balances.current
@@ -536,7 +605,9 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                                     user_id: user.id(),
                                     month_id,
                                     category_id: None,
-                                    account_id: None,
+                                    account_id: plaid_acct_to_domain_id
+                                        .get(&ptxn.account_id)
+                                        .copied(),
                                     date: ptxn.date,
                                     amount: signed_amount,
                                     description: desc,
@@ -619,6 +690,9 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             String,
                             (AccountType, Vec<UploadedPosition>),
                         > = BTreeMap::new();
+                        // Fallback institution_price for holdings without a standard ticker
+                        // (e.g. workplace 401(k) CIT funds) so SPY proxy valuation works.
+                        let mut fallback_unit_prices: Vec<(String, String, Decimal)> = Vec::new();
                         let mut cash_by_acct: BTreeMap<String, Decimal> = BTreeMap::new();
 
                         for h in &resp.holdings {
@@ -632,6 +706,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             );
                             let sec = sec_map.get(h.security_id.as_str());
                             let ticker_opt = sec.and_then(|s| s.ticker_symbol.as_deref());
+                            let sec_name = sec.and_then(|s| s.name.as_deref());
                             let sec_type = sec.and_then(|s| s.security_type.as_deref());
                             let is_cash_equiv = sec.and_then(|s| s.is_cash_equivalent);
 
@@ -646,13 +721,18 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             if h.quantity <= Decimal::ZERO {
                                 continue;
                             }
-                            let Some(raw_ticker) = ticker_opt.filter(|t| !t.trim().is_empty())
+                            let Some((ticker, is_synthetic)) =
+                                derive_plaid_ticker(ticker_opt, sec_name, &h.security_id)
                             else {
                                 continue;
                             };
-                            let Ok(ticker) = Ticker::try_new(raw_ticker) else {
-                                continue;
-                            };
+                            if is_synthetic && h.institution_price > Decimal::ZERO {
+                                fallback_unit_prices.push((
+                                    label.clone(),
+                                    ticker.as_str().to_owned(),
+                                    h.institution_price,
+                                ));
+                            }
                             let cost_basis = h
                                 .cost_basis
                                 .filter(|cb| *cb >= Decimal::ZERO)
@@ -696,6 +776,45 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                                     );
                                     let _ = db.execute(stmt).await;
                                 }
+                            }
+                        }
+
+                        // Persist institution_price + current SPY benchmark for any
+                        // no-ticker 401(k) CIT funds so live S&P 500 proxy estimation works.
+                        if !fallback_unit_prices.is_empty()
+                            && let Some(db) = portfolio.settings_db.as_deref()
+                        {
+                            let spy_price = if let Ok(spy) = Ticker::try_new("SPY") {
+                                portfolio
+                                    .market
+                                    .quote(&spy)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|q| q.price.as_decimal())
+                            } else {
+                                None
+                            };
+                            for (label, ticker_str, unit_price) in fallback_unit_prices {
+                                let stmt = Statement::from_sql_and_values(
+                                    DbBackend::Postgres,
+                                    r"
+                                    UPDATE positions
+                                    SET manual_unit_price = $1,
+                                        benchmark_base_price = COALESCE($2, benchmark_base_price)
+                                    WHERE user_id = $3
+                                      AND account_label = $4
+                                      AND ticker = $5
+                                    ",
+                                    vec![
+                                        unit_price.into(),
+                                        spy_price.into(),
+                                        user.id().value().into(),
+                                        label.into(),
+                                        ticker_str.into(),
+                                    ],
+                                );
+                                let _ = db.execute(stmt).await;
                             }
                         }
 
@@ -764,6 +883,49 @@ fn map_plaid_account_type(
         "credit" => AccountType::Credit,
         _ => AccountType::Investment,
     }
+}
+
+#[cfg(feature = "server")]
+async fn resolve_or_create_plaid_account(
+    accounts: &dyn budget_domain::repositories::PlaidItemRepository,
+    user_id: budget_domain::ids::UserId,
+    institution: &str,
+    mask: Option<&str>,
+    account_type: budget_domain::enums::AccountType,
+) -> Option<budget_domain::ids::AccountId> {
+    use budget_domain::account::Account;
+    use budget_domain::ids::AccountId;
+
+    let clean_mask = mask.map(str::trim).filter(|m| !m.is_empty());
+    let existing = accounts.list_accounts(user_id).await.ok()?;
+    if let Some(found) = existing.iter().find(|a| {
+        let inst_match = a
+            .institution_name
+            .as_deref()
+            .is_some_and(|x| x.eq_ignore_ascii_case(institution));
+        let mask_match = match (a.account_mask.as_deref(), clean_mask) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => true,
+            _ => false,
+        };
+        inst_match && mask_match
+    }) {
+        return Some(found.id);
+    }
+
+    let name = format_plaid_account_label(institution, "", clean_mask);
+    let created = Account {
+        id: AccountId::generate(),
+        user_id,
+        name,
+        account_type,
+        plaid_account_id: None,
+        plaid_item_id: None,
+        institution_name: Some(institution.to_owned()),
+        account_mask: clean_mask.map(str::to_owned),
+    };
+    accounts.save_account(&created, None).await.ok()?;
+    Some(created.id)
 }
 
 #[cfg(feature = "server")]
@@ -855,5 +1017,23 @@ mod tests {
             ),
             "Morgan Stanley ••••3329"
         );
+    }
+
+    #[test]
+    fn derive_plaid_ticker_handles_standard_and_401k_cit_holdings() {
+        let std = derive_plaid_ticker(Some("VOO"), Some("Vanguard S&P 500 ETF"), "sec_1");
+        assert!(std.is_some());
+        if let Some((t, synthetic)) = std {
+            assert_eq!(t.as_str(), "VOO");
+            assert!(!synthetic);
+        }
+
+        // Workplace 401(k) CIT with ticker_symbol: None
+        let cit = derive_plaid_ticker(None, Some("S&P 500 Index Trust"), "sec_cit_99");
+        assert!(cit.is_some());
+        if let Some((t, synthetic)) = cit {
+            assert_eq!(t.as_str(), "SPINDEXTRU");
+            assert!(synthetic);
+        }
     }
 }
