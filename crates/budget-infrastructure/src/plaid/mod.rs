@@ -25,7 +25,11 @@ mod mock_client;
 mod sync_engine;
 mod wire;
 
-pub use http_client::{HttpPlaidApi, PlaidCredentials, PlaidEnvironment};
+pub use http_client::{
+    HttpPlaidApi, PlaidAccountBalances, PlaidAccountsBalanceResponse, PlaidCredentials,
+    PlaidEnvironment, PlaidHoldingAccount, PlaidInvestmentsHoldingsResponse, PlaidWireHolding,
+    PlaidWireSecurity,
+};
 pub use sync_engine::SeaOrmPlaidSyncEngine;
 
 // STAGE-1 local-testing mock (OFF by default; selected only by PLAID_MODE=mock at
