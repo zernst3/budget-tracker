@@ -419,6 +419,8 @@ pub async fn noop_dev_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
 }
 
+type CachedQuoteEntry = (Option<budget_domain::portfolio::PriceQuote>, DateTime<Utc>);
+
 /// Caching + live-WebSocket-overlaid wrapper around any [`MarketDataProvider`].
 ///
 /// Prevents live WebSocket ticks (every ~3s) or repeated page refreshes from
@@ -431,7 +433,7 @@ pub async fn noop_dev_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
 pub struct CachedMarketDataProvider {
     inner: Arc<dyn budget_domain::portfolio::MarketDataProvider>,
     hub: Arc<FinnhubLiveHub>,
-    cache: RwLock<HashMap<String, (budget_domain::portfolio::PriceQuote, DateTime<Utc>)>>,
+    cache: RwLock<HashMap<String, CachedQuoteEntry>>,
     /// Pace upstream REST quote calls (max 3 concurrent + short spacing) so
     /// multi-tab loads or 25-holding portfolios never trip Finnhub's burst 429.
     fetch_gate: tokio::sync::Semaphore,
@@ -513,10 +515,15 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
             .cloned();
 
         // Serve from cache + live WS tick if within TTL (0 REST calls!).
-        if let Some((quote, fetched_at)) = &cached_entry
+        // Also caches `None` (e.g. workplace 401(k) CITs) so 1-second live ticks
+        // never re-query Finnhub REST for unknown tickers.
+        if let Some((maybe_quote, fetched_at)) = &cached_entry
             && (now - *fetched_at).num_seconds() < self.ttl_secs
         {
-            return Ok(Some(self.overlay_ws_tick(sym, quote.clone())));
+            return Ok(maybe_quote
+                .clone()
+                .map(|q| self.overlay_ws_tick(sym, q))
+                .or_else(|| self.ws_only_quote(sym)));
         }
 
         // Acquire a paced concurrency slot and re-check the cache (coalesces
@@ -529,10 +536,13 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(sym)
             .cloned();
-        if let Some((quote, fetched_at)) = &cached_after
+        if let Some((maybe_quote, fetched_at)) = &cached_after
             && (now_after - *fetched_at).num_seconds() < self.ttl_secs
         {
-            return Ok(Some(self.overlay_ws_tick(sym, quote.clone())));
+            return Ok(maybe_quote
+                .clone()
+                .map(|q| self.overlay_ws_tick(sym, q))
+                .or_else(|| self.ws_only_quote(sym)));
         }
 
         // Gentle 60ms spacing keeps peak burst well under Finnhub's per-second cap.
@@ -548,15 +558,26 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
                         .cache
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.insert(sym.to_owned(), (fresh.clone(), Utc::now()));
+                    guard.insert(sym.to_owned(), (Some(fresh.clone()), Utc::now()));
                 }
                 Ok(Some(self.overlay_ws_tick(sym, fresh)))
             }
-            Ok(None) => Ok(cached_after
-                .map(|(q, _)| self.overlay_ws_tick(sym, q))
-                .or_else(|| self.ws_only_quote(sym))),
+            Ok(None) => {
+                if let Some((Some(stale), _)) = cached_after {
+                    Ok(Some(self.overlay_ws_tick(sym, stale)))
+                } else {
+                    {
+                        let mut guard = self
+                            .cache
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.insert(sym.to_owned(), (None, Utc::now()));
+                    }
+                    Ok(self.ws_only_quote(sym))
+                }
+            }
             Err(e) => {
-                if let Some((stale, _)) = cached_after {
+                if let Some((Some(stale), _)) = cached_after {
                     tracing::warn!(
                         ticker = sym,
                         "serving cached quote after upstream error: {e}"

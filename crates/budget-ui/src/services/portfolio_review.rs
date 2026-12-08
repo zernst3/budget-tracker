@@ -1733,20 +1733,35 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     let ticker_strs: Vec<String> = tickers.iter().map(|t| t.as_str().to_owned()).collect();
     state.live_quotes.ensure_subscribed(&ticker_strs);
 
-    let (snapshot_res, ()) = tokio::join!(
-        budget_app_services::assemble_snapshot_with_drip(
-            user.id(),
-            positions,
-            balances,
-            state.market.as_ref(),
-            state.drip.as_ref(),
-            now,
-        ),
-        // Backfill trailing-12-month dividends (24h cached per ticker) concurrently
-        // with quote assembly so Div. / Share & Current Yield populate immediately.
-        state.drip.ensure_trailing_12m_dividends(&tickers, now),
-    );
-    let mut snapshot = snapshot_res.map_err(|e| internal_error(e.to_string()))?;
+    // Backfill trailing-12-month dividends (24h cached per ticker) in the
+    // background so 1-second live quote ticks never block on external
+    // Tiingo/Yahoo HTTP calls (`SPIRIT-OPTIMIZE-1`).
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BACKFILL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        if BACKFILL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let drip = std::sync::Arc::clone(&state.drip);
+            let bg_tickers = tickers.clone();
+            tokio::spawn(async move {
+                drip.ensure_trailing_12m_dividends(&bg_tickers, now).await;
+                BACKFILL_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        }
+    }
+
+    let mut snapshot = budget_app_services::assemble_snapshot_with_drip(
+        user.id(),
+        positions,
+        balances,
+        state.market.as_ref(),
+        state.drip.as_ref(),
+        now,
+    )
+    .await
+    .map_err(|e| internal_error(e.to_string()))?;
 
     // Overlay any fresher live Finnhub WebSocket trade ticks onto resolved quotes
     // and apply generalized CSV fallback + S&P 500 (`SPY`) proxy estimation for
