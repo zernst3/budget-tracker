@@ -74,7 +74,7 @@ enum PortfolioTableView {
 pub fn PortfolioReviewView() -> Element {
     let positions = use_resource(move || async move { list_positions().await });
     let balances = use_resource(move || async move { list_cash_balances().await });
-    let mut snapshot = use_resource(move || async move { portfolio_snapshot().await });
+    let snapshot = use_resource(move || async move { portfolio_snapshot().await });
     let models = use_resource(move || async move { list_models().await });
     let payroll_settings =
         use_resource(move || async move { get_payroll_contribution_settings().await });
@@ -87,6 +87,8 @@ pub fn PortfolioReviewView() -> Element {
     let mut live_stream_active = use_signal(|| false);
     let mut live_paused = use_signal(|| false);
     let mut cached_snapshot = use_signal(|| None::<PortfolioSnapshotDto>);
+    #[allow(unused_mut)]
+    let mut live_refresh_in_flight = use_signal(|| false);
     let mut reauth_notice = use_signal(|| None::<String>);
 
     // Keep the most recent resolved snapshot in state so 1-second live refreshes
@@ -99,7 +101,12 @@ pub fn PortfolioReviewView() -> Element {
 
     // Continuous live quote updates via authenticated SSE (`/api/quotes/stream`,
     // backed by the server-side Finnhub WebSocket) with a 60s fallback refresh
-    // when markets are closed. Respects the user's Pause Live toggle.
+    // when markets are closed.
+    //
+    // Uses `.peek()` (never `.read()`) so `use_future` never re-subscribes or
+    // opens duplicate `EventSource` connections, and uses a non-cancelling
+    // `spawn` guarded by `live_refresh_in_flight` so incoming 1-second ticks
+    // never abort an in-flight cold-cache `portfolio_snapshot()` call.
     #[cfg(target_arch = "wasm32")]
     use_future(move || async move {
         let mut ev = dioxus::document::eval(
@@ -124,8 +131,19 @@ pub fn PortfolioReviewView() -> Element {
                 "status:live" => live_stream_active.set(true),
                 "status:polling" => live_stream_active.set(false),
                 "tick" | "poll" => {
-                    if !*live_paused.read() {
-                        snapshot.restart();
+                    if !*live_paused.peek()
+                        && cached_snapshot.peek().is_some()
+                        && !*live_refresh_in_flight.peek()
+                    {
+                        live_refresh_in_flight.set(true);
+                        spawn(async move {
+                            if let Ok(fresh) = portfolio_snapshot().await
+                                && !*live_paused.peek()
+                            {
+                                cached_snapshot.set(Some(fresh));
+                            }
+                            live_refresh_in_flight.set(false);
+                        });
                     }
                 }
                 _ => {}
@@ -216,10 +234,18 @@ pub fn PortfolioReviewView() -> Element {
                         r#type: "button",
                         class: if *live_paused.read() { "btn btn--primary" } else { "btn btn--ghost" },
                         onclick: move |_| {
-                            let next_paused = !*live_paused.read();
+                            let next_paused = !*live_paused.peek();
                             live_paused.set(next_paused);
-                            if !next_paused {
-                                snapshot.restart();
+                            if !next_paused && !*live_refresh_in_flight.peek() {
+                                live_refresh_in_flight.set(true);
+                                spawn(async move {
+                                    if let Ok(fresh) = portfolio_snapshot().await
+                                        && !*live_paused.peek()
+                                    {
+                                        cached_snapshot.set(Some(fresh));
+                                    }
+                                    live_refresh_in_flight.set(false);
+                                });
                             }
                         },
                         if *live_paused.read() { "Resume Live" } else { "Pause Live" }
@@ -229,8 +255,16 @@ pub fn PortfolioReviewView() -> Element {
                         class: "btn btn--ghost",
                         title: "Refresh live quotes immediately",
                         onclick: move |_| {
-                            snapshot.restart();
                             connections.restart();
+                            if !*live_refresh_in_flight.peek() {
+                                live_refresh_in_flight.set(true);
+                                spawn(async move {
+                                    if let Ok(fresh) = portfolio_snapshot().await {
+                                        cached_snapshot.set(Some(fresh));
+                                    }
+                                    live_refresh_in_flight.set(false);
+                                });
+                            }
                         },
                         "Refresh Prices"
                     }
