@@ -471,7 +471,7 @@ pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, 
         r"
         SELECT institution_name, provider, status, last_error, last_synced_at
         FROM external_sync_connections
-        WHERE user_id = $1 AND provider = 'snaptrade'
+        WHERE user_id = $1 AND provider IN ('plaid', 'snaptrade')
         ORDER BY institution_name ASC
         ",
         vec![user.id().value().into()],

@@ -67,7 +67,8 @@ use crate::components::NavBar;
 use crate::services::{
     CsvScanResultDto, EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
     TriageSuggestionDto, delete_ledger_transaction, get_envelope_summary, get_pending_inbox,
-    list_funds, logout, pull, scan_bank_csv_folder, suggest_pending_triage, triage_transaction,
+    list_funds, logout, scan_bank_csv_folder, suggest_pending_triage, sync_plaid_vault_accounts,
+    triage_transaction,
 };
 use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
 use crate::views::ledger::fmt_currency;
@@ -224,21 +225,40 @@ pub fn PendingView() -> Element {
         });
     };
 
-    // The Pull handler: sync, set a status line, then refresh the inbox.
+    // Read-only Key Vault / Secret-Store Plaid sync handler (never creates Link Items).
     let mut pull_status_w = pull_status;
     let on_pull = move |_| {
         spawn(async move {
-            pull_status_w.set(Some(Ok("Pulling…".to_owned())));
-            match pull().await {
+            pull_status_w.set(Some(Ok("Syncing Plaid (read-only vault)…".to_owned())));
+            match sync_plaid_vault_accounts().await {
                 Ok(r) => {
-                    pull_status_w.set(Some(Ok(format!(
-                        "Pulled: {} added, {} modified, {} removed. {} awaiting triage.",
-                        r.added, r.modified, r.removed, r.pending_inbox_size
-                    ))));
+                    let mut summary = format!(
+                        "Plaid synced {} item(s): {} txn(s) imported ({} dup), {} cash balance(s), {} investment acct(s) ({} holding(s)).",
+                        r.items_processed,
+                        r.transactions_imported,
+                        r.transactions_skipped_dup,
+                        r.cash_balances_updated,
+                        r.investment_accounts_synced,
+                        r.positions_upserted,
+                    );
+                    if !r.login_required_institutions.is_empty() {
+                        summary.push_str(&format!(
+                            " Re-auth needed (Update Mode, 0 extra Items): {}.",
+                            r.login_required_institutions.join(", ")
+                        ));
+                    }
+                    if !r.warnings.is_empty() {
+                        summary.push_str(&format!(" Notes: {}", r.warnings.join("; ")));
+                    }
+                    if r.login_required_institutions.is_empty() {
+                        pull_status_w.set(Some(Ok(summary)));
+                    } else {
+                        pull_status_w.set(Some(Err(summary)));
+                    }
                     refresh.set(refresh() + 1);
                 }
                 Err(e) => {
-                    pull_status_w.set(Some(Err(format!("Pull failed: {e}"))));
+                    pull_status_w.set(Some(Err(format!("Plaid sync unavailable: {e}"))));
                 }
             }
         });
@@ -483,8 +503,9 @@ pub fn PendingView() -> Element {
                     button {
                         r#type: "button",
                         class: "btn--ghost",
+                        title: "Sync bank transactions, cash balances, and holdings from pre-stored Key Vault Plaid tokens",
                         onclick: on_pull,
-                        "Pull from bank (Plaid)"
+                        "Sync Plaid"
                     }
                     {
                         match &*pull_status.read() {

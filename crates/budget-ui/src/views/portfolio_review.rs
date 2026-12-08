@@ -36,6 +36,7 @@ use rust_decimal::Decimal;
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::logout;
+use crate::services::plaid_vault_sync::{plaid_vault_sync_status, sync_plaid_vault_accounts};
 use crate::services::portfolio_assistant::{
     PortfolioActionDto, PortfolioAssistantProposalDto, confirm_portfolio_action,
     propose_portfolio_action,
@@ -72,13 +73,15 @@ enum PortfolioTableView {
 #[component]
 #[must_use]
 pub fn PortfolioReviewView() -> Element {
-    let positions = use_resource(move || async move { list_positions().await });
-    let balances = use_resource(move || async move { list_cash_balances().await });
+    let mut positions = use_resource(move || async move { list_positions().await });
+    let mut balances = use_resource(move || async move { list_cash_balances().await });
     let snapshot = use_resource(move || async move { portfolio_snapshot().await });
     let models = use_resource(move || async move { list_models().await });
     let payroll_settings =
         use_resource(move || async move { get_payroll_contribution_settings().await });
     let mut connections = use_resource(move || async move { get_brokerage_connections().await });
+    let plaid_status = use_resource(move || async move { plaid_vault_sync_status().await });
+    let mut plaid_syncing = use_signal(|| false);
 
     let mut active_view = use_signal(|| PortfolioTableView::Aggregate);
     let mut show_import = use_signal(|| false);
@@ -267,6 +270,50 @@ pub fn PortfolioReviewView() -> Element {
                             }
                         },
                         "Refresh Prices"
+                    }
+                    if matches!(&*plaid_status.read(), Some(Ok(s)) if s.configured) {
+                        button {
+                            r#type: "button",
+                            class: "btn btn--ghost",
+                            disabled: *plaid_syncing.read(),
+                            title: "Sync brokerage holdings & cash balances from pre-stored Key Vault Plaid tokens",
+                            onclick: move |_| {
+                                if *plaid_syncing.peek() {
+                                    return;
+                                }
+                                plaid_syncing.set(true);
+                                spawn(async move {
+                                    match sync_plaid_vault_accounts().await {
+                                        Ok(r) => {
+                                            positions.restart();
+                                            balances.restart();
+                                            connections.restart();
+                                            if let Ok(fresh) = portfolio_snapshot().await {
+                                                cached_snapshot.set(Some(fresh));
+                                            }
+                                            if !r.login_required_institutions.is_empty() {
+                                                reauth_notice.set(Some(format!(
+                                                    "Re-auth needed (Update Mode, 0 extra Items): {}. See docs/PLAID_TOKEN_RUNBOOK.md.",
+                                                    r.login_required_institutions.join(", ")
+                                                )));
+                                            } else {
+                                                reauth_notice.set(Some(format!(
+                                                    "Plaid synced {} item(s): {} holding(s), {} cash balance(s).",
+                                                    r.items_processed,
+                                                    r.positions_upserted,
+                                                    r.cash_balances_updated
+                                                )));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            reauth_notice.set(Some(format!("Plaid sync error: {e}")));
+                                        }
+                                    }
+                                    plaid_syncing.set(false);
+                                });
+                            },
+                            if *plaid_syncing.read() { "Syncing Plaid…" } else { "Sync Plaid" }
+                        }
                     }
                     button {
                         r#type: "button",

@@ -26,6 +26,7 @@ pub mod ledger;
 pub mod ledger_edit;
 pub mod month_view;
 pub mod passkey;
+pub mod plaid_vault_sync;
 pub mod portfolio_assistant;
 pub mod portfolio_csv;
 pub mod portfolio_intake;
@@ -68,6 +69,10 @@ pub use month_view::ensure_month;
 pub use passkey::{
     finish_passkey_authentication, finish_passkey_registration, start_passkey_authentication,
     start_passkey_registration,
+};
+pub use plaid_vault_sync::{
+    PlaidVaultStatusDto, PlaidVaultSyncResultDto, plaid_vault_sync_status,
+    sync_plaid_vault_accounts,
 };
 pub use portfolio_assistant::{
     PortfolioActionDto, PortfolioAssistantConfirmDto, PortfolioAssistantProposalDto,
