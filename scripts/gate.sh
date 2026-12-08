@@ -4,6 +4,7 @@
 set -euo pipefail
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 OFFLINE_FLAG=""
 if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
   OFFLINE_FLAG="--offline"

@@ -112,7 +112,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Dev profile: prioritize compile speed.
+# Dev profile: keep stack traces readable while avoiding multi-GB DWARF +
+# incremental cache bloat across 600+ third-party crates.
 [profile.dev]
-debug = "limited"
-incremental = true
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
