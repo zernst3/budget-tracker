@@ -40,6 +40,10 @@ pub struct LiveTick {
 pub struct FinnhubLiveHub {
     latest: RwLock<HashMap<String, LiveTick>>,
     subscribed: RwLock<BTreeSet<String>>,
+    /// Base prices recorded from initial REST fetches for the opt-in
+    /// `SIMULATE_LIVE_QUOTES=1` dev simulator (never populated in production).
+    sim_bases: RwLock<HashMap<String, Money>>,
+    sim_enabled: bool,
     sub_tx: mpsc::UnboundedSender<String>,
     tick_tx: broadcast::Sender<String>,
     enabled: bool,
@@ -55,6 +59,8 @@ impl FinnhubLiveHub {
         Arc::new(Self {
             latest: RwLock::new(HashMap::new()),
             subscribed: RwLock::new(BTreeSet::new()),
+            sim_bases: RwLock::new(HashMap::new()),
+            sim_enabled: false,
             sub_tx,
             tick_tx,
             enabled: false,
@@ -62,8 +68,14 @@ impl FinnhubLiveHub {
     }
 
     /// Spawn the background Finnhub WebSocket client and return the shared hub.
+    ///
+    /// When `SIMULATE_LIVE_QUOTES=1` is set in the environment (local dev only),
+    /// also spawns a 1-second synthetic tick loop around each symbol's real
+    /// cached closing price so off-hours testing exercises the exact same
+    /// `FinnhubLiveHub` → SSE → WASM → `CachedMarketDataProvider` pipeline.
     #[must_use]
     pub fn spawn(api_key: String) -> Arc<Self> {
+        let sim_enabled = std::env::var("SIMULATE_LIVE_QUOTES").ok().as_deref() == Some("1");
         let (sub_tx, sub_rx) = mpsc::unbounded_channel();
         let (tick_tx, _tick_rx) = broadcast::channel(128);
         let mut initial = BTreeSet::new();
@@ -72,6 +84,8 @@ impl FinnhubLiveHub {
         let hub = Arc::new(Self {
             latest: RwLock::new(HashMap::new()),
             subscribed: RwLock::new(initial),
+            sim_bases: RwLock::new(HashMap::new()),
+            sim_enabled,
             sub_tx,
             tick_tx,
             enabled: true,
@@ -82,7 +96,78 @@ impl FinnhubLiveHub {
             run_finnhub_ws_loop(bg, api_key, sub_rx).await;
         });
 
+        if sim_enabled {
+            tracing::warn!(
+                "SIMULATE_LIVE_QUOTES=1 active: emitting synthetic 1-second ticks for local verification"
+            );
+            let sim_hub = Arc::clone(&hub);
+            tokio::spawn(async move {
+                run_simulated_tick_loop(sim_hub).await;
+            });
+        }
+
         hub
+    }
+
+    /// Record a symbol's real REST price as the anchor for `SIMULATE_LIVE_QUOTES=1`.
+    /// No-op when the dev simulator is not enabled.
+    pub fn record_base_price(&self, ticker: &str, price: Money) {
+        if !self.sim_enabled || !price.is_positive() {
+            return;
+        }
+        let mut guard = self
+            .sim_bases
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entry(ticker.to_owned()).or_insert(price);
+    }
+
+    /// Emit one synthetic tick across all recorded base prices (used by the
+    /// `SIMULATE_LIVE_QUOTES=1` dev loop and unit tests).
+    fn emit_simulated_tick(&self, step: u64) -> bool {
+        use rust_decimal::Decimal;
+
+        let bases: Vec<(String, Money)> = self
+            .sim_bases
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        if bases.is_empty() {
+            return false;
+        }
+
+        let now = Utc::now();
+        {
+            let mut latest = self
+                .latest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (sym, base) in bases {
+                // Deterministic per-symbol, per-second jitter in [-25, +25] bps (±0.25%)
+                // using exact Decimal arithmetic (`BUDGET-MONEY-1`).
+                let mut h = step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for b in sym.as_bytes() {
+                    h = h.wrapping_mul(31).wrapping_add(u64::from(*b));
+                }
+                #[allow(clippy::cast_possible_wrap)]
+                let bps = ((h % 51) as i64) - 25;
+                let factor = Decimal::ONE + Decimal::new(bps, 4);
+                let nudged = Money::from_decimal(base.as_decimal() * factor).round_to_cents();
+                if nudged.is_positive() {
+                    latest.insert(
+                        sym,
+                        LiveTick {
+                            price: nudged,
+                            as_of: now,
+                        },
+                    );
+                }
+            }
+        }
+        let _ = self.tick_tx.send("tick".to_owned());
+        true
     }
 
     /// Whether the live WebSocket stream is active.
@@ -262,6 +347,18 @@ async fn run_finnhub_ws_loop(
     }
 }
 
+async fn run_simulated_tick_loop(hub: Arc<FinnhubLiveHub>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut step = 1u64;
+    loop {
+        interval.tick().await;
+        if hub.emit_simulated_tick(step) {
+            step = step.wrapping_add(1);
+        }
+    }
+}
+
 /// Authenticated Server-Sent Events endpoint (`GET /api/quotes/stream`) that
 /// pushes throttled live-quote notifications to `/portfolio` (`BUDGET-AUTH-GATE-1`).
 pub async fn sse_quotes_handler(
@@ -285,28 +382,34 @@ fn async_stream_ticks(
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
     let rx = hub.subscribe_ticks();
     let is_live = hub.is_enabled();
-    futures::stream::unfold((rx, false), move |(mut rx, sent_hello)| async move {
-        if !sent_hello {
-            let status = if is_live { "live" } else { "polling" };
-            let ev = Event::default().event("status").data(status);
-            return Some((Ok(ev), (rx, true)));
-        }
-        match rx.recv().await {
-            Ok(_) => {
-                // Coalesce bursty trade ticks to at most 1 browser update per second
-                // (zero Finnhub REST calls — served from CachedMarketDataProvider + WS).
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                while rx.try_recv().is_ok() {}
-                let ev = Event::default().event("tick").data("updated");
-                Some((Ok(ev), (rx, true)))
+    let min_gap = Duration::from_secs(1);
+    futures::stream::unfold(
+        (rx, false, Option::<tokio::time::Instant>::None),
+        move |(mut rx, sent_hello, last_sent)| async move {
+            if !sent_hello {
+                let status = if is_live { "live" } else { "polling" };
+                let ev = Event::default().event("status").data(status);
+                return Some((Ok(ev), (rx, true, last_sent)));
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let ev = Event::default().event("tick").data("updated");
-                Some((Ok(ev), (rx, true)))
+            match rx.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Coalesce bursty trade ticks to at most 1 browser update per second
+                    // while preserving a true 1.0s cadence (zero Finnhub REST calls —
+                    // served from CachedMarketDataProvider + WS).
+                    if let Some(prev) = last_sent {
+                        let elapsed = prev.elapsed();
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                    }
+                    while rx.try_recv().is_ok() {}
+                    let ev = Event::default().event("tick").data("updated");
+                    Some((Ok(ev), (rx, true, Some(tokio::time::Instant::now()))))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
             }
-            Err(broadcast::error::RecvError::Closed) => None,
-        }
-    })
+        },
+    )
 }
 
 /// Quiet handler for Dioxus's debug hot-reload WebSocket (`/_dioxus`) when
@@ -439,6 +542,7 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
         // to stale cache OR live WebSocket tick rather than zeroing out holdings.
         match self.inner.quote(ticker).await {
             Ok(Some(fresh)) => {
+                self.hub.record_base_price(sym, fresh.price);
                 {
                     let mut guard = self
                         .cache
@@ -466,5 +570,50 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::Decimal;
+
+    fn sim_hub_for_test() -> Arc<FinnhubLiveHub> {
+        let (sub_tx, _sub_rx) = mpsc::unbounded_channel();
+        let (tick_tx, _tick_rx) = broadcast::channel(16);
+        Arc::new(FinnhubLiveHub {
+            latest: RwLock::new(HashMap::new()),
+            subscribed: RwLock::new(BTreeSet::new()),
+            sim_bases: RwLock::new(HashMap::new()),
+            sim_enabled: true,
+            sub_tx,
+            tick_tx,
+            enabled: true,
+        })
+    }
+
+    #[test]
+    fn simulated_tick_nudges_recorded_price_and_broadcasts() {
+        let hub = sim_hub_for_test();
+        let mut rx = hub.subscribe_ticks();
+        let base = Money::from_decimal(Decimal::new(50000, 2)); // $500.00
+        hub.record_base_price("SPY", base);
+
+        assert!(hub.emit_simulated_tick(1));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("tick"));
+
+        let tick1 = hub.latest_tick("SPY");
+        assert!(tick1.is_some());
+        if let Some(t1) = tick1 {
+            assert!(t1.price.is_positive());
+            // Within ±0.25% of $500.00 ($498.75..=$501.25)
+            assert!(t1.price.as_decimal() >= Decimal::new(49875, 2));
+            assert!(t1.price.as_decimal() <= Decimal::new(50125, 2));
+        }
+
+        // Disabled hub ignores record_base_price.
+        let off = FinnhubLiveHub::disabled();
+        off.record_base_price("SPY", base);
+        assert!(!off.emit_simulated_tick(1));
     }
 }
