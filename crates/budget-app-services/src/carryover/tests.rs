@@ -30,6 +30,8 @@ fn row(amount: i64, status: TransactionStatus, date: NaiveDate) -> Transaction {
         is_rollover: false,
         is_fund_draw: false,
         is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

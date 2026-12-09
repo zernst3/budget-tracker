@@ -53,6 +53,7 @@ use crate::services::portfolio_review::{
 use crate::services::{get_data_source_modes, logout};
 use crate::views::PortfolioIntakePanel;
 use crate::views::data_source_toggle::{DataSourceSurface, DataSourceToggle};
+use crate::views::held_money::HeldMoney;
 
 /// Which view is currently displayed in the single unified `/portfolio` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +439,9 @@ pub fn PortfolioReviewView() -> Element {
                     }
                 }
             }
+
+            // Money held for others / owed back (§2.11); nothing while there is none.
+            HeldMoney {}
 
             if import_visible {
                 section { class: "portfolio-card portfolio-upload",

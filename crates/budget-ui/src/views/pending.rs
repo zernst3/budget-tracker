@@ -67,7 +67,7 @@ use crate::components::NavBar;
 use crate::services::{
     CsvScanResultDto, EnvelopeCategoryDto, FundDto, OpenPendingChargeDto, PendingRowDto,
     TreatmentDto, TriageRequestDto, TriageSuggestionDto, delete_ledger_transaction,
-    get_data_source_modes, get_envelope_summary, get_pending_inbox, list_funds,
+    get_data_source_modes, get_envelope_summary, get_pending_inbox, list_funds, list_held_balances,
     list_open_pending_charges, logout, scan_bank_csv_folder, suggest_pending_triage,
     sync_plaid_vault_accounts, triage_transaction,
 };
@@ -76,6 +76,7 @@ use crate::views::data_source_toggle::{DataSourceSurface, DataSourceToggle};
 use crate::views::ledger::fmt_currency;
 use crate::views::paste_pending_dialog::{PastePendingDialog, format_paste_pending_summary};
 use crate::views::pre_plaid_pending::PrePlaidPending;
+use crate::views::split_hold::SplitHoldPanel;
 
 // ---------------------------------------------------------------------------
 // Per-row draft state
@@ -222,6 +223,11 @@ pub fn PendingView() -> Element {
         async move { get_pending_inbox().await }
     });
     let funds = use_resource(move || async move { list_funds().await });
+    // Held-money names already in use (§2.11), suggested when holding a row.
+    let held = use_resource(move || {
+        let _ = refresh();
+        async move { list_held_balances().await }
+    });
     // Open pending charges a closed row may settle (empty in Ledger Plaid mode).
     let open_charges = use_resource(move || {
         let _ = refresh();
@@ -494,6 +500,10 @@ pub fn PendingView() -> Element {
         Some(Ok(o)) => o.clone(),
         _ => vec![],
     };
+    let held_labels: Vec<String> = match &*held.read() {
+        Some(Ok(h)) => h.iter().map(|b| b.label.clone()).collect(),
+        _ => vec![],
+    };
     let current_modes = match &*modes.read() {
         Some(Ok(m)) => Some(*m),
         _ => None,
@@ -635,6 +645,7 @@ pub fn PendingView() -> Element {
                                             funds: fund_opts.clone(),
                                             open_charges: open_opts.clone(),
                                             suggested_claims: suggested_claims.clone(),
+                                            held_labels: held_labels.clone(),
                                             csv_mode,
                                             drafts,
                                             refresh,
@@ -665,6 +676,8 @@ fn PendingRowCard(
     /// user has not touched have no draft yet, so their suggestion still claims
     /// the charge and must be hidden from every other row's picker.
     suggested_claims: HashMap<String, String>,
+    /// Held-money names already in use, suggested by "Split or hold" (§2.11).
+    held_labels: Vec<String>,
     /// `true` in CSV / Local mode: show the pending-charge picker and Delete.
     csv_mode: bool,
     /// The shared draft map (keyed by transaction id).
@@ -674,6 +687,9 @@ fn PendingRowCard(
     refresh: Signal<u32>,
 ) -> Element {
     let txn_id = row.id.clone();
+    // "Split or hold" (§2.11) is offered on posted rows; parts open it to Undo.
+    let mut show_split_hold = use_signal(|| false);
+    let can_split_or_hold = !row.is_pending;
 
     // Pull this row's current draft (default if not yet touched). SPEC §4.11 D10 /
     // §4.12: when Plaid's category suggests a transfer or income AND the user has not
@@ -874,6 +890,9 @@ fn PendingRowCard(
                 if row.is_pending {
                     span { class: "badge--pending", "Pending" }
                 }
+                if row.is_split_part {
+                    span { class: "badge--account", "Split part" }
+                }
                 if let Some(acct) = &row.account_label {
                     span { class: "badge--account", "{acct}" }
                 } else {
@@ -1027,13 +1046,22 @@ fn PendingRowCard(
                     onclick: on_submit,
                     if draft.submitting { "Triaging…" } else { "Triage" }
                 }
-                if csv_mode {
+                if csv_mode && !row.is_split_part {
                     button {
                         r#type: "button",
                         class: "btn--ghost",
                         disabled: draft.submitting,
                         onclick: on_delete,
                         "Delete"
+                    }
+                }
+                if can_split_or_hold {
+                    button {
+                        r#type: "button",
+                        class: "btn--ghost",
+                        aria_expanded: "{show_split_hold}",
+                        onclick: move |_| show_split_hold.set(!show_split_hold()),
+                        if row.is_split_part { "Hold or undo split…" } else { "Split or hold…" }
                     }
                 }
 
@@ -1078,6 +1106,20 @@ fn PendingRowCard(
                                 "Auto-matched — the pending charge is removed when you Triage. Pick “none” if this is a new charge." }
                         }
                     }
+                }
+            }
+
+            // -- Split or hold (§2.11) --
+            if can_split_or_hold && show_split_hold() {
+                SplitHoldPanel {
+                    row_id: txn_id.clone(),
+                    amount: row.amount,
+                    is_split_part: row.is_split_part,
+                    held_labels,
+                    on_done: move |()| {
+                        show_split_hold.set(false);
+                        refresh_w.set(refresh_w() + 1);
+                    },
                 }
             }
 
@@ -1595,6 +1637,7 @@ mod tests {
             suggested_income: false,
             is_pending: false,
             suggested_pending_match_id: None,
+            is_split_part: false,
         };
         let draft = default_draft_for_row(&row, &[]);
         let (cat, treatment, _) = validate_draft(&draft).expect("pre-selected transfer validates");
@@ -1672,6 +1715,7 @@ mod tests {
             suggested_income: false,
             is_pending: false,
             suggested_pending_match_id: suggested.map(str::to_owned),
+            is_split_part: false,
         }
     }
 

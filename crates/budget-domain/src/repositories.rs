@@ -293,6 +293,23 @@ pub trait TransactionRepository: Send + Sync {
         ))
     }
 
+    /// Every held-money row for a user (`held_label IS NOT NULL`, migration m0018,
+    /// `docs/PLAID_SYNC_DESIGN.md` §2.11), ordered by date ascending. Grouped by
+    /// label, their sums are the balances still held.
+    ///
+    /// The default implementation fails loudly, like
+    /// [`Self::list_open_pending_charges`].
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure (or, for the default
+    /// implementation, always).
+    async fn list_held(&self, user_id: UserId) -> Result<Vec<Transaction>, RepositoryError> {
+        let _ = user_id;
+        Err(RepositoryError::Database(
+            "list_held is not supported by this repository".to_owned(),
+        ))
+    }
+
     /// All transactions assigned to a category within a month — the input to the
     /// fixed-category spent predicate (`BUDGET-NO-DOUBLE-CHARGE-1`).
     ///

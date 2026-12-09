@@ -133,6 +133,13 @@ pub struct LedgerTransactionDto {
     /// via `counts_in_month_expense_remaining`. This flag drives the ledger's
     /// "Transfer" presentation badge so the row reads as tracked-but-not-counted.
     pub is_transfer: bool,
+    /// Held money (`docs/PLAID_SYNC_DESIGN.md` §2.11): the balance's name. Shown
+    /// as "Held"; always also a transfer.
+    #[serde(default)]
+    pub held_label: Option<String>,
+    /// `true` for a split payment's bank row or one of its parts (§2.11).
+    #[serde(default)]
+    pub is_split: bool,
 }
 
 /// The envelope-summary header for one month (`SPEC §7`).
@@ -469,6 +476,9 @@ fn build_days_core(
     let mut by_day: BTreeMap<chrono::NaiveDate, Vec<LedgerTransactionDto>> = BTreeMap::new();
     let mut day_total: BTreeMap<chrono::NaiveDate, Money> = BTreeMap::new();
 
+    // Split payments (§2.11): the bank rows that have parts in this month.
+    let split_parents: std::collections::HashSet<budget_domain::ids::TransactionId> =
+        txns.iter().filter_map(|t| t.split_parent_id).collect();
     for t in txns {
         let is_income = t.is_income();
         let counts =
@@ -495,6 +505,8 @@ fn build_days_core(
             is_income,
             counts_in_budget: row_counts_in_budget,
             is_transfer: t.is_transfer,
+            held_label: t.held_label.clone(),
+            is_split: t.is_split_part() || split_parents.contains(&t.id),
         };
 
         let is_open_pending = separate_pending
@@ -985,6 +997,8 @@ mod tests {
             is_rollover: false,
             is_fund_draw: false,
             is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,

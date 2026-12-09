@@ -190,6 +190,20 @@ A paired Plaid transaction **takes over the row** (same id, Plaid's raw facts, t
 
 **Gap.** A charge in neither the last CSV nor Paste Pending, dated by Plaid before the cutover, is skipped by the guard and imported by nobody. The switch runbook (`docs/PLAID_SWITCH_RUNBOOK.md`) closes it by procedure: import the CSV and paste pending charges on the switch day itself.
 
+### 2.11 Split payments and held money
+
+One bank row is sometimes several things at once. A sublet's first payment of $3,308.71 is $678.71 of December rent (income) plus a $2,630.00 refundable security deposit, which is not the user's money. Two general tools cover it; neither is specific to rent.
+
+**Split** (`TriageService::split`). A posted inbox row is divided into 2 to 10 parts, each going the row's direction, summing to it to the cent. Each part is a manual, settled row in the same month, on the same date and account, with `split_parent_id` naming the bank row; it lands in the inbox and is triaged on its own. The bank row becomes a transfer (`is_transfer = true`), so it stays in the ledger for cash flow and every budget sum already excludes it (`BUDGET-TRANSFER-EXCLUDE-1`); only the parts count. No new exclusion is added to the math, so no SQL mirror can miss it. A split needs no carryover correction: the parts carry the bank row's `created_at`, so the rolled-month check counts them exactly as it counted the row.
+
+**Held money** (`TriageService::hold`). A posted inbox row (or a part) marked as held money becomes a transfer with `held_label` set to a name the user chooses ("Sublet security deposit"). It is never income and never an expense. A name's balance is the sum of its rows: positive is held for someone else, negative is owed back to the user. Returning the deposit is held under the same name, which brings the balance to zero. `/portfolio` lists the balances; Cash and Net Worth include the money because it is in the account.
+
+**Undo** (`TriageService::undo_split_or_hold`). On a held row it undoes only the hold (a held part stays a part). On any other split row (the bank row or a part) it undoes the whole split: the parts are deleted, whatever they were triaged as, and the bank row returns to the inbox. A rolled month gets a carryover correction. The ledger refuses to delete a part or a split bank row on its own.
+
+**Sync.** A bank correction keeps both decisions (`keep_user_decisions` copies `split_parent_id` and `held_label`). When Plaid removes a split bank row, the engine deletes its parts first and reports them to the carryover check: the parts, not the excluded bank row, are what counted.
+
+**Income timing.** Income is counted in the month its cash arrives, never ahead of it. A month that ends in the red carries the shortfall into the next month, where later income offsets it.
+
 ---
 
 ## 3. Decisions for sign-off
@@ -211,6 +225,7 @@ A paired Plaid transaction **takes over the row** (same id, Plaid's raw facts, t
   - A `ledger_plaid_since DATE NULL` column on the data-source settings row (m0015), set when the Ledger toggle moves to Plaid.
   - A unique index on `plaid_items (user_id, access_token_ref)` if one is not already present.
 - **No change to `transactions`:** the pending link comes from the Plaid payload at sync time.
+- **m0018** (§2.11): `transactions.split_parent_id UUID NULL REFERENCES transactions(id) ON DELETE CASCADE` and `transactions.held_label TEXT NULL`, with partial indexes. Expand-only; no data seeded.
 - Expand-only (`ARCH-EXPAND-CONTRACT-1`).
 
 ---

@@ -52,6 +52,7 @@ use crate::fund::FundService;
 pub use budget_domain::pending_match;
 
 pub mod pre_plaid;
+pub mod split_hold;
 
 impl From<&PendingTransaction> for pending_match::MatchCandidate {
     fn from(p: &PendingTransaction) -> Self {
@@ -108,6 +109,9 @@ pub struct PendingTransaction {
     /// `true` when this inbox row is an unposted `Pending` bank charge (vs a
     /// closed `Settled` transaction), so the UI can badge it clearly.
     pub is_pending: bool,
+    /// `true` when this row is one part of a split payment
+    /// (`docs/PLAID_SYNC_DESIGN.md` §2.11), so the UI offers "Undo split".
+    pub is_split_part: bool,
 }
 
 impl From<&Transaction> for PendingTransaction {
@@ -134,6 +138,7 @@ impl From<&Transaction> for PendingTransaction {
                 .as_deref()
                 .is_some_and(budget_domain::plaid_category_suggests_income),
             is_pending: t.status == budget_domain::enums::TransactionStatus::Pending,
+            is_split_part: t.is_split_part(),
         }
     }
 }

@@ -57,6 +57,7 @@ mod m0014_position_fallback_price;
 mod m0015_user_data_source_modes;
 mod m0016_transaction_carryover_correction;
 mod m0017_plaid_ledger_cutover;
+mod m0018_transaction_split_and_held;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -85,6 +86,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0015_user_data_source_modes::Migration),
             Box::new(m0016_transaction_carryover_correction::Migration),
             Box::new(m0017_plaid_ledger_cutover::Migration),
+            Box::new(m0018_transaction_split_and_held::Migration),
         ]
     }
 }

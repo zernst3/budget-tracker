@@ -915,6 +915,8 @@ fn matched_placeholder(user_id: UserId, matched: TransactionId) -> Transaction {
         is_rollover: false,
         is_fund_draw: false,
         is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: Some(matched),
         comment: None,
         is_transfer: false,
@@ -1393,6 +1395,8 @@ fn legacy_row(
         is_rollover: false,
         is_fund_draw: false,
         is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: Some("entered before Plaid".to_owned()),
         is_transfer: false,
@@ -1680,4 +1684,184 @@ async fn a_cutover_day_csv_row_with_its_dedup_key_is_taken_over() {
     assert_eq!(rows.len(), 1, "counted once");
     assert_eq!(rows[0].id, csv.id);
     assert_eq!(rows[0].plaid_transaction_id.as_deref(), Some("s-spot"));
+}
+
+// ---------------------------------------------------------------------------
+// Split payments and held money (§2.11): a bank sync keeps both decisions, and
+// a payment Plaid takes back takes its parts with it.
+// ---------------------------------------------------------------------------
+
+/// One synced inflow `id` of $3,308.71, returned as stored.
+fn synced_payment(h: &Harness, id: &str) -> Transaction {
+    let rows = h.txns.rows.lock().unwrap();
+    rows.iter()
+        .find(|t| t.plaid_transaction_id.as_deref() == Some(id))
+        .cloned()
+        .expect("synced")
+}
+
+#[tokio::test]
+async fn a_bank_sync_keeps_a_hold_and_a_split() {
+    let h = harness_with(
+        vec![page(
+            vec![
+                plaid_txn("dep-1", Decimal::new(-263_000, 2), date(2026, 6, 3), false),
+                plaid_txn("pay-1", Decimal::new(-330_871, 2), date(2026, 6, 4), false),
+            ],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    let mut held = synced_payment(&h, "dep-1");
+    let mut split = synced_payment(&h, "pay-1");
+    held.is_transfer = true;
+    held.held_label = Some("Sublet security deposit".to_owned());
+    split.is_transfer = true;
+    let mut part = split.clone();
+    part.id = TransactionId::generate();
+    part.plaid_transaction_id = None;
+    part.is_transfer = false;
+    part.split_parent_id = Some(split.id);
+    {
+        let mut rows = h.txns.rows.lock().unwrap();
+        for row in rows.iter_mut() {
+            if row.id == held.id {
+                *row = held.clone();
+            } else if row.id == split.id {
+                *row = split.clone();
+            }
+        }
+        rows.push(part.clone());
+    }
+
+    // The bank re-sends both rows with a new date.
+    let recorder = Arc::new(RecordingCorrector::default());
+    later_sync(
+        &h,
+        vec![page(
+            vec![],
+            vec![
+                plaid_txn("dep-1", Decimal::new(-263_000, 2), date(2026, 6, 5), false),
+                plaid_txn("pay-1", Decimal::new(-330_871, 2), date(2026, 6, 5), false),
+            ],
+            vec![],
+        )],
+        &recorder,
+    )
+    .sync_item(
+        PlaidItemId::generate(),
+        h.user_id,
+        "tok",
+        date(2026, 6, 1),
+        date(2026, 6, 8),
+    )
+    .await
+    .unwrap();
+
+    let after_held = synced_payment(&h, "dep-1");
+    assert_eq!(after_held.date, date(2026, 6, 5), "the bank's new date");
+    assert_eq!(
+        after_held.held_label.as_deref(),
+        Some("Sublet security deposit")
+    );
+    assert!(after_held.is_transfer);
+    let after_split = synced_payment(&h, "pay-1");
+    assert!(after_split.is_transfer, "the split bank row stays excluded");
+    let rows = h.txns.rows.lock().unwrap();
+    assert!(
+        rows.iter().any(|t| t.split_parent_id == Some(split.id)),
+        "the part still points at its bank row"
+    );
+}
+
+#[tokio::test]
+async fn a_removed_split_payment_takes_its_parts_with_it() {
+    let h = harness_with(
+        vec![page(
+            vec![plaid_txn(
+                "pay-1",
+                Decimal::new(-330_871, 2),
+                date(2026, 6, 4),
+                false,
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    let mut parent = synced_payment(&h, "pay-1");
+    parent.is_transfer = true;
+    let parts: Vec<Transaction> = [67_871_i64, 263_000]
+        .into_iter()
+        .enumerate()
+        .map(|(i, minor)| {
+            let mut p = parent.clone();
+            p.id = TransactionId::generate();
+            p.plaid_transaction_id = Some(format!("part-{i}"));
+            p.source = budget_domain::enums::TransactionSource::Manual;
+            p.is_transfer = false;
+            p.amount = budget_domain::money::Money::from_minor(minor);
+            p.split_parent_id = Some(parent.id);
+            p
+        })
+        .collect();
+    {
+        let mut rows = h.txns.rows.lock().unwrap();
+        rows[0] = parent.clone();
+        rows.extend(parts);
+    }
+
+    let recorder = Arc::new(RecordingCorrector::default());
+    let summary = later_sync(&h, vec![page(vec![], vec![], vec!["pay-1"])], &recorder)
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.removed, 1);
+    assert!(
+        h.txns.rows.lock().unwrap().is_empty(),
+        "the parts go with the payment"
+    );
+    let calls = recorder.calls.lock().unwrap();
+    let deleted: Vec<_> = calls
+        .iter()
+        .flatten()
+        .filter(|(kind, ..)| *kind == "deleted")
+        .map(|(_, id, _)| id.clone())
+        .collect();
+    assert_eq!(
+        deleted,
+        vec![
+            Some("part-0".to_owned()),
+            Some("part-1".to_owned()),
+            Some("pay-1".to_owned())
+        ],
+        "the carryover check sees the parts that counted, then the excluded bank row"
+    );
 }

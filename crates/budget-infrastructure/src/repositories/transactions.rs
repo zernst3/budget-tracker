@@ -176,6 +176,19 @@ impl TransactionRepository for PostgresTransactionRepository {
         Self::map_txns(models)
     }
 
+    async fn list_held(&self, user_id: UserId) -> Result<Vec<Transaction>, RepositoryError> {
+        // Migration m0018 / §2.11: one query, scoped to the user, served by the
+        // partial index ix_transactions_held_label.
+        let models = transactions::Entity::find()
+            .filter(transactions::Column::UserId.eq(user_id.value()))
+            .filter(transactions::Column::HeldLabel.is_not_null())
+            .order_by_asc(transactions::Column::Date)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        Self::map_txns(models)
+    }
+
     async fn list_open_pending_charges(
         &self,
         user_id: UserId,

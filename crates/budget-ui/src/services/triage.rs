@@ -88,6 +88,10 @@ pub struct PendingRowDto {
     /// (`BUDGET-NO-DOUBLE-CHARGE-1`). Always `None` for a row that is itself pending.
     #[serde(default)]
     pub suggested_pending_match_id: Option<String>,
+    /// `true` for one part of a split payment (`docs/PLAID_SYNC_DESIGN.md`
+    /// §2.11): `/pending` offers "Undo split" instead of "Split or hold".
+    #[serde(default)]
+    pub is_split_part: bool,
 }
 
 /// One OPEN charge already in the ledger that a closed inbox row may settle at
@@ -388,6 +392,7 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
             suggested_income: p.suggested_income,
             is_pending: p.is_pending,
             suggested_pending_match_id: suggested_matches.get(&p.id).map(ToString::to_string),
+            is_split_part: p.is_split_part,
         })
         .collect())
 }
@@ -681,6 +686,8 @@ pub async fn import_pasted_pending(
             is_rollover: false,
             is_fund_draw: false,
             is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: clean_comment,
             is_transfer: false,
@@ -1713,6 +1720,8 @@ mod tests {
             is_rollover: false,
             is_fund_draw: false,
             is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             income_kind: None,
             plaid_transaction_id: None,
             matched_transaction_id: None,

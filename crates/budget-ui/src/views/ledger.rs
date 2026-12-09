@@ -55,7 +55,7 @@ use crate::components::NavBar;
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
     MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
-    get_envelope_summary, get_month_ledger, logout, set_transaction_transfer,
+    get_envelope_summary, get_month_ledger, logout, set_transaction_transfer, undo_split_or_hold,
     update_transaction_inline,
 };
 use crate::views::BudgetAssistantPanel;
@@ -101,6 +101,10 @@ struct TxnRow {
     /// `true` for an internal account movement (credit-card payment,
     /// checking-to-savings transfer) — `BUDGET-TRANSFER-EXCLUDE-1`.
     is_transfer: bool,
+    /// Held money (§2.11): never income or an expense.
+    is_held: bool,
+    /// A split payment's bank row or one of its parts (§2.11).
+    is_split: bool,
     /// Lowercase settlement status (`"settled"` / `"expected"` / `"pending"`).
     status: String,
 }
@@ -204,7 +208,13 @@ fn txn_columns(category_options: Vec<String>) -> Vec<ColumnDef<TxnRow>> {
         // custom cell renderer. For now, the text label + `txn-row--transfer` row
         // class (applied via DayDetail wrapper) conveys the distinction.
         ColumnDef::new(ColumnId("type"), "Type", |t: &TxnRow| {
-            if t.is_transfer {
+            if t.is_held {
+                CellValue::Text("Held".to_owned())
+            } else if t.is_split && t.is_transfer {
+                CellValue::Text("Split".to_owned())
+            } else if t.is_split {
+                CellValue::Text("Split part".to_owned())
+            } else if t.is_transfer {
                 CellValue::Text("Transfer".to_owned())
             } else if t.status == "expected" || t.status == "pending" {
                 CellValue::Text("Pending".to_owned())
@@ -349,6 +359,8 @@ fn build_txn_rows(
                 comment: t.comment.clone().unwrap_or_default(),
                 amount_f64: money_to_cell_f64(t.amount),
                 is_transfer: t.is_transfer,
+                is_held: t.held_label.is_some(),
+                is_split: t.is_split,
                 status: t.status.clone(),
             },
         ));
@@ -784,6 +796,9 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
 
 const LEDGER_ACTION_MARK_TRANSFER: &str = "— Transfer / Card Payment (no expense) —";
 const LEDGER_ACTION_DELETE: &str = "— Delete transaction —";
+/// Undo held money, or a split payment (`docs/PLAID_SYNC_DESIGN.md` §2.11): the
+/// row goes back to `/pending`. The server refuses it on any other row.
+const LEDGER_ACTION_UNDO_SPLIT_HOLD: &str = "— Undo split / held money —";
 
 #[component]
 fn LedgerTable(
@@ -814,6 +829,7 @@ fn LedgerTable(
         _ => (vec![], HashMap::new()),
     };
     category_options.push(LEDGER_ACTION_MARK_TRANSFER.to_owned());
+    category_options.push(LEDGER_ACTION_UNDO_SPLIT_HOLD.to_owned());
     if allow_delete {
         category_options.push(LEDGER_ACTION_DELETE.to_owned());
     }
@@ -932,6 +948,16 @@ fn DayDetail(
                         Err(err) => {
                             edit_error.set(Some(format!("Could not mark as transfer: {err}")));
                         }
+                    }
+                });
+                return;
+            }
+            if edit.column_id.0 == "category" && edit.value == LEDGER_ACTION_UNDO_SPLIT_HOLD {
+                edit_error.set(None);
+                spawn(async move {
+                    match undo_split_or_hold(txn_id).await {
+                        Ok(()) => on_mutated.call(()),
+                        Err(err) => edit_error.set(Some(format!("Could not undo: {err}"))),
                     }
                 });
                 return;
@@ -1158,6 +1184,8 @@ mod inline_edit_tests {
             comment: "weekly run".to_owned(),
             amount_f64: -45.50,
             is_transfer: false,
+            is_held: false,
+            is_split: false,
             status: "settled".to_owned(),
         }
     }

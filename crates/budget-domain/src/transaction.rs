@@ -128,6 +128,16 @@ pub struct Transaction {
     /// never used in budget math. The actual exclusion is driven by
     /// [`Transaction::is_transfer`].
     pub plaid_category: Option<String>,
+    /// For one part of a split payment: the bank row it was split from (migration
+    /// m0018, `docs/PLAID_SYNC_DESIGN.md` §2.11). The bank row is then a transfer
+    /// (excluded from budget math) and only its parts count. `None` otherwise.
+    pub split_parent_id: Option<TransactionId>,
+    /// For held money, money that is not the user's to spend (migration m0018,
+    /// §2.11): the name of the balance the row belongs to, e.g. "Sublet security
+    /// deposit". The row is also a transfer, so it never counts as income or
+    /// expense; the label's sum is what is still held (positive: held for someone
+    /// else; negative: owed back to the user). `None` otherwise.
+    pub held_label: Option<String>,
     /// When the row was created (UTC, `DOMAIN-7`).
     pub created_at: DateTime<Utc>,
     /// When the row was last updated (UTC, `DOMAIN-7`).
@@ -192,6 +202,20 @@ impl Transaction {
     }
 }
 
+impl Transaction {
+    /// Whether this row is held money (not the user's to spend, §2.11).
+    #[must_use]
+    pub const fn is_held(&self) -> bool {
+        self.held_label.is_some()
+    }
+
+    /// Whether this row is one part of a split payment (§2.11).
+    #[must_use]
+    pub const fn is_split_part(&self) -> bool {
+        self.split_parent_id.is_some()
+    }
+}
+
 /// Prefix of the duplicate-check key a CSV import stores in
 /// `plaid_transaction_id` (`"csv:<uuid-v5>"`). Such a row did not come from Plaid.
 pub const CSV_DEDUP_KEY_PREFIX: &str = "csv:";
@@ -231,6 +255,8 @@ mod tests {
             is_rollover: false,
             is_fund_draw: false,
             is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,

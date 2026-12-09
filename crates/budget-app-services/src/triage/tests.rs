@@ -28,6 +28,7 @@
 #![allow(clippy::panic)]
 
 mod pre_plaid;
+mod split_hold;
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -354,6 +355,17 @@ impl TransactionRepository for FakeTransactionRepo {
             .iter()
             .find(|t| t.matched_transaction_id == Some(real_transaction_id))
             .cloned())
+    }
+    async fn list_held(&self, user_id: UserId) -> Result<Vec<Transaction>, RepositoryError> {
+        let store = self.store.lock().map_err(poisoned)?;
+        let mut rows: Vec<Transaction> = store
+            .txns
+            .iter()
+            .filter(|t| t.user_id == user_id && t.held_label.is_some())
+            .cloned()
+            .collect();
+        rows.sort_by_key(|t| t.date);
+        Ok(rows)
     }
     async fn list_open_pending_charges(
         &self,
@@ -695,6 +707,8 @@ fn settled_uncategorized(user_id: UserId, month_id: MonthId, amount: Money) -> T
         is_rollover: false,
         is_fund_draw: false,
         is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

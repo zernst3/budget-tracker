@@ -1999,3 +1999,67 @@ body {
   gap: 0.5rem;
   margin-top: 0.25rem;
 }
+
+/* Split or hold (docs/PLAID_SYNC_DESIGN.md §2.11) */
+.split-hold {
+  margin-top: 0.6rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px dashed #cbd5e0;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.split-hold__group {
+  border: none;
+  margin: 0;
+  padding: 0;
+}
+
+.split-hold__group legend {
+  font-weight: 600;
+  font-size: 0.9rem;
+  padding: 0;
+}
+
+.split-hold__hint {
+  margin: 0.15rem 0 0.4rem;
+  font-size: 0.8rem;
+}
+
+.split-hold__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+
+.split-hold__remaining {
+  font-size: 0.85rem;
+}
+
+.held-money {
+  margin: 1rem 0;
+}
+
+.held-money__group {
+  margin: 0.5rem 0 0.9rem;
+}
+
+.held-money__head {
+  display: flex;
+  gap: 0.75rem;
+  align-items: baseline;
+}
+
+.held-money__rows {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.held-money__rows td {
+  padding: 0.25rem 0.4rem;
+  border-top: 1px solid #edf2f7;
+}

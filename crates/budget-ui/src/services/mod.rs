@@ -33,6 +33,7 @@ pub mod portfolio_csv;
 pub mod portfolio_intake;
 pub mod portfolio_payroll;
 pub mod portfolio_review;
+pub mod split_hold;
 pub mod triage;
 
 // The AuthedUser gate (`BUDGET-AUTH-GATE-1`) is server-only: it extracts the
@@ -98,6 +99,10 @@ pub use portfolio_review::{
     ValidationBadgeDto, add_position, delete_position, edit_position, list_cash_balances,
     list_positions, portfolio_snapshot, run_review, scan_portfolio_csv_folder,
     set_account_drip_enabled, upsert_cash_balance,
+};
+pub use split_hold::{
+    HeldBalanceDto, HeldRowDto, hold_transaction, list_held_balances, split_transaction,
+    undo_split_or_hold,
 };
 pub use triage::{
     AutoFillTriageResultDto, FundDto, OpenPendingChargeDto, PastePendingResultDto, PendingRowDto,

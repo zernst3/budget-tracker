@@ -9,6 +9,7 @@ mod budget_settings_panel;
 mod budget_version_card;
 mod csv_import_dialog;
 mod data_source_toggle;
+mod held_money;
 mod ledger;
 mod login;
 mod paste_pending_dialog;
@@ -16,6 +17,7 @@ mod pending;
 mod portfolio_intake_panel;
 mod portfolio_review;
 mod pre_plaid_pending;
+mod split_hold;
 
 pub use account::AccountView;
 pub use annual_actuals_card::AnnualActualsCard;

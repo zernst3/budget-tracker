@@ -421,6 +421,8 @@ mod tests {
             is_rollover: false,
             is_fund_draw,
             is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1: default false — not a transfer.

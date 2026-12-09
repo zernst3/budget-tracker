@@ -194,6 +194,10 @@ impl SyncApplier {
         txn.is_fund_draw = stored.is_fund_draw;
         txn.is_carryover_correction = stored.is_carryover_correction;
         txn.matched_transaction_id = stored.matched_transaction_id;
+        // Migration m0018: a split bank row keeps its parts' link target (the
+        // parts point at this id) and held money keeps its balance name.
+        txn.split_parent_id = stored.split_parent_id;
+        txn.held_label.clone_from(&stored.held_label);
         txn.created_at = stored.created_at;
     }
 
@@ -399,6 +403,22 @@ impl SyncApplier {
         };
         self.restore_matched_placeholder(existing.id, uow, changes)
             .await?;
+        // A split bank row's parts go with it (§2.11). The FK would cascade them,
+        // but they are deleted here so the carryover check sees them: the parts,
+        // not the excluded bank row, are what counted in the month.
+        if existing.is_transfer {
+            let parts: Vec<Transaction> = self
+                .transactions
+                .list_for_month(existing.month_id)
+                .await?
+                .into_iter()
+                .filter(|t| t.split_parent_id == Some(existing.id))
+                .collect();
+            for part in parts {
+                self.transactions.delete(part.id, Some(uow)).await?;
+                changes.push(PageChange::Deleted(part));
+            }
+        }
         self.transactions.delete(existing.id, Some(uow)).await?;
         changes.push(PageChange::Deleted(existing));
         Ok(true)

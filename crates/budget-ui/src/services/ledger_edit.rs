@@ -125,6 +125,21 @@ pub async fn delete_ledger_transaction(
             "system rollover transactions cannot be deleted (BUDGET-ROLLOVER-INTEGRITY-1)",
         ));
     }
+    // A split payment and its parts go together (docs/PLAID_SYNC_DESIGN.md §2.11):
+    // deleting one part would leave parts that no longer add up to the payment.
+    let is_split_payment = txn.is_transfer
+        && state
+            .transactions
+            .list_for_month(txn.month_id)
+            .await
+            .map_err(|e| internal_error(&e))?
+            .iter()
+            .any(|t| t.split_parent_id == Some(txn.id));
+    if txn.is_split_part() || is_split_payment {
+        return Err(bad_request(
+            "this is part of a split payment; choose \"Undo split / held money\" first",
+        ));
+    }
     // Manual deletion of a pending charge is a CSV / Local-mode workaround; in
     // Ledger Plaid mode Plaid settles (or removes) pending charges itself.
     if txn.status == budget_domain::enums::TransactionStatus::Pending {
@@ -723,6 +738,8 @@ mod tests {
             is_rollover: false,
             is_fund_draw: false,
             is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment,
             is_transfer: false,

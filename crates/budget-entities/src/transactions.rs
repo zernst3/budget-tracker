@@ -142,6 +142,13 @@ pub struct Model {
     /// Drives the triage Transfer AUTO-SUGGEST only; `NULL` for non-Plaid rows
     /// and rows where Plaid did not supply a category.
     pub plaid_category: Option<String>,
+    /// For one part of a split payment: the bank row it was split from (migration
+    /// m0018). Self-referential FK with `ON DELETE CASCADE`. NULL otherwise.
+    pub split_parent_id: Option<Uuid>,
+    /// For held money (not the user's to spend; migration m0018): the name of the
+    /// balance this row belongs to, e.g. "Sublet security deposit". The row is a
+    /// transfer, excluded from budget math. NULL otherwise.
+    pub held_label: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }
