@@ -121,6 +121,24 @@ pub fn sign_in_is_current(signed_in_at: Option<i64>, now: DateTime<Utc>) -> bool
     at <= now + Duration::minutes(1) && now < at + Duration::hours(SIGNED_IN_HOURS)
 }
 
+/// An address with most of its local part hidden, for choosing where a code
+/// goes: `zernst3@gmail.com` → `z•••3@gmail.com`. The domain stays readable
+/// because it is what tells two of the owner's addresses apart.
+#[must_use]
+pub fn mask_email(address: &str) -> String {
+    let Some((local, domain)) = address.trim().rsplit_once('@') else {
+        return "•••".to_owned();
+    };
+    let chars: Vec<char> = local.chars().collect();
+    let shown = match chars.as_slice() {
+        [] => String::new(),
+        [only] => only.to_string(),
+        [first, .., last] if chars.len() > 3 => format!("{first}•••{last}"),
+        [first, ..] => format!("{first}•••"),
+    };
+    format!("{shown}@{domain}")
+}
+
 /// Persistence for [`LoginChallenge`] rows (`REPO-1`).
 #[async_trait::async_trait]
 pub trait LoginChallengeRepository: Send + Sync {
@@ -135,15 +153,20 @@ pub trait LoginChallengeRepository: Send + Sync {
     async fn save(&self, challenge: &LoginChallenge) -> Result<(), RepositoryError>;
 }
 
-/// Sends a sign-in code to the account's mailbox. The recipient is fixed by
-/// configuration, never by request input.
+/// Sends a sign-in code. The recipient is always one of the configured
+/// addresses, picked by position; request input never supplies an address.
 #[async_trait::async_trait]
 pub trait LoginCodeMailer: Send + Sync {
-    /// Email `code`, valid for `valid_minutes`.
+    /// Email `code`, valid for `valid_minutes`, to `to`.
     ///
     /// # Errors
     /// [`AuthError::LoginCodeDelivery`] when the message could not be sent.
-    async fn send_login_code(&self, code: &str, valid_minutes: i64) -> Result<(), AuthError>;
+    async fn send_login_code(
+        &self,
+        to: &str,
+        code: &str,
+        valid_minutes: i64,
+    ) -> Result<(), AuthError>;
 }
 
 /// Produces sign-in codes from a cryptographically secure random source.
@@ -216,6 +239,14 @@ mod tests {
             !sign_in_is_current(secs, start - Duration::hours(1)),
             "future stamp fails closed"
         );
+    }
+
+    #[test]
+    fn addresses_are_masked_but_their_domain_stays_readable() {
+        assert_eq!(mask_email("zernst3@gmail.com"), "z•••3@gmail.com");
+        assert_eq!(mask_email("zernst3@live.com"), "z•••3@live.com");
+        assert_eq!(mask_email("abc@x.org"), "a•••@x.org");
+        assert_eq!(mask_email("not-an-address"), "•••");
     }
 
     #[test]

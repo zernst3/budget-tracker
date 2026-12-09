@@ -230,9 +230,9 @@ resource "azurerm_container_app" "main" {
         value = var.budget_user_email
       }
 
-      # Two-step sign-in: codes are emailed from budget@<MAILGUN_DOMAIN> to these
-      # mailboxes; the API key is read from Key Vault (mailgun-api-key) by the
-      # app identity.
+      # Two-step sign-in: each code is emailed from budget@<MAILGUN_DOMAIN> to
+      # the one address picked at sign-in. The API key (mailgun-api-key) lives
+      # in the shared vault (shared-infra repo), which the app identity can read.
       env {
         name  = "LOGIN_CODE_EMAILS"
         value = join(",", var.login_code_emails)
@@ -241,6 +241,11 @@ resource "azurerm_container_app" "main" {
       env {
         name  = "MAILGUN_DOMAIN"
         value = var.mailgun_domain
+      }
+
+      env {
+        name  = "MAILGUN_KEY_VAULT_URL"
+        value = var.mailgun_key_vault_url
       }
 
       env {

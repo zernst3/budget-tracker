@@ -99,7 +99,7 @@ pub use portfolio_review::{
     list_positions, portfolio_snapshot, run_review, scan_portfolio_csv_folder,
     set_account_drip_enabled, upsert_cash_balance,
 };
-pub use signin::{CodeEmail, SecondStep, finish_signin, resend_login_code, start_password_signin};
+pub use signin::{CodeEmail, SecondStep, finish_signin, send_login_code, start_password_signin};
 pub use split_hold::{
     HeldBalanceDto, HeldRowDto, hold_transaction, list_held_balances, split_transaction,
     undo_split_or_hold,

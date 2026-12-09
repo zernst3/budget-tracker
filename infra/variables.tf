@@ -103,7 +103,7 @@ variable "budget_user_email" {
 }
 
 variable "login_code_emails" {
-  description = "Mailboxes the emailed sign-in codes go to (LOGIN_CODE_EMAILS); each gets every code. Set in terraform.tfvars (gitignored). Required: the emailed code is the only second sign-in step, and the app refuses to start without it."
+  description = "Mailboxes a sign-in code may go to (LOGIN_CODE_EMAILS); you pick one at each sign-in. Set in terraform.tfvars (gitignored). Required: the emailed code is the only second sign-in step, and the app refuses to start without it."
   type        = list(string)
 
   validation {
@@ -116,6 +116,12 @@ variable "mailgun_domain" {
   description = "Mailgun sending domain for sign-in codes (MAILGUN_DOMAIN); they come from budget@<domain>. Its API key is the Key Vault secret mailgun-api-key."
   type        = string
   default     = "mg.zachary-ernst.dev"
+}
+
+variable "mailgun_key_vault_url" {
+  description = "Vault holding the mailgun-api-key secret (MAILGUN_KEY_VAULT_URL): the shared vault from the shared-infra repo (its vault_uri output), which grants this app's identity Key Vault Secrets User. Rotating the key there covers every app."
+  type        = string
+  default     = "https://kvsharedupp3t9.vault.azure.net/"
 }
 
 variable "custom_domain" {

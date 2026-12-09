@@ -17,11 +17,11 @@ Status as of 2026-12-09. The cost reasoning behind these choices is in `docs/AZU
 
 ## Going live at budget.zachary-ernst.dev
 
-Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `LOGIN_CODE_EMAILS` / `MAILGUN_DOMAIN`, `PLAID_ENV`, `PLAID_TOKEN_REFS`. `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
+Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `LOGIN_CODE_EMAILS` / `MAILGUN_DOMAIN` / `MAILGUN_KEY_VAULT_URL`, `PLAID_ENV`, `PLAID_TOKEN_REFS`. `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
 
 1. **The image exists in GHCR**: merge to `main` so CI pushes `ghcr.io/zernst3/budget-tracker:latest`, and make the package public (or set `ghcr_pull_token`).
 2. **Secrets in the vault** (values never printed; `database-url` and `database-url-direct` are already there): `plaid-client-id`, `plaid-secret`, `gemini-api-key`, `finnhub-api-key`, `mailgun-api-key` (a Mailgun sending key for `mg.zachary-ernst.dev`; see "Signing in" below).
-3. **`infra/terraform.tfvars`** (gitignored): `azure_subscription_id`, `azure_tenant_id`, `budget_user_email`, `login_code_emails` (the mailboxes every sign-in code goes to; already set in the main checkout's `infra/terraform.tfvars`); later `plaid_enabled = true`, `plaid_environment = "production"`, `plaid_token_refs`.
+3. **`infra/terraform.tfvars`** (gitignored): `azure_subscription_id`, `azure_tenant_id`, `budget_user_email`, `login_code_emails` (the mailboxes you can pick from at sign-in; already set in the main checkout's `infra/terraform.tfvars`); later `plaid_enabled = true`, `plaid_environment = "production"`, `plaid_token_refs`.
 4. **First apply**, then read the two DNS records: `terraform output dns_records` and `terraform output -raw custom_domain_verification_id`.
 5. **At Squarespace DNS** for zachary-ernst.dev add:
    - CNAME `budget` → the app's `*.azurecontainerapps.io` FQDN
@@ -36,7 +36,7 @@ Never set `LOCAL_LOGIN`, `TOTP_BYPASS`, `LOGIN_CODE_DEV_FILE`, `CSV_IMPORT_DIR`,
 Two steps, then you stay signed in for 24 hours from that moment (activity does not extend it):
 
 1. **Who you are**: your passkey (Face ID / Touch ID), or your password.
-2. **A 6-digit code** emailed from `budget@mg.zachary-ernst.dev` to every address in `login_code_emails`, through Mailgun (`MAILGUN_DOMAIN`, key from the vault secret `mailgun-api-key`; `MAILGUN_KEY_VAULT_URL` points at a different vault if the key lives elsewhere). There is no authenticator-app fallback: if Mailgun is down, nobody can sign in until it recovers.
+2. **A 6-digit code** emailed from `budget@mg.zachary-ernst.dev` to the address you pick from `login_code_emails` (shown partly masked; with one address it is sent straight away), through Mailgun (`MAILGUN_DOMAIN`). The key is the secret `mailgun-api-key` in the shared vault from the `shared-infra` repo (`mailgun_key_vault_url`, default `https://kvsharedupp3t9.vault.azure.net/`); the budget vault does not hold it. There is no authenticator-app fallback: if Mailgun is down, nobody can sign in until it recovers.
 
 A code works once, for 10 minutes; only the newest one counts; a new one can be sent once a minute. Five wrong codes end the attempt and step 1 must be repeated. Codes are stored only as Argon2 hashes (table `login_challenges`, migration m0019) and are never logged. A deployed container refuses to start without `LOGIN_CODE_EMAILS` and `MAILGUN_DOMAIN`.
 

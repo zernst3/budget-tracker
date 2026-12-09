@@ -70,11 +70,11 @@ struct Outbox {
 
 #[async_trait]
 impl LoginCodeMailer for Outbox {
-    async fn send_login_code(&self, code: &str, _: i64) -> Result<(), AuthError> {
+    async fn send_login_code(&self, to: &str, code: &str, _: i64) -> Result<(), AuthError> {
         if self.fail {
             return Err(AuthError::LoginCodeDelivery("down".to_owned()));
         }
-        self.sent.lock().unwrap().push(code.to_owned());
+        self.sent.lock().unwrap().push(format!("{to} {code}"));
         Ok(())
     }
 }
@@ -99,6 +99,10 @@ fn rig_with(outbox: Option<Arc<Outbox>>) -> Rig {
         Arc::new(Hasher),
         Arc::new(Fixed),
         outbox.map(|o| o as Arc<dyn LoginCodeMailer>),
+        vec![
+            "first@example.com".to_owned(),
+            "second@example.org".to_owned(),
+        ],
     );
     Rig {
         svc,
@@ -116,10 +120,13 @@ fn rig() -> Rig {
 async fn the_emailed_code_signs_in_once() {
     let r = rig();
     assert_eq!(
-        r.svc.send(r.user_id, t(0)).await.unwrap(),
+        r.svc.send(r.user_id, 0, t(0)).await.unwrap(),
         CodeDelivery::Sent
     );
-    assert_eq!(*r.outbox.sent.lock().unwrap(), vec![EMAILED.to_owned()]);
+    assert_eq!(
+        *r.outbox.sent.lock().unwrap(),
+        vec![format!("first@example.com {EMAILED}")]
+    );
     r.svc.verify(r.user_id, "042 917", t(30)).await.unwrap();
     // Single use.
     assert_eq!(
@@ -131,7 +138,7 @@ async fn the_emailed_code_signs_in_once() {
 #[tokio::test]
 async fn only_the_hash_is_stored() {
     let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
+    r.svc.send(r.user_id, 0, t(0)).await.unwrap();
     let stored = r.challenges.0.lock().unwrap()[0].code_hash.clone();
     assert_ne!(stored, EMAILED);
 }
@@ -139,7 +146,7 @@ async fn only_the_hash_is_stored() {
 #[tokio::test]
 async fn an_expired_code_is_refused() {
     let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
+    r.svc.send(r.user_id, 0, t(0)).await.unwrap();
     assert_eq!(
         r.svc.verify(r.user_id, EMAILED, t(10 * 60)).await,
         Err(AuthError::InvalidCredentials)
@@ -149,7 +156,7 @@ async fn an_expired_code_is_refused() {
 #[tokio::test]
 async fn five_wrong_tries_kill_the_code() {
     let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
+    r.svc.send(r.user_id, 0, t(0)).await.unwrap();
     for i in 0..MAX_ATTEMPTS {
         assert!(
             r.svc
@@ -167,16 +174,16 @@ async fn five_wrong_tries_kill_the_code() {
 #[tokio::test]
 async fn a_resend_within_a_minute_waits_and_keeps_the_first_code() {
     let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
+    r.svc.send(r.user_id, 0, t(0)).await.unwrap();
     assert_eq!(
-        r.svc.send(r.user_id, t(20)).await.unwrap(),
+        r.svc.send(r.user_id, 0, t(20)).await.unwrap(),
         CodeDelivery::CoolingDown {
             retry_after_secs: 40
         }
     );
     assert_eq!(r.outbox.sent.lock().unwrap().len(), 1);
     assert_eq!(
-        r.svc.send(r.user_id, t(60)).await.unwrap(),
+        r.svc.send(r.user_id, 0, t(60)).await.unwrap(),
         CodeDelivery::Sent
     );
 }
@@ -186,7 +193,7 @@ async fn without_email_no_code_is_accepted() {
     let r = rig_with(None);
     assert!(!r.svc.email_enabled());
     assert_eq!(
-        r.svc.send(r.user_id, t(0)).await.unwrap(),
+        r.svc.send(r.user_id, 0, t(0)).await.unwrap(),
         CodeDelivery::NotConfigured
     );
     assert!(r.svc.verify(r.user_id, EMAILED, t(1)).await.is_err());
@@ -195,7 +202,7 @@ async fn without_email_no_code_is_accepted() {
 #[tokio::test]
 async fn only_the_emailed_code_is_accepted() {
     let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
+    r.svc.send(r.user_id, 0, t(0)).await.unwrap();
     // Any other six digits (an authenticator code, a guess) is a wrong try.
     assert!(r.svc.verify(r.user_id, "777777", t(1)).await.is_err());
     r.svc.verify(r.user_id, EMAILED, t(2)).await.unwrap();
@@ -208,14 +215,14 @@ async fn a_failed_email_closes_its_code_and_reports_the_failure() {
         ..Outbox::default()
     })));
     assert!(matches!(
-        r.svc.send(r.user_id, t(0)).await,
+        r.svc.send(r.user_id, 0, t(0)).await,
         Err(AuthError::LoginCodeDelivery(_))
     ));
     assert!(r.svc.verify(r.user_id, EMAILED, t(1)).await.is_err());
     // The closed code does not hold up a retry.
     let ok = rig();
     assert_eq!(
-        ok.svc.send(ok.user_id, t(0)).await.unwrap(),
+        ok.svc.send(ok.user_id, 0, t(0)).await.unwrap(),
         CodeDelivery::Sent
     );
 }
@@ -223,7 +230,37 @@ async fn a_failed_email_closes_its_code_and_reports_the_failure() {
 #[tokio::test]
 async fn malformed_input_is_a_wrong_try() {
     let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
+    r.svc.send(r.user_id, 0, t(0)).await.unwrap();
     assert!(r.svc.verify(r.user_id, "abc", t(1)).await.is_err());
     assert_eq!(r.challenges.0.lock().unwrap()[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn the_code_goes_only_to_the_chosen_address() {
+    let r = rig();
+    assert_eq!(
+        r.svc.destinations(),
+        vec![
+            "f•••t@example.com".to_owned(),
+            "s•••d@example.org".to_owned()
+        ]
+    );
+    assert_eq!(
+        r.svc.send(r.user_id, 1, t(0)).await.unwrap(),
+        CodeDelivery::Sent
+    );
+    assert_eq!(
+        *r.outbox.sent.lock().unwrap(),
+        vec![format!("second@example.org {EMAILED}")]
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_destination_is_refused() {
+    let r = rig();
+    assert_eq!(
+        r.svc.send(r.user_id, 2, t(0)).await,
+        Err(AuthError::InvalidCredentials)
+    );
+    assert!(r.outbox.sent.lock().unwrap().is_empty());
 }

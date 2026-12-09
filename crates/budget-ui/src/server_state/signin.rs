@@ -39,6 +39,9 @@ pub const LOGIN_CODE_EMAILS_ENV: &str = "LOGIN_CODE_EMAILS";
 pub const MAILGUN_DOMAIN_ENV: &str = "MAILGUN_DOMAIN";
 /// Optional Mailgun API base (the EU region differs).
 pub const MAILGUN_BASE_URL_ENV: &str = "MAILGUN_BASE_URL";
+/// The address offered in dev-file mode when `LOGIN_CODE_EMAILS` is unset.
+pub const DEV_FILE_PLACEHOLDER_ADDRESS: &str = "code-file@localhost.test";
+
 /// Optional: the Key Vault holding `mailgun-api-key`, when it is not the
 /// app's own vault (`KEY_VAULT_URL`).
 pub const MAILGUN_KEY_VAULT_URL_ENV: &str = "MAILGUN_KEY_VAULT_URL";
@@ -75,8 +78,14 @@ pub struct SigninState {
 /// How codes are delivered, decided from the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailerChoice {
-    /// LOCAL ONLY: write each code to this file.
-    DevFile(PathBuf),
+    /// LOCAL ONLY: write each code to this file. `to` lists the addresses to
+    /// offer (from `LOGIN_CODE_EMAILS`, or one placeholder).
+    DevFile {
+        /// The code file.
+        path: PathBuf,
+        /// Addresses offered at sign-in.
+        to: Vec<String>,
+    },
     /// Email through Mailgun.
     Mailgun {
         /// Sending domain.
@@ -113,7 +122,14 @@ pub fn resolve_mailer_choice(
                  ({DEPLOYED_CONTAINER_ENV}); it is local-only. Remove it from the deployment."
             ));
         }
-        return Ok(MailerChoice::DevFile(PathBuf::from(path)));
+        let to = match non_empty(to) {
+            Some(raw) => parse_addresses(raw)?,
+            None => vec![DEV_FILE_PLACEHOLDER_ADDRESS.to_owned()],
+        };
+        return Ok(MailerChoice::DevFile {
+            path: PathBuf::from(path),
+            to,
+        });
     }
     match (non_empty(to), non_empty(domain)) {
         (Some(to), Some(domain)) => Ok(MailerChoice::Mailgun {
@@ -163,13 +179,13 @@ impl SigninState {
             env(MAILGUN_DOMAIN_ENV).as_deref(),
             env(DEPLOYED_CONTAINER_ENV).as_deref(),
         )?;
-        let mailer: Option<Arc<dyn LoginCodeMailer>> = match choice {
-            MailerChoice::DevFile(path) => {
+        let (mailer, recipients): (Option<Arc<dyn LoginCodeMailer>>, Vec<String>) = match choice {
+            MailerChoice::DevFile { path, to } => {
                 tracing::warn!(
                     "{LOGIN_CODE_DEV_FILE_ENV} is set: sign-in codes are written to a local \
                      file instead of emailed. Local use only."
                 );
-                Some(Arc::new(FileLoginCodeMailer::new(path)))
+                (Some(Arc::new(FileLoginCodeMailer::new(path))), to)
             }
             MailerChoice::Mailgun { domain, to } => {
                 // The mail key may live in a different vault from the app's own
@@ -184,10 +200,13 @@ impl SigninState {
                 let base = env(MAILGUN_BASE_URL_ENV)
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| MAILGUN_DEFAULT_BASE_URL.to_owned());
-                Some(Arc::new(
-                    MailgunLoginCodeMailer::new(&base, &domain, &to, vault)
-                        .map_err(|e| e.to_string())?,
-                ))
+                (
+                    Some(Arc::new(
+                        MailgunLoginCodeMailer::new(&base, &domain, vault)
+                            .map_err(|e| e.to_string())?,
+                    )),
+                    to,
+                )
             }
             MailerChoice::Off => {
                 tracing::warn!(
@@ -195,7 +214,7 @@ impl SigninState {
                      unset): password and passkey sign-in cannot finish. Use LOCAL_LOGIN=1 or \
                      {LOGIN_CODE_DEV_FILE_ENV} locally."
                 );
-                None
+                (None, Vec::new())
             }
         };
         let codes = LoginCodeService::new(
@@ -203,6 +222,7 @@ impl SigninState {
             Arc::new(Argon2idHasher::new()),
             Arc::new(OsRngLoginCodeGenerator),
             mailer,
+            recipients,
         );
         Ok(Self {
             codes: Arc::new(codes),
@@ -228,7 +248,9 @@ fn session_fault() -> ServerFnError {
     ServerFnError::new("session unavailable")
 }
 
-/// Step one passed for `user_id`: record the pending sign-in and email a code.
+/// Step one passed for `user_id`: record the pending sign-in and offer the
+/// addresses a code can go to. With exactly one address the code is sent at
+/// once; otherwise the owner picks ([`send_code`]).
 ///
 /// # Errors
 /// A 500 on a session or persistence fault. A failed email is not an error:
@@ -248,19 +270,37 @@ pub async fn begin_second_step(
         .insert(SESSION_PENDING_SIGNIN_KEY, pending)
         .await
         .map_err(|_| session_fault())?;
-    send_code(state, user_id, now).await
+    let destinations = state.codes.destinations();
+    if !state.codes.email_enabled() {
+        return Ok(SecondStep {
+            destinations,
+            email: Some(CodeEmail::Off),
+            sent_to: None,
+        });
+    }
+    if destinations.len() == 1 {
+        return send_code(state, user_id, 0, now).await;
+    }
+    Ok(SecondStep {
+        destinations,
+        email: None,
+        sent_to: None,
+    })
 }
 
-/// Email a code for an open pending sign-in (or report the cooldown).
+/// Email a code for an open pending sign-in to the configured address at
+/// position `destination` (or report the cooldown).
 ///
 /// # Errors
-/// A 500 on a persistence or hashing fault.
+/// A 400 for a position that names no address; a 500 on a persistence or
+/// hashing fault.
 pub async fn send_code(
     state: &SigninState,
     user_id: UserId,
+    destination: usize,
     now: DateTime<Utc>,
 ) -> Result<SecondStep, ServerFnError> {
-    let email = match state.codes.send(user_id, now).await {
+    let email = match state.codes.send(user_id, destination, now).await {
         Ok(CodeDelivery::Sent) => CodeEmail::Sent,
         Ok(CodeDelivery::CoolingDown { retry_after_secs }) => {
             CodeEmail::CoolingDown { retry_after_secs }
@@ -271,9 +311,20 @@ pub async fn send_code(
             tracing::error!(%reason, "emailing the sign-in code failed");
             CodeEmail::Failed
         }
+        Err(AuthError::InvalidCredentials) => {
+            return Err(ServerFnError::ServerError {
+                message: "unknown destination".to_owned(),
+                code: 400,
+                details: None,
+            });
+        }
         Err(_) => return Err(ServerFnError::new("could not issue a sign-in code")),
     };
-    Ok(SecondStep { email })
+    Ok(SecondStep {
+        destinations: state.codes.destinations(),
+        email: Some(email),
+        sent_to: Some(destination),
+    })
 }
 
 /// The open pending sign-in, or `None` (absent, expired, or out of tries; a
@@ -342,7 +393,17 @@ mod tests {
         assert!(resolve_mailer_choice(None, Some("me@x.com"), None, None).is_err());
         assert_eq!(
             resolve_mailer_choice(Some("/tmp/c"), None, None, None),
-            Ok(MailerChoice::DevFile("/tmp/c".into()))
+            Ok(MailerChoice::DevFile {
+                path: "/tmp/c".into(),
+                to: vec![DEV_FILE_PLACEHOLDER_ADDRESS.to_owned()]
+            })
+        );
+        assert_eq!(
+            resolve_mailer_choice(Some("/tmp/c"), Some("a@x.com,b@y.org"), None, None),
+            Ok(MailerChoice::DevFile {
+                path: "/tmp/c".into(),
+                to: vec!["a@x.com".to_owned(), "b@y.org".to_owned()]
+            })
         );
         assert!(
             resolve_mailer_choice(Some("/tmp/c"), None, None, Some("budget-app")).is_err(),

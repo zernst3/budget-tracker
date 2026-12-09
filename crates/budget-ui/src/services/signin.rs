@@ -4,7 +4,8 @@
 //! 1. Prove who you are: a passkey
 //!    ([`finish_passkey_authentication`](super::finish_passkey_authentication))
 //!    or the password ([`start_password_signin`]).
-//! 2. Prove you can read your mailbox: the code emailed in step one
+//! 2. Prove you can read your mailbox: pick one of your addresses
+//!    ([`send_login_code`]), then enter the code emailed there
 //!    ([`finish_signin`]).
 //!
 //! Only step two writes a signed-in session, and it lasts 24 hours from then.
@@ -29,11 +30,17 @@ pub enum CodeEmail {
     Off,
 }
 
-/// The answer to step one: step two is due.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The answer to step one (and to each send): step two is due.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SecondStep {
-    /// What happened to the emailed code.
-    pub email: CodeEmail,
+    /// The addresses a code can go to, masked (`z•••3@gmail.com`), in a fixed
+    /// order. The client picks one by position, never by address.
+    pub destinations: Vec<String>,
+    /// What happened to the emailed code; `None` until one is sent (the
+    /// owner picks an address first when there are several).
+    pub email: Option<CodeEmail>,
+    /// Which destination the code went to, by position.
+    pub sent_to: Option<usize>,
 }
 
 /// Step one by password. Emails a code on success.
@@ -72,13 +79,15 @@ pub async fn start_password_signin(
     begin_second_step(&session, &signin, user_id).await
 }
 
-/// Email another code for the sign-in in progress (once a minute at most).
+/// Email a code for the sign-in in progress to the address at position
+/// `destination` of [`SecondStep::destinations`] (once a minute at most).
 ///
 /// # Errors
 /// - `401` when no sign-in is in progress (or it expired).
+/// - `400` for a position that names no address.
 /// - `500` on a server fault.
 #[server]
-pub async fn resend_login_code() -> Result<SecondStep, ServerFnError> {
+pub async fn send_login_code(destination: u32) -> Result<SecondStep, ServerFnError> {
     use dioxus::fullstack::FullstackContext;
     use tower_sessions::Session;
 
@@ -93,7 +102,8 @@ pub async fn resend_login_code() -> Result<SecondStep, ServerFnError> {
     let pending = open_pending(&session, now)
         .await?
         .ok_or_else(unauthorized)?;
-    send_code(&signin, pending.user_id, now).await
+    let destination = usize::try_from(destination).unwrap_or(usize::MAX);
+    send_code(&signin, pending.user_id, destination, now).await
 }
 
 /// Step two: the emailed code. On success the

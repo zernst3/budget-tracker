@@ -6,8 +6,8 @@
 //! - [`MailgunLoginCodeMailer`]: sends the code through Mailgun's HTTP API. The
 //!   API key is read from the secret vault (`mailgun-api-key`) at send time;
 //!   the sender is `budget@<domain>` (the app's own address on the shared
-//!   Mailgun domain, as the itinerary app uses `trips@`), and the recipients
-//!   are fixed by configuration (`LOGIN_CODE_EMAILS`).
+//!   Mailgun domain, as the itinerary app uses `trips@`). The recipient is
+//!   chosen per sign-in from the configured addresses (`LOGIN_CODE_EMAILS`).
 //! - [`FileLoginCodeMailer`]: LOCAL ONLY. Writes the code to a file readable
 //!   only by the owner, for exercising the flow without sending email. The
 //!   server refuses it on a deployment.
@@ -55,33 +55,20 @@ pub struct MailgunLoginCodeMailer {
     http: reqwest::Client,
     base_url: String,
     domain: String,
-    to: Vec<String>,
     vault: Arc<dyn SecretVault>,
 }
 
 impl MailgunLoginCodeMailer {
-    /// A mailer sending from `budget@<domain>` to every address in `to` (one
-    /// message), reading the API key from `vault`.
+    /// A mailer sending from `budget@<domain>`, reading the API key from
+    /// `vault` at send time (so a rotated key is used on the next email).
     ///
     /// # Errors
-    /// [`AuthError::LoginCodeDelivery`] if `to` holds no address or the HTTP
-    /// client cannot be built.
+    /// [`AuthError::LoginCodeDelivery`] if the HTTP client cannot be built.
     pub fn new(
         base_url: &str,
         domain: &str,
-        to: &[String],
         vault: Arc<dyn SecretVault>,
     ) -> Result<Self, AuthError> {
-        let to: Vec<String> = to
-            .iter()
-            .map(|a| a.trim().to_owned())
-            .filter(|a| !a.is_empty())
-            .collect();
-        if to.is_empty() {
-            return Err(AuthError::LoginCodeDelivery(
-                "no recipient address".to_owned(),
-            ));
-        }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -90,24 +77,27 @@ impl MailgunLoginCodeMailer {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
             domain: domain.trim().to_owned(),
-            to,
             vault,
         })
     }
 
     /// The Mailgun request for one code (built, not sent; testable offline).
-    fn request(&self, api_key: &str, code: &str, valid_minutes: i64) -> reqwest::RequestBuilder {
+    fn request(
+        &self,
+        api_key: &str,
+        to: &str,
+        code: &str,
+        valid_minutes: i64,
+    ) -> reqwest::RequestBuilder {
         let url = format!("{}/{}/messages", self.base_url, self.domain);
         let from = format!("Budget Tracker <{LOGIN_CODE_SENDER}@{}>", self.domain);
         let text = login_code_email_text(code, valid_minutes);
-        let mut fields: Vec<(&str, &str)> = vec![("from", from.as_str())];
-        fields.extend(self.to.iter().map(|addr| ("to", addr.as_str())));
-        fields.push(("subject", "Your Budget Tracker sign-in code"));
-        fields.push(("text", text.as_str()));
-        self.http
-            .post(url)
-            .basic_auth("api", Some(api_key))
-            .form(&fields)
+        self.http.post(url).basic_auth("api", Some(api_key)).form(&[
+            ("from", from.as_str()),
+            ("to", to),
+            ("subject", "Your Budget Tracker sign-in code"),
+            ("text", text.as_str()),
+        ])
     }
 }
 
@@ -125,14 +115,19 @@ pub fn login_code_email_text(code: &str, valid_minutes: i64) -> String {
 
 #[async_trait]
 impl LoginCodeMailer for MailgunLoginCodeMailer {
-    async fn send_login_code(&self, code: &str, valid_minutes: i64) -> Result<(), AuthError> {
+    async fn send_login_code(
+        &self,
+        to: &str,
+        code: &str,
+        valid_minutes: i64,
+    ) -> Result<(), AuthError> {
         let api_key = self
             .vault
             .get_secret(MAILGUN_API_KEY_SECRET)
             .await
             .map_err(|_| AuthError::LoginCodeDelivery("mail key unavailable".to_owned()))?;
         let response = self
-            .request(&api_key, code, valid_minutes)
+            .request(&api_key, to, code, valid_minutes)
             .send()
             .await
             .map_err(|e| AuthError::LoginCodeDelivery(format!("mail send: {}", e.without_url())))?;
@@ -147,7 +142,8 @@ impl LoginCodeMailer for MailgunLoginCodeMailer {
     }
 }
 
-/// LOCAL ONLY: writes each code to `path` (mode 0600) instead of emailing it.
+/// LOCAL ONLY: writes each code to `path` (mode 0600) instead of emailing it:
+/// the code on the first line, the address it would have gone to on the second.
 pub struct FileLoginCodeMailer {
     path: PathBuf,
 }
@@ -162,9 +158,14 @@ impl FileLoginCodeMailer {
 
 #[async_trait]
 impl LoginCodeMailer for FileLoginCodeMailer {
-    async fn send_login_code(&self, code: &str, _valid_minutes: i64) -> Result<(), AuthError> {
+    async fn send_login_code(
+        &self,
+        to: &str,
+        code: &str,
+        _valid_minutes: i64,
+    ) -> Result<(), AuthError> {
         let path = self.path.clone();
-        let line = format!("{code}\n");
+        let line = format!("{code}\nto: {to}\n");
         tokio::task::spawn_blocking(move || write_owner_only(&path, line.as_bytes()))
             .await
             .map_err(|_| AuthError::LoginCodeDelivery("code file task failed".to_owned()))?
@@ -202,19 +203,15 @@ mod tests {
     }
 
     #[test]
-    fn the_mailgun_request_posts_the_code_to_the_configured_address() {
+    fn the_mailgun_request_posts_the_code_to_the_chosen_address() {
         let vault = Arc::new(EnvSecretVault::from_env());
-        let mailer = MailgunLoginCodeMailer::new(
-            "https://api.mailgun.net/v3/",
-            "mg.example.dev",
-            &[
-                "me@example.com".to_owned(),
-                " other@example.org ".to_owned(),
-            ],
-            vault,
-        )
-        .unwrap();
-        let req = mailer.request("key-123", "042917", 10).build().unwrap();
+        let mailer =
+            MailgunLoginCodeMailer::new("https://api.mailgun.net/v3/", "mg.example.dev", vault)
+                .unwrap();
+        let req = mailer
+            .request("key-123", "me@example.com", "042917", 10)
+            .build()
+            .unwrap();
         assert_eq!(req.method(), reqwest::Method::POST);
         assert_eq!(
             req.url().as_str(),
@@ -224,7 +221,11 @@ mod tests {
         assert!(auth.to_str().unwrap().starts_with("Basic "));
         let body = String::from_utf8(req.body().unwrap().as_bytes().unwrap().to_vec()).unwrap();
         assert!(body.contains("to=me%40example.com"), "{body}");
-        assert!(body.contains("to=other%40example.org"), "{body}");
+        assert_eq!(
+            body.matches("to=").count(),
+            1,
+            "exactly one recipient: {body}"
+        );
         assert!(body.contains("042917"), "{body}");
         assert!(body.contains("budget%40mg.example.dev"), "{body}");
         assert!(
@@ -233,28 +234,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_mailer_needs_a_recipient() {
-        let vault = Arc::new(EnvSecretVault::from_env());
-        let mailer = MailgunLoginCodeMailer::new(
-            MAILGUN_DEFAULT_BASE_URL,
-            "mg.x.dev",
-            &[" ".to_owned()],
-            vault,
-        );
-        assert!(mailer.is_err());
-    }
-
     #[tokio::test]
     async fn the_file_mailer_writes_an_owner_only_file() {
         let dir = std::env::temp_dir().join(format!("login-code-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("code");
         FileLoginCodeMailer::new(path.clone())
-            .send_login_code("123456", 10)
+            .send_login_code("me@example.com", "123456", 10)
             .await
             .unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "123456\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "123456\nto: me@example.com\n"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

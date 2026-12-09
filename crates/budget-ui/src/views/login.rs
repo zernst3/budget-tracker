@@ -7,8 +7,8 @@
 //!    everyday path) or the password. The passkey resolves the account by the
 //!    typed email and runs the browser ceremony
 //!    ([`authenticate_passkey_ceremony`]).
-//! 2. **The code.** The 6-digit code just emailed to the owner's mailboxes.
-//!    Success signs in for 24 hours.
+//! 2. **The code.** Pick one of your addresses (shown partly masked), then
+//!    enter the 6-digit code emailed there. Success signs in for 24 hours.
 //!
 //! Every rejection is a single opaque message (the server returns the same 401
 //! for every failure). Built for a phone first: 16px inputs (no iOS zoom),
@@ -21,7 +21,7 @@ use crate::Route;
 use crate::components::webauthn::authenticate_passkey_ceremony;
 use crate::services::{
     CodeEmail, SecondStep, finish_passkey_authentication, finish_signin, local_login,
-    local_login_available, resend_login_code, start_passkey_authentication, start_password_signin,
+    local_login_available, send_login_code, start_passkey_authentication, start_password_signin,
 };
 
 /// Wrong codes allowed before the server makes you start over (mirrors
@@ -29,23 +29,49 @@ use crate::services::{
 const MAX_CODE_TRIES: u32 = 5;
 
 /// Which step the screen shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     /// Passkey or password.
     Identify,
-    /// The emailed code; holds what happened to the email.
-    Code(CodeEmail),
+    /// Pick the address the code goes to (masked addresses, in order).
+    Choose(Vec<String>),
+    /// Enter the code.
+    Code {
+        /// What happened to the email.
+        email: CodeEmail,
+        /// All masked addresses (to offer another one).
+        destinations: Vec<String>,
+        /// The position the code went to, if one was sent.
+        sent_to: Option<usize>,
+    },
 }
 
-/// The line under "Enter your code", from what happened to the email.
-fn code_prompt(email: CodeEmail) -> &'static str {
+impl Step {
+    /// The step a server answer leads to.
+    fn from_answer(second: SecondStep) -> Self {
+        match second.email {
+            None => Self::Choose(second.destinations),
+            Some(email) => Self::Code {
+                email,
+                destinations: second.destinations,
+                sent_to: second.sent_to,
+            },
+        }
+    }
+}
+
+/// The line above the code field, from what happened to the email.
+fn code_prompt(email: CodeEmail, address: &str) -> String {
     match email {
-        CodeEmail::Sent => "We emailed you a 6-digit code. It works once, for 10 minutes.",
+        CodeEmail::Sent => {
+            format!("We emailed a 6-digit code to {address}. It works once, for 10 minutes.")
+        }
         CodeEmail::CoolingDown { .. } => {
             "A code was emailed less than a minute ago. Use that one, or wait a moment to send another."
+                .to_owned()
         }
-        CodeEmail::Failed => "The email could not be sent. Try sending a new code.",
-        CodeEmail::Off => "Sign-in codes are not set up on this server.",
+        CodeEmail::Failed => format!("The email to {address} could not be sent. Try again."),
+        CodeEmail::Off => "Sign-in codes are not set up on this server.".to_owned(),
     }
 }
 
@@ -69,13 +95,39 @@ pub fn Login() -> Element {
 
     let nav = use_navigator();
 
-    // Step one passed: show the code step.
+    // Step one passed: choose an address (or, with one address, the code).
     let mut go_to_code = move |second: SecondStep| {
         code.set(String::new());
         password.set(String::new());
         wrong_tries.set(0);
         notice.set(None);
-        step.set(Step::Code(second.email));
+        step.set(Step::from_answer(second));
+    };
+
+    // Email a code to the address at `position` (also "Send a new code").
+    let send_to = move |position: usize| {
+        spawn(async move {
+            submitting.set(true);
+            error.set(None);
+            let position_u32 = u32::try_from(position).unwrap_or(u32::MAX);
+            match send_login_code(position_u32).await {
+                Ok(second) => {
+                    notice.set(match second.email {
+                        Some(CodeEmail::CoolingDown { retry_after_secs }) => Some(format!(
+                            "Please wait {retry_after_secs} seconds before sending another."
+                        )),
+                        _ => None,
+                    });
+                    code.set(String::new());
+                    step.set(Step::from_answer(second));
+                }
+                Err(_) => {
+                    step.set(Step::Identify);
+                    error.set(Some("That sign-in expired. Please start again.".to_owned()));
+                }
+            }
+            submitting.set(false);
+        });
     };
 
     // Local passwordless sign-in (`LOCAL_LOGIN=1`, local runs only).
@@ -167,30 +219,6 @@ pub fn Login() -> Element {
         });
     };
 
-    let on_resend = move |_| {
-        spawn(async move {
-            submitting.set(true);
-            error.set(None);
-            match resend_login_code().await {
-                Ok(second) => {
-                    step.set(Step::Code(second.email));
-                    notice.set(match second.email {
-                        CodeEmail::Sent => Some("A new code is on its way.".to_owned()),
-                        CodeEmail::CoolingDown { retry_after_secs } => Some(format!(
-                            "Please wait {retry_after_secs} seconds before sending another."
-                        )),
-                        CodeEmail::Failed | CodeEmail::Off => None,
-                    });
-                }
-                Err(_) => {
-                    step.set(Step::Identify);
-                    error.set(Some("That sign-in expired. Please start again.".to_owned()));
-                }
-            }
-            submitting.set(false);
-        });
-    };
-
     let on_start_over = move |_| {
         error.set(None);
         notice.set(None);
@@ -215,8 +243,36 @@ pub fn Login() -> Element {
                         onclick: on_local,
                         if submitting() { "Signing in…" } else { "Sign in" }
                     }
-                } else if let Step::Code(email_status) = step() {
-                    p { class: "auth-card__subtitle", "{code_prompt(email_status)}" }
+                } else if let Step::Choose(destinations) = step() {
+                    p { class: "auth-card__subtitle", "Where should we send your sign-in code?" }
+                    div { class: "auth-form",
+                        for (position, address) in destinations.iter().enumerate() {
+                            button {
+                                key: "{position}",
+                                class: "auth-btn auth-btn--secondary",
+                                r#type: "button",
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    let send = send_to;
+                                    send(position);
+                                },
+                                "Email {address}"
+                            }
+                        }
+                    }
+                    div { class: "auth-actions",
+                        button {
+                            class: "auth-link",
+                            r#type: "button",
+                            disabled: submitting(),
+                            onclick: on_start_over,
+                            "Start over"
+                        }
+                    }
+                } else if let Step::Code { email: email_status, destinations, sent_to } = step() {
+                    p { class: "auth-card__subtitle",
+                        {code_prompt(email_status, sent_to.and_then(|i| destinations.get(i)).map_or("your address", String::as_str))}
+                    }
                     // method="post": an unhydrated native submit must never GET
                     // the code into the URL.
                     form { class: "auth-form", method: "post", onsubmit: on_code,
@@ -243,16 +299,31 @@ pub fn Login() -> Element {
                             if submitting() { "Checking…" } else { "Sign in" }
                         }
                     }
-                    p { class: "auth-note",
-                        "You'll stay signed in for 24 hours." }
+                    p { class: "auth-note", "You'll stay signed in for 24 hours." }
                     div { class: "auth-actions",
-                        if !matches!(email_status, CodeEmail::Off) {
+                        if let Some(position) = sent_to {
                             button {
                                 class: "auth-link",
                                 r#type: "button",
                                 disabled: submitting(),
-                                onclick: on_resend,
+                                onclick: move |_| {
+                                    let send = send_to;
+                                    send(position);
+                                },
                                 "Send a new code"
+                            }
+                        }
+                        if destinations.len() > 1 {
+                            button {
+                                class: "auth-link",
+                                r#type: "button",
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    error.set(None);
+                                    notice.set(None);
+                                    step.set(Step::Choose(destinations.clone()));
+                                },
+                                "Use another address"
                             }
                         }
                         button {
