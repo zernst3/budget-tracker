@@ -27,7 +27,7 @@ pub mod portfolio_review;
 pub mod portfolio_snapshot;
 pub mod triage;
 
-pub use auth::AuthService;
+pub use auth::{AuthService, CodeDelivery, LoginCodeService};
 pub use carryover::{CarryoverService, RowChange, row_net_contribution};
 pub use config::DeficitFinancingConfig;
 pub use csv_import::{

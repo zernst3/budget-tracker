@@ -22,3 +22,6 @@ crash.log
 
 # Local-only cargo dev overrides (chorale Select worktree) — never commit
 .cargo/
+
+# Local sign-in codes (LOGIN_CODE_DEV_FILE)
+.login-code

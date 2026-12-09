@@ -102,6 +102,18 @@ variable "budget_user_email" {
   type        = string
 }
 
+variable "login_code_email" {
+  description = "Mailbox the emailed sign-in codes go to (LOGIN_CODE_EMAIL). Set in terraform.tfvars (gitignored). Empty turns emailed codes off: the authenticator code is then the only second step."
+  type        = string
+  default     = ""
+}
+
+variable "mailgun_domain" {
+  description = "Mailgun sending domain for sign-in codes (MAILGUN_DOMAIN). Its API key is the Key Vault secret mailgun-api-key."
+  type        = string
+  default     = "mg.zachary-ernst.dev"
+}
+
 variable "custom_domain" {
   description = "Public host name. Passkeys (WebAuthn RP ID) and cookies are bound to it, so it must not change once passkeys exist."
   type        = string

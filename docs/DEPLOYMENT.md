@@ -17,11 +17,11 @@ Status as of 2026-12-09. The cost reasoning behind these choices is in `docs/AZU
 
 ## Going live at budget.zachary-ernst.dev
 
-Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `PLAID_ENV`, `PLAID_TOKEN_REFS`. `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
+Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `LOGIN_CODE_EMAIL` / `MAILGUN_DOMAIN`, `PLAID_ENV`, `PLAID_TOKEN_REFS`. `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
 
 1. **The image exists in GHCR**: merge to `main` so CI pushes `ghcr.io/zernst3/budget-tracker:latest`, and make the package public (or set `ghcr_pull_token`).
-2. **Secrets in the vault** (values never printed; `database-url` and `database-url-direct` are already there): `plaid-client-id`, `plaid-secret`, `gemini-api-key`, `finnhub-api-key`.
-3. **`infra/terraform.tfvars`** (gitignored): `azure_subscription_id`, `azure_tenant_id`, `budget_user_email`; later `plaid_enabled = true`, `plaid_environment = "production"`, `plaid_token_refs`.
+2. **Secrets in the vault** (values never printed; `database-url` and `database-url-direct` are already there): `plaid-client-id`, `plaid-secret`, `gemini-api-key`, `finnhub-api-key`, `mailgun-api-key` (a Mailgun sending key for `mg.zachary-ernst.dev`; see "Signing in" below).
+3. **`infra/terraform.tfvars`** (gitignored): `azure_subscription_id`, `azure_tenant_id`, `budget_user_email`, `login_code_email` (the mailbox sign-in codes go to); later `plaid_enabled = true`, `plaid_environment = "production"`, `plaid_token_refs`.
 4. **First apply**, then read the two DNS records: `terraform output dns_records` and `terraform output -raw custom_domain_verification_id`.
 5. **At Squarespace DNS** for zachary-ernst.dev add:
    - CNAME `budget` → the app's `*.azurecontainerapps.io` FQDN
@@ -29,7 +29,18 @@ Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid'
 6. **Second apply** with `custom_domain_dns_ready = true`. It runs `az containerapp hostname add` and `hostname bind --validation-method CNAME`, which issues the free managed certificate (a few minutes).
 7. Open https://budget.zachary-ernst.dev. Never sign in through the `*.azurecontainerapps.io` address: passkeys are bound to the domain.
 
-Never set `LOCAL_LOGIN`, `TOTP_BYPASS`, `CSV_IMPORT_DIR`, `PORTFOLIO_CSV_DIR` or `BACKUP_DIR` in the cloud. The image already sets `SECURE_COOKIES=1`, `TZ=America/New_York` and `BACKUP_INTERVAL_SECS=0`. Optional later: move state to a remote backend (the commented stub in `versions.tf`).
+Never set `LOCAL_LOGIN`, `TOTP_BYPASS`, `LOGIN_CODE_DEV_FILE`, `CSV_IMPORT_DIR`, `PORTFOLIO_CSV_DIR` or `BACKUP_DIR` in the cloud. The image already sets `SECURE_COOKIES=1`, `TZ=America/New_York` and `BACKUP_INTERVAL_SECS=0`. Optional later: move state to a remote backend (the commented stub in `versions.tf`).
+
+## Signing in
+
+Two steps, then you stay signed in for 24 hours from that moment (activity does not extend it):
+
+1. **Who you are**: your passkey (Face ID / Touch ID), or your password.
+2. **A 6-digit code** emailed to `login_code_email` through Mailgun (`MAILGUN_DOMAIN`, key from the vault secret `mailgun-api-key`). Your authenticator app's code is accepted instead, so a mail outage cannot lock you out.
+
+A code works once, for 10 minutes; only the newest one counts; a new one can be sent once a minute. Five wrong codes end the attempt and step 1 must be repeated. Codes are stored only as Argon2 hashes (table `login_challenges`, migration m0019) and are never logged. With `login_code_email` empty, emailed codes are off and the authenticator code is the only second step.
+
+Locally, `LOGIN_CODE_DEV_FILE=/path/to/file` writes each code to that file (mode 0600) instead of emailing it; the server refuses to start with it in a deployed container.
 
 ## GitHub setup (once)
 
@@ -50,7 +61,7 @@ Never set `LOCAL_LOGIN`, `TOTP_BYPASS`, `CSV_IMPORT_DIR`, `PORTFOLIO_CSV_DIR` or
 
 4. Copy (same command without `--check`). It restores in one transaction and compares every table's row count, the last migration and the sum of all transaction amounts. Any difference exits non-zero. Use the **direct** URL for the copy: a restore holds session settings that Neon's pooler (transaction mode) does not keep.
 5. Start (or restart) the Container App. On first start it applies any newer migrations (for example m0018).
-6. Sign in on the cloud URL with your password and authenticator code. Passkeys registered on `localhost` do not carry over: register one again on the new domain.
+6. Sign in on the cloud URL with your password, then the emailed (or authenticator) code. Passkeys registered on `localhost` do not carry over: register one again on the new domain.
 7. From now on the cloud database is the only one written to. Keep `budget_prod` as a read-only fallback and do not run the local app against it: two writers would split your data.
 
 ## Notes

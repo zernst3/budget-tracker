@@ -48,6 +48,7 @@ pub use repositories::dividend_events::PostgresDividendEventCache;
 pub use repositories::drip_applications::PostgresDripApplicationRepository;
 pub use repositories::external_sync_connections::PostgresExternalSyncConnectionRepository;
 pub use repositories::funds::PostgresFundRepository;
+pub use repositories::login_challenges::PostgresLoginChallengeRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;
 pub use repositories::plaid_items::PostgresPlaidItemRepository;
@@ -119,8 +120,9 @@ pub use plaid::{InMemorySecretVault, MOCK_ACCESS_TOKEN, MockPlaidApi};
 // gate. The HTTP host that mounts the gate is the frontend phase.
 pub use auth::webauthn::{AuthenticationOutcome, RegisteredPasskey};
 pub use auth::{
-    Argon2idHasher, AuthState, AuthedUser, AzureKeyVault, EnvSecretVault, Rfc6238TotpService,
-    SessionLayerConfig, WebauthnService, build_session_layer,
+    Argon2idHasher, AuthState, AuthedUser, AzureKeyVault, EnvSecretVault, FileLoginCodeMailer,
+    MAILGUN_DEFAULT_BASE_URL, MailgunLoginCodeMailer, OsRngLoginCodeGenerator, Rfc6238TotpService,
+    SessionLayerConfig, WebauthnService, build_session_layer, mark_signed_in, signed_in_user,
 };
 
 use sea_orm_migration::MigratorTrait;

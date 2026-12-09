@@ -52,7 +52,6 @@ use budget_infrastructure::WebauthnService;
 use budget_infrastructure::auth::{Argon2idHasher, Rfc6238TotpService};
 use budget_ui::server_state::{AppState, MonthViewState, TriageState};
 use budget_ui::services::csv_import::{MAX_UPLOAD_FILE_BYTES, UploadedCsvFileDto, upload_bank_csv};
-use budget_ui::services::gate::SESSION_USER_ID_KEY;
 
 // ---------------------------------------------------------------------------
 // Minimal DB-free in-memory fakes
@@ -548,10 +547,9 @@ async fn make_context(harness: &TestHarness, authed: bool) -> FullstackContext {
     let store = Arc::new(MemoryStore::default());
     let session = Session::new(None, store, None);
     if authed {
-        session
-            .insert(SESSION_USER_ID_KEY, harness.user.id.value().to_string())
+        budget_infrastructure::mark_signed_in(&session, harness.user.id, chrono::Utc::now())
             .await
-            .expect("insert session user id");
+            .expect("mark the session signed in");
     }
     let mut req = Request::builder().uri("/").body(()).expect("req");
     req.extensions_mut().insert(session);

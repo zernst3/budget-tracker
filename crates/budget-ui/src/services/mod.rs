@@ -33,6 +33,7 @@ pub mod portfolio_csv;
 pub mod portfolio_intake;
 pub mod portfolio_payroll;
 pub mod portfolio_review;
+pub mod signin;
 pub mod split_hold;
 pub mod triage;
 
@@ -47,7 +48,7 @@ pub use assistant::{
     AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,
     confirm_budget_action, propose_budget_action,
 };
-pub use auth::{LoginRequest, current_user, local_login, local_login_available, login, logout};
+pub use auth::{current_user, local_login, local_login_available, logout};
 pub use backup::{
     BackupFileDto, BackupStatusDto, ManualBackupResultDto, get_backup_status, trigger_manual_backup,
 };
@@ -100,6 +101,7 @@ pub use portfolio_review::{
     list_positions, portfolio_snapshot, run_review, scan_portfolio_csv_folder,
     set_account_drip_enabled, upsert_cash_balance,
 };
+pub use signin::{CodeEmail, SecondStep, finish_signin, resend_login_code, start_password_signin};
 pub use split_hold::{
     HeldBalanceDto, HeldRowDto, hold_transaction, list_held_balances, split_transaction,
     undo_split_or_hold,

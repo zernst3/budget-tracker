@@ -115,6 +115,11 @@ uuid_newtype!(
     WebauthnCredentialId
 );
 uuid_newtype!(
+    /// Identifies a [`crate::login_code::LoginChallenge`] (one emailed sign-in
+    /// code, `BUDGET-AUTH-GATE-1`).
+    LoginChallengeId
+);
+uuid_newtype!(
     /// Identifies a [`crate::portfolio::Position`].
     PositionId
 );

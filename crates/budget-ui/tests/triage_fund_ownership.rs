@@ -61,7 +61,6 @@ use budget_app_services::{AuthService, CarryoverService, FundService, TriageServ
 use budget_infrastructure::WebauthnService;
 use budget_infrastructure::auth::{Argon2idHasher, Rfc6238TotpService};
 use budget_ui::server_state::{AppState, TriageState};
-use budget_ui::services::gate::SESSION_USER_ID_KEY;
 use budget_ui::services::triage::{TreatmentDto, TriageRequestDto, triage_transaction};
 
 // ---------------------------------------------------------------------------
@@ -599,8 +598,7 @@ async fn triage_transaction_rejects_a_fund_id_not_owned_by_the_caller() {
     // Authenticate as User B (the login-written session key).
     let store = Arc::new(MemoryStore::default());
     let session = Session::new(None, store.clone(), None);
-    session
-        .insert(SESSION_USER_ID_KEY, user_b_id)
+    budget_infrastructure::mark_signed_in(&session, user_b_id, chrono::Utc::now())
         .await
         .unwrap();
 

@@ -30,6 +30,7 @@ pub mod error;
 pub mod external_sync;
 pub mod fund;
 pub mod ids;
+pub mod login_code;
 pub mod money;
 pub mod month;
 pub mod paycheck_config;

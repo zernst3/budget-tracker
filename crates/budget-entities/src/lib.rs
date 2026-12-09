@@ -31,6 +31,7 @@ pub mod dividend_events;
 pub mod drip_applications;
 pub mod external_sync_connections;
 pub mod funds;
+pub mod login_challenges;
 pub mod months;
 pub mod paycheck_config;
 pub mod plaid_items;

@@ -27,6 +27,8 @@
 //! function reaches for the state directly. The state is cheaply cloneable
 //! (`Arc` handles), as Axum's `Extension` requires.
 
+pub mod signin;
+
 use std::sync::Arc;
 
 use budget_app_services::AuthService;
@@ -114,22 +116,7 @@ impl AppState {
         let credentials = Arc::new(PostgresWebauthnCredentialRepository::new(credentials_db));
         let passwords = Arc::new(Argon2idHasher::new());
 
-        // TOTP second factor. The real RFC-6238 engine by default; the dev bypass
-        // ONLY on the exact `TOTP_BYPASS=dev` opt-in (mirroring `AI_MODE=mock` /
-        // `PLAID_MODE=mock`). The bypass accepts any code so a developer can sign
-        // in locally without an enrolled authenticator; it must NEVER be set in
-        // production, where it would render the mandatory second factor inert.
-        let totp_bypass = std::env::var("TOTP_BYPASS").as_deref() == Ok("dev");
-        let totp: Arc<dyn budget_domain::auth::TotpService> = if totp_bypass {
-            tracing::warn!(
-                "TOTP_BYPASS=dev — TOTP verification is DISABLED (every code is \
-                 accepted). This is a LOCAL-TESTING path; it must NEVER be set in \
-                 production (SPEC §9.1: the second factor is mandatory)."
-            );
-            Arc::new(BypassTotpService::new())
-        } else {
-            Arc::new(Rfc6238TotpService::new())
-        };
+        let totp = totp_from_env();
 
         let auth = Arc::new(AuthService::new(
             users.clone(),
@@ -149,6 +136,24 @@ impl AppState {
             auth,
             webauthn,
         })
+    }
+}
+
+/// The TOTP engine: the real RFC-6238 engine by default; the dev bypass ONLY on
+/// the exact `TOTP_BYPASS=dev` opt-in (mirroring `AI_MODE=mock` /
+/// `PLAID_MODE=mock`). The bypass accepts any code so a developer can sign in
+/// locally without an enrolled authenticator; it must NEVER be set in
+/// production, where it would render the second factor inert.
+pub(crate) fn totp_from_env() -> Arc<dyn budget_domain::auth::TotpService> {
+    if std::env::var("TOTP_BYPASS").as_deref() == Ok("dev") {
+        tracing::warn!(
+            "TOTP_BYPASS=dev — TOTP verification is DISABLED (every code is \
+             accepted). This is a LOCAL-TESTING path; it must NEVER be set in \
+             production (SPEC §9.1: the second factor is mandatory)."
+        );
+        Arc::new(BypassTotpService::new())
+    } else {
+        Arc::new(Rfc6238TotpService::new())
     }
 }
 

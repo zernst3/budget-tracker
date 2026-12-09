@@ -230,13 +230,13 @@ pub async fn start_passkey_authentication(
     Ok(challenge)
 }
 
-/// Finish signing in with a passkey: verify the browser's assertion and establish
-/// the session (UNGATED login path, `SPEC §9.1`, `BUDGET-AUTH-GATE-1`).
+/// Finish step one of signing in with a passkey: verify the browser's
+/// assertion, then email the step-two code (UNGATED login path, `SPEC §9.1`,
+/// `BUDGET-AUTH-GATE-1`).
 ///
-/// `assertion` is the JSON the browser's `navigator.credentials.get` produced. On
-/// a verified assertion the authenticated `user_id` is written into the session
-/// (and the session id rotated) exactly as the password login does, so every
-/// subsequent gated call resolves through the same gate.
+/// `assertion` is the JSON the browser's `navigator.credentials.get` produced.
+/// A verified assertion does NOT sign in by itself: it opens a pending sign-in
+/// that [`finish_signin`](super::finish_signin) completes.
 ///
 /// # Errors
 /// - `401` (opaque) if there is no pending ceremony, the assertion fails
@@ -246,7 +246,7 @@ pub async fn start_passkey_authentication(
 #[server]
 pub async fn finish_passkey_authentication(
     assertion: serde_json::Value,
-) -> Result<(), ServerFnError> {
+) -> Result<super::signin::SecondStep, ServerFnError> {
     use dioxus::fullstack::FullstackContext;
     use dioxus::fullstack::axum::Extension;
     use tower_sessions::Session;
@@ -254,7 +254,8 @@ pub async fn finish_passkey_authentication(
     use budget_domain::auth::AuthError;
 
     use crate::server_state::AppState;
-    use crate::services::gate::{SESSION_USER_ID_KEY, unauthorized};
+    use crate::server_state::signin::{SigninState, begin_second_step};
+    use crate::services::gate::unauthorized;
 
     let Extension(state) = FullstackContext::extract::<Extension<AppState>, _>()
         .await
@@ -291,16 +292,7 @@ pub async fn finish_passkey_authentication(
         Err(_) => return Err(ServerFnError::new("authentication failed")),
     };
 
-    // Establish the session: write the authenticated id, then rotate the session
-    // id to prevent fixation — identical to the password login path.
-    session
-        .insert(SESSION_USER_ID_KEY, user_id)
-        .await
-        .map_err(|_| ServerFnError::new("session write failed"))?;
-    session
-        .cycle_id()
-        .await
-        .map_err(|_| ServerFnError::new("session rotation failed"))?;
-
-    Ok(())
+    // Step one is done; step two (the emailed or authenticator code) signs in.
+    let signin = SigninState::extract().await?;
+    begin_second_step(&session, &signin, user_id).await
 }

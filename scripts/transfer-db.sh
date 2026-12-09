@@ -20,7 +20,9 @@
 #   3. Refuses to write into a target that already has tables (use a fresh,
 #      empty database; this script never deletes cloud data).
 #   4. Dumps the source with its own pg_dump (custom format, no owners or
-#      grants), into a private temp dir that is deleted on exit.
+#      grants), into a private temp dir that is deleted on exit. Login
+#      sessions are left behind (their table comes over empty): local sign-ins
+#      must never be valid in the cloud.
 #   5. Restores in ONE transaction (`--single-transaction --exit-on-error`):
 #      either everything lands or nothing does.
 #   6. Verifies: exact row count of every table, the newest applied migration,
@@ -120,7 +122,8 @@ DUMP="${WORK}/budget.dump"
 
 step "[4/6] Dump (source pg_dump, custom format, no owners or grants)"
 docker exec "${SOURCE_CONTAINER}" pg_dump -U "${SOURCE_USER}" -d "${SOURCE_DB}" \
-  --format=custom --no-owner --no-acl > "${DUMP}"
+  --format=custom --no-owner --no-acl \
+  --exclude-table-data='tower_sessions.*' > "${DUMP}"
 echo "    $(du -h "${DUMP}" | cut -f1) dumped"
 
 step "[5/6] Restore in one transaction (${RESTORE_IMAGE})"
