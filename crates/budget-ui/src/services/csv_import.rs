@@ -288,15 +288,27 @@ pub async fn upload_bank_csv(
                 // balance, record it in `cash_balances` so it updates Net Worth
                 // and Personal Cash on `/portfolio` (`BUDGET-CASH-1`: never enters
                 // monthly budget math).
-                if let Some(ending_bal) =
-                    budget_app_services::extract_bank_csv_ending_balance(&file.content)
+                //
+                // Only when the file says which account it is. A balance from an
+                // unnamed file (Bank of America's default `stmt.csv`) is not
+                // guessed onto some label: that once created a "Chase" cash row
+                // from a Bank of America statement. The user is told instead.
+                let ending = budget_app_services::extract_bank_csv_ending_balance(&file.content);
+                let named = budget_domain::account::format_institution_mask_label(
+                    inst.as_deref(),
+                    mask.as_deref(),
+                );
+                if ending.is_some() && named.is_none() {
+                    errors.push(format!(
+                        "{label}: transactions imported, but its ending balance was not \
+                         recorded because the file does not say which bank account it is \
+                         from. Rename the file with the bank and last digits (for example \
+                         BoA_9428.csv) and import it again to record the balance."
+                    ));
+                }
+                if let (Some(ending_bal), Some(cash_label)) = (ending, named)
                     && let Ok(portfolio) = crate::server_state::PortfolioState::extract().await
                 {
-                    let cash_label = budget_domain::account::format_institution_mask_label(
-                        inst.as_deref(),
-                        mask.as_deref(),
-                    )
-                    .unwrap_or_else(|| "Checking / Savings".to_owned());
                     let existing_reserved = portfolio
                         .balance_source
                         .balances_for_user(user.id())
