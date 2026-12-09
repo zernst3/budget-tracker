@@ -70,7 +70,11 @@ pub fn detect_institution_and_mask(
     content: &str,
 ) -> (Option<String>, Option<String>) {
     let filename_lower = filename.to_ascii_lowercase();
-    let header_sample: String = content.lines().take(25).collect::<Vec<_>>().join("\n");
+    // Only the preamble above the column-header row describes the account;
+    // transaction rows below it name other banks and merchants ("STARRY.COM
+    // PURCHASE", "CHASE CREDIT CRD AUTOPAY") and must never pick the institution
+    // or the mask.
+    let header_sample: String = preamble_lines(content).join("\n");
     let header_lower = header_sample.to_ascii_lowercase();
 
     let known_institutions: &[(&[&str], &str)] = &[
@@ -99,14 +103,14 @@ pub fn detect_institution_and_mask(
         .find_map(|(patterns, canonical)| {
             patterns
                 .iter()
-                .any(|p| filename_lower.contains(p))
+                .any(|p| contains_term(&filename_lower, p))
                 .then(|| (*canonical).to_owned())
         })
         .or_else(|| {
             known_institutions.iter().find_map(|(patterns, canonical)| {
                 patterns
                     .iter()
-                    .any(|p| header_lower.contains(p))
+                    .any(|p| contains_term(&header_lower, p))
                     .then(|| (*canonical).to_owned())
             })
         });
@@ -116,6 +120,58 @@ pub fn detect_institution_and_mask(
     let mask =
         extract_mask_from_header(&header_sample).or_else(|| extract_mask_from_filename(filename));
     (institution, mask)
+}
+
+/// Cells that mark a CSV's column-header row (compared whole, lowercase).
+const COLUMN_HEADER_MARKERS: &[&str] = &[
+    "date",
+    "transaction date",
+    "trans. date",
+    "posting date",
+    "posted date",
+    "post date",
+    "trade date",
+    "run date",
+    "symbol",
+    "symbol/cusip",
+];
+
+/// The lines of `content` above its column-header row (at most the first 25
+/// lines are considered). Without a recognizable header row, the first 25 lines.
+fn preamble_lines(content: &str) -> Vec<&str> {
+    let head: Vec<&str> = content.lines().take(25).collect();
+    let header_row = head.iter().position(|line| {
+        line.split(',').any(|cell| {
+            let cell = cell.trim().trim_matches('"').trim().to_ascii_lowercase();
+            COLUMN_HEADER_MARKERS.contains(&cell.as_str())
+        })
+    });
+    match header_row {
+        Some(i) => head[..i].to_vec(),
+        None => head,
+    }
+}
+
+/// Whether lowercase `hay` contains `term` as a word of its own: a letter may
+/// not touch either end of the match where the term itself starts or ends with
+/// a letter. Digits and punctuation may ("chase_4821", "chase4821"), so
+/// "purchase" never reads as "chase".
+fn contains_term(hay: &str, term: &str) -> bool {
+    let starts_alpha = term.starts_with(|c: char| c.is_ascii_alphabetic());
+    let ends_alpha = term.ends_with(|c: char| c.is_ascii_alphabetic());
+    hay.match_indices(term).any(|(i, _)| {
+        let before_ok = !starts_alpha
+            || !hay[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphabetic());
+        let after_ok = !ends_alpha
+            || !hay[i + term.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic());
+        before_ok && after_ok
+    })
 }
 
 fn is_likely_calendar_year(four_digits: &str) -> bool {
@@ -202,6 +258,45 @@ fn extract_mask_from_filename(filename: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (2026-12-08): Bank of America's default checking export
+    /// (`stmt.csv`) was saved as "Chase" because a transaction row read
+    /// "STARRY.COM 11/11 PURCHASE", and its ending balance became a "Chase" cash
+    /// balance on `/portfolio`.
+    #[test]
+    fn transaction_rows_never_pick_the_institution_or_the_mask() {
+        let bofa_stmt = "Description,,Summary Amt.\n\
+            Beginning balance as of 11/06/2026,,\"5,968.93\"\n\
+            Ending balance as of 12/09/2026,,\"4,122.37\"\n\
+            \n\
+            Date,Description,Amount,Running Bal.\n\
+            11/12/2026,\"STARRY.COM 11/11 PURCHASE STARRY.COM MA\",\"-30.00\",\"5,801.49\"\n\
+            11/20/2026,\"CHASE CREDIT CRD DES:AUTOPAY ID:XXXXX48211 INDN:Z\",\"-90.00\",\n";
+        assert_eq!(
+            detect_institution_and_mask("stmt (5).csv", bofa_stmt),
+            (None, None),
+            "an unnamed file is left unnamed rather than guessed from its rows"
+        );
+        // Named in the filename, it still works.
+        assert_eq!(
+            detect_institution_and_mask("BoA_9428.csv", bofa_stmt),
+            (Some("Bank of America".to_owned()), Some("9428".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_bank_name_must_stand_as_its_own_word() {
+        assert!(!contains_term("starry.com 11/11 purchase", "chase"));
+        assert!(contains_term("chase_4821.csv", "chase"));
+        assert!(contains_term("chase4821.csv", "chase"));
+        assert!(contains_term("my chase card", "chase"));
+        assert!(contains_term("boa_4821.csv", "boa_"));
+        assert!(!contains_term("discovery fund", "discover"));
+        assert_eq!(
+            detect_institution_and_mask("Purchases_4821.csv", "Date,Amount\n").0,
+            None
+        );
+    }
 
     #[test]
     fn detect_institution_and_mask_parses_filename_and_ignores_year() {
