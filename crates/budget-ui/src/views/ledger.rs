@@ -105,6 +105,8 @@ struct TxnRow {
     is_held: bool,
     /// A split payment's bank row or one of its parts (§2.11).
     is_split: bool,
+    /// Adds to the day total (server-computed); the group Σ sums only these.
+    counts_in_day_total: bool,
     /// Lowercase settlement status (`"settled"` / `"expected"` / `"pending"`).
     status: String,
 }
@@ -239,17 +241,33 @@ fn txn_columns(category_options: Vec<String>) -> Vec<ColumnDef<TxnRow>> {
         })
         .editor(EditorKind::Text)
         .initial_width(220.0),
-        // READ-ONLY + AGGREGATED: amount. No .editor() => read-only; the
-        // Sum aggregator produces the per-category daily subtotal in each group
-        // header (cheat-sheet §2).
+        // READ-ONLY + AGGREGATED: amount. No .editor() => read-only. The group
+        // header's Σ adds only the rows that count toward the day total (see
+        // `counted_sum`), so the groups add up to the day total.
         ColumnDef::new(ColumnId("amount"), "Amount", |t: &TxnRow| {
             CellValue::Float(t.amount_f64)
         })
         .alignment(Alignment::Right)
         .render_kind(RenderKind::Currency(CurrencyCode::USD))
-        .aggregator(AggregatorKind::Sum)
+        .aggregator(AggregatorKind::Custom(std::sync::Arc::new(counted_sum)))
         .initial_width(140.0),
     ]
+}
+
+/// The group header's Σ: the sum of the rows that add to the day total. A plain
+/// Sum also added excluded rows; a split day showed $3,987.42 (payment, parts,
+/// held deposit and its return) while its day total was $0.00. The f64 sum is a
+/// display value only (`BUDGET-MONEY-1`): the money math is server-side.
+///
+/// Rust's f64 sum of no values is -0.0, which rendered as "$-0.00" on a group
+/// of only transfers; adding 0.0 turns -0.0 into 0.0 and changes nothing else.
+fn counted_sum(rows: &[&TxnRow]) -> CellValue {
+    let total: f64 = rows
+        .iter()
+        .filter(|r| r.counts_in_day_total)
+        .map(|r| r.amount_f64)
+        .sum();
+    CellValue::Float(total + 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +379,7 @@ fn build_txn_rows(
                 is_transfer: t.is_transfer,
                 is_held: t.held_label.is_some(),
                 is_split: t.is_split,
+                counts_in_day_total: t.counts_in_day_total,
                 status: t.status.clone(),
             },
         ));
@@ -1186,7 +1205,41 @@ mod inline_edit_tests {
             is_transfer: false,
             is_held: false,
             is_split: false,
+            counts_in_day_total: true,
             status: "settled".to_owned(),
+        }
+    }
+
+    #[test]
+    fn group_sum_adds_only_rows_in_the_day_total() {
+        // The split sublet day: payment (excluded), rent part (income, not in
+        // the day total), held deposit and its held return (excluded), plus one
+        // ordinary expense that counts.
+        let row = |amount: f64, counts: bool| TxnRow {
+            amount_f64: amount,
+            counts_in_day_total: counts,
+            ..sample_row()
+        };
+        let rows = [
+            row(3308.71, false),
+            row(678.71, false),
+            row(2630.0, false),
+            row(-2630.0, false),
+            row(-45.5, true),
+        ];
+        let refs: Vec<&TxnRow> = rows.iter().collect();
+        match counted_sum(&refs) {
+            CellValue::Float(v) => assert!((v - -45.5).abs() < 1e-9, "{v}"),
+            other => panic!("expected a float, got {other:?}"),
+        }
+
+        // A group of only excluded rows (e.g. one transfer) sums to +0.0, not
+        // -0.0, so its header reads "$0.00" rather than "$-0.00".
+        let excluded = [row(-2.78, false)];
+        let refs: Vec<&TxnRow> = excluded.iter().collect();
+        match counted_sum(&refs) {
+            CellValue::Float(v) => assert!(v == 0.0 && v.is_sign_positive(), "{v}"),
+            other => panic!("expected a float, got {other:?}"),
         }
     }
 

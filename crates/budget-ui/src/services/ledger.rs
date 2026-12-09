@@ -140,6 +140,13 @@ pub struct LedgerTransactionDto {
     /// `true` for a split payment's bank row or one of its parts (§2.11).
     #[serde(default)]
     pub is_split: bool,
+    /// `true` when this row adds to its day's total: the same predicate the
+    /// server sums for `DayLedgerDto::total_expense`. The ledger's per-group
+    /// "Σ Amount" sums only these rows, so the groups add up to the day total
+    /// and an excluded row (a transfer, held money, a split bank row, a fund
+    /// draw, a carryover line, income) never inflates it.
+    #[serde(default)]
+    pub counts_in_day_total: bool,
 }
 
 /// The envelope-summary header for one month (`SPEC §7`).
@@ -507,6 +514,7 @@ fn build_days_core(
             is_transfer: t.is_transfer,
             held_label: t.held_label.clone(),
             is_split: t.is_split_part() || split_parents.contains(&t.id),
+            counts_in_day_total: counts,
         };
 
         let is_open_pending = separate_pending
