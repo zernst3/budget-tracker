@@ -1,0 +1,87 @@
+# Portfolio Review Redesign (proposal, not built)
+
+Status: proposed 2026-12-09, to be built as its own feature after the Plaid switch.
+
+## Why the current review is not useful
+
+`render_prompt` in `crates/budget-infrastructure/src/advisor/gemini.rs` sends Gemini only:
+
+- each position: ticker, account, shares, market value, cost basis, price source;
+- each cash balance with a bare `reserved=true/false` flag;
+- net worth, total invested, and the reserved buffer total.
+
+It then asks for "concise, actionable recommendations". There are no goals, ages or account types, no definitions of what each bucket is for, no spending or income, and no history. So the model gives generic advice. Two observed failures:
+
+1. **It keeps recommending moving budget money into "cash savings".** It does not know that the cash buffer is the emergency fund, or that the budget's cash-savings line is a sinking fund for a planned purchase.
+2. **It misreads the Fidelity 401(k).** Collective-trust funds have no ticker. They are priced through fallback proxy tickers (or not at all), and the prompt does not say which values are estimated.
+
+## Owner's stated goal
+
+Early retirement between ages 50 and 55, netting $8,000–10,000 per month in 2026 dollars.
+
+## Proposal, in order of impact
+
+### 1. Goals profile (new settings, always sent)
+
+- Birth year, target retirement age range (50–55).
+- Target net monthly spending in 2026 dollars ($8–10k) and an inflation assumption.
+- Other dated goals (house, car) with amount and date.
+- Standing rules the review must never contradict.
+
+### 2. Bucket definitions written into the prompt
+
+- **Cash buffer (reserved cash):** the emergency fund and cash cushion. Recommend adding to it only when it is below N months of actual spending, with N computed from the ledger (see 4).
+- **Cash-savings budget line:** a sinking fund for a planned purchase. It is not an emergency fund and not investable. Never recommend growing it as a safety measure.
+
+### 3. Account types and access ages
+
+Each account carries a type and the age its money becomes usable:
+
+- taxable brokerage (any age);
+- traditional 401(k) (59½; possibly 55 under the rule of 55 if the job ends in or after the year the owner turns 55);
+- Roth (contributions vs earnings);
+- HSA.
+
+Retiring at 50–55 is mainly a question of what can be reached before 59½, so the review reasons about the bridge years, not one net worth figure.
+
+### 4. Cash flow from the ledger
+
+- Trailing 12-month average spending and income, and the savings rate.
+- 401(k) contributions (from the existing payroll estimate, `services/portfolio_payroll.rs`) and the employer match, once the owner enters it.
+
+### 5. Honest 401(k) data
+
+- Label each value "market", "estimated via proxy X" or "unpriced".
+- The review lists estimated and unpriced holdings under data gaps instead of reasoning from them.
+- Check whether Plaid holdings from Fidelity (after the switch) replace the proxies.
+
+### 6. History
+
+- **Daily snapshots by the app:** each account's value, saved by the app itself. No API cost, and it starts the day it ships.
+- **Plaid investment transactions:** these could separate contributions from market growth for roughly the last two years. Before relying on it, confirm with Plaid that the Trial plan includes it and how far back it goes.
+
+### 7. Deterministic math in code; the model interprets
+
+The app computes these, and they are passed as citable figures, extending the existing claim reconciliation (`BUDGET-AI-1`) with new claim subjects:
+
+- target portfolio range: spending, grossed up by an owner-set tax assumption, divided by a withdrawal rate suited to a 40+ year horizon;
+- projections under low, middle and high real-return scenarios;
+- years to target at the current savings rate;
+- gap to target, and the monthly saving needed to close it by 50 and by 55;
+- drift of each account type from its target allocation.
+
+### 8. A fixed set of questions instead of "recommendations"
+
+- On track for 50? For 55? By how much?
+- The biggest risk.
+- The top 3 levers, ranked by effect.
+- Data that is missing or estimated.
+
+The model must answer "not enough data" rather than guess. The no-fabrication system instruction already applies. The review runs monthly rather than per click, so it can use Gemini's stronger model.
+
+## Inputs only the owner can supply
+
+- Tax assumptions in retirement.
+- Employer 401(k) match.
+- Whether Social Security, a pension or a partner's income count.
+- Risk tolerance and target allocation.
