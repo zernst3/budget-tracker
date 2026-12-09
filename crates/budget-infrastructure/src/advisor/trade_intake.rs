@@ -120,7 +120,7 @@ impl GeminiTradeIntake {
         let prompt = build_trade_prompt(account_label, existing_tickers);
         let body = json!({
             "systemInstruction": {
-                "parts": [{ "text": prompt }]
+                "parts": [{ "text": super::with_no_fabrication_rule(&prompt) }]
             },
             "contents": [{
                 "role": "user",

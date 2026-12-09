@@ -321,6 +321,7 @@ impl GeminiTriageSuggester {
         prompt: &str,
     ) -> Result<WireTriageEnvelope, AdvisorError> {
         let body = json!({
+            "systemInstruction": { "parts": [{ "text": super::NO_FABRICATION_RULE }] },
             "contents": [{
                 "parts": [{ "text": prompt }]
             }],

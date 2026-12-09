@@ -224,6 +224,7 @@ impl GeminiBudgetAssistant {
 
         let prompt = render_assistant_prompt(instruction, ctx);
         let body = json!({
+            "systemInstruction": { "parts": [{ "text": super::NO_FABRICATION_RULE }] },
             "contents": [{ "parts": [{ "text": prompt }] }],
             "generationConfig": {
                 "responseMimeType": "application/json",
