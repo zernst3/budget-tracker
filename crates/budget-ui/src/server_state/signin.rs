@@ -3,8 +3,8 @@
 //!
 //! Step one (passkey or password) leaves a *pending* sign-in in the session:
 //! who passed it and when. It is NOT a signed-in session; the gate reads a
-//! different key. Step two (the emailed code, or the authenticator code)
-//! turns it into a signed-in session that lasts 24 hours. A pending sign-in
+//! different key. Step two (the emailed code) turns it into a signed-in
+//! session that lasts 24 hours. A pending sign-in
 //! lasts [`CODE_TTL_MINUTES`] and allows [`MAX_ATTEMPTS`] wrong codes, after
 //! which step one must be repeated.
 
@@ -20,7 +20,6 @@ use budget_app_services::{CodeDelivery, LoginCodeService};
 use budget_domain::auth::{AuthError, SecretVault};
 use budget_domain::ids::UserId;
 use budget_domain::login_code::{CODE_TTL_MINUTES, LoginCodeMailer, MAX_ATTEMPTS};
-use budget_domain::repositories::UserRepository;
 use budget_infrastructure::PostgresLoginChallengeRepository;
 use budget_infrastructure::auth::{
     Argon2idHasher, AzureKeyVault, EnvSecretVault, FileLoginCodeMailer, MAILGUN_DEFAULT_BASE_URL,
@@ -33,12 +32,16 @@ use crate::services::signin::{CodeEmail, SecondStep};
 /// Session key holding the [`PendingSignin`].
 pub const SESSION_PENDING_SIGNIN_KEY: &str = "auth.pending_signin";
 
-/// Where emailed codes go: the account's mailbox (`LOGIN_CODE_EMAIL`).
-pub const LOGIN_CODE_EMAIL_ENV: &str = "LOGIN_CODE_EMAIL";
+/// Where emailed codes go: one or more of the owner's mailboxes,
+/// comma-separated. Every address gets each code.
+pub const LOGIN_CODE_EMAILS_ENV: &str = "LOGIN_CODE_EMAILS";
 /// Mailgun sending domain, e.g. `mg.zachary-ernst.dev`.
 pub const MAILGUN_DOMAIN_ENV: &str = "MAILGUN_DOMAIN";
 /// Optional Mailgun API base (the EU region differs).
 pub const MAILGUN_BASE_URL_ENV: &str = "MAILGUN_BASE_URL";
+/// Optional: the Key Vault holding `mailgun-api-key`, when it is not the
+/// app's own vault (`KEY_VAULT_URL`).
+pub const MAILGUN_KEY_VAULT_URL_ENV: &str = "MAILGUN_KEY_VAULT_URL";
 /// LOCAL ONLY: write codes to this file instead of emailing them.
 pub const LOGIN_CODE_DEV_FILE_ENV: &str = "LOGIN_CODE_DEV_FILE";
 
@@ -78,10 +81,11 @@ pub enum MailerChoice {
     Mailgun {
         /// Sending domain.
         domain: String,
-        /// The account's mailbox.
-        to: String,
+        /// The owner's mailboxes.
+        to: Vec<String>,
     },
-    /// No email: the authenticator code is the only second step.
+    /// No email, so step two cannot be passed (local runs only; use
+    /// `LOCAL_LOGIN` or `LOGIN_CODE_DEV_FILE`).
     Off,
 }
 
@@ -92,8 +96,10 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
 /// Decide delivery from the raw env values (pure, unit-tested).
 ///
 /// # Errors
-/// When the dev file is requested in a deployed container, or only one of
-/// `LOGIN_CODE_EMAIL` / `MAILGUN_DOMAIN` is set.
+/// When the dev file is requested in a deployed container; when only one of
+/// `LOGIN_CODE_EMAILS` / `MAILGUN_DOMAIN` is set; when an address is not a
+/// valid email; or when a deployed container has no email at all (nobody
+/// could sign in).
 pub fn resolve_mailer_choice(
     dev_file: Option<&str>,
     to: Option<&str>,
@@ -112,13 +118,35 @@ pub fn resolve_mailer_choice(
     match (non_empty(to), non_empty(domain)) {
         (Some(to), Some(domain)) => Ok(MailerChoice::Mailgun {
             domain: domain.to_owned(),
-            to: to.to_owned(),
+            to: parse_addresses(to)?,
         }),
+        (None, None) if non_empty(deployed).is_some() => Err(format!(
+            "{LOGIN_CODE_EMAILS_ENV} and {MAILGUN_DOMAIN_ENV} must be set in a deployed \
+             container: the emailed code is the only second sign-in step"
+        )),
         (None, None) => Ok(MailerChoice::Off),
         _ => Err(format!(
-            "set both {LOGIN_CODE_EMAIL_ENV} and {MAILGUN_DOMAIN_ENV}, or neither"
+            "set both {LOGIN_CODE_EMAILS_ENV} and {MAILGUN_DOMAIN_ENV}, or neither"
         )),
     }
+}
+
+/// Split and validate a comma-separated address list.
+fn parse_addresses(raw: &str) -> Result<Vec<String>, String> {
+    let addresses: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            budget_domain::validated::Email::try_new(a)
+                .map(|e| e.as_str().to_owned())
+                .map_err(|_| format!("{LOGIN_CODE_EMAILS_ENV} holds an invalid address"))
+        })
+        .collect::<Result<_, _>>()?;
+    if addresses.is_empty() {
+        return Err(format!("{LOGIN_CODE_EMAILS_ENV} holds no address"));
+    }
+    Ok(addresses)
 }
 
 impl SigninState {
@@ -127,14 +155,11 @@ impl SigninState {
     /// # Errors
     /// A message when the mail settings are inconsistent or the vault client
     /// cannot be built.
-    pub fn from_env(
-        users: Arc<dyn UserRepository>,
-        challenges_db: DatabaseConnection,
-    ) -> Result<Self, String> {
+    pub fn from_env(challenges_db: DatabaseConnection) -> Result<Self, String> {
         let env = |k: &str| std::env::var(k).ok();
         let choice = resolve_mailer_choice(
             env(LOGIN_CODE_DEV_FILE_ENV).as_deref(),
-            env(LOGIN_CODE_EMAIL_ENV).as_deref(),
+            env(LOGIN_CODE_EMAILS_ENV).as_deref(),
             env(MAILGUN_DOMAIN_ENV).as_deref(),
             env(DEPLOYED_CONTAINER_ENV).as_deref(),
         )?;
@@ -147,7 +172,12 @@ impl SigninState {
                 Some(Arc::new(FileLoginCodeMailer::new(path)))
             }
             MailerChoice::Mailgun { domain, to } => {
-                let vault: Arc<dyn SecretVault> = match non_empty(env("KEY_VAULT_URL").as_deref()) {
+                // The mail key may live in a different vault from the app's own
+                // secrets (MAILGUN_KEY_VAULT_URL); by default it is KEY_VAULT_URL.
+                let vault_url = env(MAILGUN_KEY_VAULT_URL_ENV)
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| env("KEY_VAULT_URL"));
+                let vault: Arc<dyn SecretVault> = match non_empty(vault_url.as_deref()) {
                     Some(url) => Arc::new(AzureKeyVault::new(url).map_err(|e| e.to_string())?),
                     None => Arc::new(EnvSecretVault::from_env()),
                 };
@@ -161,17 +191,16 @@ impl SigninState {
             }
             MailerChoice::Off => {
                 tracing::warn!(
-                    "Emailed sign-in codes are off ({LOGIN_CODE_EMAIL_ENV} / {MAILGUN_DOMAIN_ENV} \
-                     unset): the authenticator code is the only second sign-in step."
+                    "Emailed sign-in codes are off ({LOGIN_CODE_EMAILS_ENV} / {MAILGUN_DOMAIN_ENV} \
+                     unset): password and passkey sign-in cannot finish. Use LOCAL_LOGIN=1 or \
+                     {LOGIN_CODE_DEV_FILE_ENV} locally."
                 );
                 None
             }
         };
         let codes = LoginCodeService::new(
-            users,
             Arc::new(PostgresLoginChallengeRepository::new(challenges_db)),
             Arc::new(Argon2idHasher::new()),
-            super::totp_from_env(),
             Arc::new(OsRngLoginCodeGenerator),
             mailer,
         );
@@ -203,8 +232,7 @@ fn session_fault() -> ServerFnError {
 ///
 /// # Errors
 /// A 500 on a session or persistence fault. A failed email is not an error:
-/// it is reported as [`CodeEmail::Failed`] so the authenticator code can be
-/// used instead.
+/// it is reported as [`CodeEmail::Failed`] so the user can send another.
 pub async fn begin_second_step(
     session: &Session,
     state: &SigninState,
@@ -287,11 +315,29 @@ mod tests {
             Ok(MailerChoice::Off)
         );
         assert_eq!(
-            resolve_mailer_choice(None, Some("me@x.com"), Some("mg.x.dev"), Some("app")),
+            resolve_mailer_choice(
+                None,
+                Some(" me@x.com, other@y.org ,"),
+                Some("mg.x.dev"),
+                Some("app")
+            ),
             Ok(MailerChoice::Mailgun {
                 domain: "mg.x.dev".into(),
-                to: "me@x.com".into()
+                to: vec!["me@x.com".into(), "other@y.org".into()]
             })
+        );
+        assert!(
+            resolve_mailer_choice(
+                None,
+                Some("me@x.com, not-an-address"),
+                Some("mg.x.dev"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_mailer_choice(None, None, None, Some("budget-app")).is_err(),
+            "a deployment without email could not be signed into"
         );
         assert!(resolve_mailer_choice(None, Some("me@x.com"), None, None).is_err());
         assert_eq!(

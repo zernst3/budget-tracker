@@ -5,7 +5,9 @@
 //!   modulo bias).
 //! - [`MailgunLoginCodeMailer`]: sends the code through Mailgun's HTTP API. The
 //!   API key is read from the secret vault (`mailgun-api-key`) at send time;
-//!   the recipient is fixed by configuration (`LOGIN_CODE_EMAIL`).
+//!   the sender is `budget@<domain>` (the app's own address on the shared
+//!   Mailgun domain, as the itinerary app uses `trips@`), and the recipients
+//!   are fixed by configuration (`LOGIN_CODE_EMAILS`).
 //! - [`FileLoginCodeMailer`]: LOCAL ONLY. Writes the code to a file readable
 //!   only by the owner, for exercising the flow without sending email. The
 //!   server refuses it on a deployment.
@@ -23,6 +25,9 @@ use budget_domain::login_code::{LoginCodeGenerator, LoginCodeMailer};
 
 /// The vault secret holding the Mailgun sending key.
 pub const MAILGUN_API_KEY_SECRET: &str = "mailgun-api-key";
+
+/// The local part of the sender address: `budget@<MAILGUN_DOMAIN>`.
+pub const LOGIN_CODE_SENDER: &str = "budget";
 
 /// Mailgun's US-region API (the region `mg.zachary-ernst.dev` is set up in).
 pub const MAILGUN_DEFAULT_BASE_URL: &str = "https://api.mailgun.net/v3";
@@ -50,22 +55,33 @@ pub struct MailgunLoginCodeMailer {
     http: reqwest::Client,
     base_url: String,
     domain: String,
-    to: String,
+    to: Vec<String>,
     vault: Arc<dyn SecretVault>,
 }
 
 impl MailgunLoginCodeMailer {
-    /// A mailer sending from `noreply@<domain>` to `to`, reading the API key
-    /// from `vault`.
+    /// A mailer sending from `budget@<domain>` to every address in `to` (one
+    /// message), reading the API key from `vault`.
     ///
     /// # Errors
-    /// [`AuthError::LoginCodeDelivery`] if the HTTP client cannot be built.
+    /// [`AuthError::LoginCodeDelivery`] if `to` holds no address or the HTTP
+    /// client cannot be built.
     pub fn new(
         base_url: &str,
         domain: &str,
-        to: &str,
+        to: &[String],
         vault: Arc<dyn SecretVault>,
     ) -> Result<Self, AuthError> {
+        let to: Vec<String> = to
+            .iter()
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .collect();
+        if to.is_empty() {
+            return Err(AuthError::LoginCodeDelivery(
+                "no recipient address".to_owned(),
+            ));
+        }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -74,7 +90,7 @@ impl MailgunLoginCodeMailer {
             http,
             base_url: base_url.trim_end_matches('/').to_owned(),
             domain: domain.trim().to_owned(),
-            to: to.trim().to_owned(),
+            to,
             vault,
         })
     }
@@ -82,14 +98,16 @@ impl MailgunLoginCodeMailer {
     /// The Mailgun request for one code (built, not sent; testable offline).
     fn request(&self, api_key: &str, code: &str, valid_minutes: i64) -> reqwest::RequestBuilder {
         let url = format!("{}/{}/messages", self.base_url, self.domain);
-        let from = format!("Budget Tracker <noreply@{}>", self.domain);
+        let from = format!("Budget Tracker <{LOGIN_CODE_SENDER}@{}>", self.domain);
         let text = login_code_email_text(code, valid_minutes);
-        self.http.post(url).basic_auth("api", Some(api_key)).form(&[
-            ("from", from.as_str()),
-            ("to", self.to.as_str()),
-            ("subject", "Your Budget Tracker sign-in code"),
-            ("text", text.as_str()),
-        ])
+        let mut fields: Vec<(&str, &str)> = vec![("from", from.as_str())];
+        fields.extend(self.to.iter().map(|addr| ("to", addr.as_str())));
+        fields.push(("subject", "Your Budget Tracker sign-in code"));
+        fields.push(("text", text.as_str()));
+        self.http
+            .post(url)
+            .basic_auth("api", Some(api_key))
+            .form(&fields)
     }
 }
 
@@ -100,9 +118,8 @@ pub fn login_code_email_text(code: &str, valid_minutes: i64) -> String {
     format!(
         "Your Budget Tracker sign-in code is {code}\n\n\
          It works once and expires in {valid_minutes} minutes.\n\n\
-         If you did not just sign in, someone has your passkey or password. \
-         Change the password and remove any passkey you don't recognize under \
-         Settings."
+         If you did not just sign in, someone has your password or one of \
+         your devices. Do not share this code, and change your password."
     )
 }
 
@@ -190,7 +207,10 @@ mod tests {
         let mailer = MailgunLoginCodeMailer::new(
             "https://api.mailgun.net/v3/",
             "mg.example.dev",
-            "me@example.com",
+            &[
+                "me@example.com".to_owned(),
+                " other@example.org ".to_owned(),
+            ],
             vault,
         )
         .unwrap();
@@ -204,12 +224,25 @@ mod tests {
         assert!(auth.to_str().unwrap().starts_with("Basic "));
         let body = String::from_utf8(req.body().unwrap().as_bytes().unwrap().to_vec()).unwrap();
         assert!(body.contains("to=me%40example.com"), "{body}");
+        assert!(body.contains("to=other%40example.org"), "{body}");
         assert!(body.contains("042917"), "{body}");
-        assert!(body.contains("noreply%40mg.example.dev"), "{body}");
+        assert!(body.contains("budget%40mg.example.dev"), "{body}");
         assert!(
             !body.contains("key-123"),
             "the API key must not be in the body"
         );
+    }
+
+    #[test]
+    fn a_mailer_needs_a_recipient() {
+        let vault = Arc::new(EnvSecretVault::from_env());
+        let mailer = MailgunLoginCodeMailer::new(
+            MAILGUN_DEFAULT_BASE_URL,
+            "mg.x.dev",
+            &[" ".to_owned()],
+            vault,
+        );
+        assert!(mailer.is_err());
     }
 
     #[tokio::test]

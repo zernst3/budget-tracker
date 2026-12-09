@@ -14,7 +14,6 @@
 //!
 //! Phase B4 adds the `ensure_month` lazy-init server function.
 
-pub mod account;
 pub mod annual_actuals;
 pub mod assistant;
 pub mod auth;
@@ -43,7 +42,6 @@ pub mod triage;
 #[cfg(feature = "server")]
 pub mod gate;
 
-pub use account::{TotpEnrollmentDto, totp_enrollment};
 pub use assistant::{
     AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,
     confirm_budget_action, propose_budget_action,
@@ -71,8 +69,8 @@ pub use ledger_edit::{
 };
 pub use month_view::ensure_month;
 pub use passkey::{
-    finish_passkey_authentication, finish_passkey_registration, start_passkey_authentication,
-    start_passkey_registration,
+    PasskeySummaryDto, finish_passkey_authentication, finish_passkey_registration, list_passkeys,
+    start_passkey_authentication, start_passkey_registration,
 };
 pub use plaid_vault_sync::{
     PlaidVaultStatusDto, PlaidVaultSyncResultDto, plaid_vault_sync_status,

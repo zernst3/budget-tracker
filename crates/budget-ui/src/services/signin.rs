@@ -4,8 +4,8 @@
 //! 1. Prove who you are: a passkey
 //!    ([`finish_passkey_authentication`](super::finish_passkey_authentication))
 //!    or the password ([`start_password_signin`]).
-//! 2. Prove you can read the account's mailbox: the code emailed in step one,
-//!    or the authenticator-app code ([`finish_signin`]).
+//! 2. Prove you can read your mailbox: the code emailed in step one
+//!    ([`finish_signin`]).
 //!
 //! Only step two writes a signed-in session, and it lasts 24 hours from then.
 //! Every failure is the same opaque 401: nothing says which check failed or
@@ -23,9 +23,9 @@ pub enum CodeEmail {
         /// Seconds until another can be sent.
         retry_after_secs: i64,
     },
-    /// Sending failed; use the authenticator code.
+    /// Sending failed; another can be requested.
     Failed,
-    /// Email codes are not set up here; use the authenticator code.
+    /// Email codes are not set up on this server (local runs only).
     Off,
 }
 
@@ -96,7 +96,7 @@ pub async fn resend_login_code() -> Result<SecondStep, ServerFnError> {
     send_code(&signin, pending.user_id, now).await
 }
 
-/// Step two: the emailed code or the authenticator code. On success the
+/// Step two: the emailed code. On success the
 /// session is signed in for 24 hours (and its id rotated).
 ///
 /// # Errors
@@ -125,8 +125,8 @@ pub async fn finish_signin(code: String) -> Result<(), ServerFnError> {
     match signin.codes.verify(pending.user_id, &code, now).await {
         Ok(()) => {}
         Err(AuthError::InvalidCredentials) => {
-            // Count it against this sign-in too, so the authenticator code
-            // cannot be guessed without limit.
+            // Count it against this sign-in too, so codes cannot be guessed
+            // without limit across resends.
             pending.wrong_tries += 1;
             session
                 .insert(SESSION_PENDING_SIGNIN_KEY, pending)

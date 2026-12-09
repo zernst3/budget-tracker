@@ -1101,37 +1101,10 @@ body {
   line-height: 1.5;
 }
 
-.account-qr {
-  display: flex;
-  justify-content: center;
-  padding: 1rem;
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-}
-
-.account-qr svg {
-  width: 220px;
-  height: 220px;
-}
-
 .account-card__hint {
   margin: 1.25rem 0 0.4rem;
   font-size: 0.8rem;
   color: #64748b;
-}
-
-.account-secret {
-  display: block;
-  padding: 0.6rem 0.75rem;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.95rem;
-  letter-spacing: 0.08em;
-  word-break: break-all;
-  color: #1a202c;
 }
 
 .account-card__error {
@@ -2139,4 +2112,12 @@ body {
 .held-money__rows td {
   padding: 0.25rem 0.4rem;
   border-top: 1px solid #edf2f7;
+}
+
+/* Settings → Passkeys list. */
+.passkey-list {
+  margin: 0 0 0.9rem;
+  padding-left: 1.1rem;
+  font-size: 0.9rem;
+  color: #334155;
 }

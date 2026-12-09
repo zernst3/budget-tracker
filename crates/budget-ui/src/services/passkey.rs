@@ -296,3 +296,44 @@ pub async fn finish_passkey_authentication(
     let signin = SigninState::extract().await?;
     begin_second_step(&session, &signin, user_id).await
 }
+
+/// One registered passkey, as the settings page lists it. Carries no key
+/// material or credential id.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PasskeySummaryDto {
+    /// When it was added (`YYYY-MM-DD`, UTC).
+    pub added_on: String,
+    /// When it last signed in (`YYYY-MM-DD`, UTC), if ever.
+    pub last_used_on: Option<String>,
+}
+
+/// The signed-in user's passkeys, oldest first (GATED).
+///
+/// # Errors
+/// `401` without a signed-in session; `500` on a persistence fault.
+#[server]
+pub async fn list_passkeys() -> Result<Vec<PasskeySummaryDto>, ServerFnError> {
+    use dioxus::fullstack::FullstackContext;
+    use dioxus::fullstack::axum::Extension;
+
+    use crate::server_state::AppState;
+    use crate::services::gate::require_authed_user;
+
+    let authed = require_authed_user().await?;
+    let Extension(state) = FullstackContext::extract::<Extension<AppState>, _>()
+        .await
+        .map_err(|_| ServerFnError::new("server state unavailable"))?;
+    let mut credentials = state
+        .auth
+        .list_credentials(authed.id())
+        .await
+        .map_err(|_| ServerFnError::new("could not list passkeys"))?;
+    credentials.sort_by_key(|c| c.created_at);
+    Ok(credentials
+        .into_iter()
+        .map(|c| PasskeySummaryDto {
+            added_on: c.created_at.format("%Y-%m-%d").to_string(),
+            last_used_on: c.last_used_at.map(|t| t.format("%Y-%m-%d").to_string()),
+        })
+        .collect())
+}

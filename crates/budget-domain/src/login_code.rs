@@ -2,10 +2,9 @@
 //!
 //! Signing in takes two steps. The first proves who you are with something
 //! only you hold: a passkey (Face ID / Touch ID) or the password. The second
-//! proves you can read the account's mailbox: a 6-digit code emailed for this
-//! sign-in. The authenticator-app (TOTP) code is accepted in its place, so a
-//! mail outage cannot lock the user out. A completed sign-in lasts
-//! [`SIGNED_IN_HOURS`].
+//! proves you can read the owner's mailbox: a 6-digit code emailed for this
+//! sign-in (to every configured address). There is no authenticator-app
+//! fallback. A completed sign-in lasts [`SIGNED_IN_HOURS`].
 //!
 //! Each code is a [`LoginChallenge`]: stored only as a hash, valid for
 //! [`CODE_TTL_MINUTES`], usable once, and dead after [`MAX_ATTEMPTS`] wrong

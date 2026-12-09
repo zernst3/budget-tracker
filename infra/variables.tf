@@ -102,14 +102,18 @@ variable "budget_user_email" {
   type        = string
 }
 
-variable "login_code_email" {
-  description = "Mailbox the emailed sign-in codes go to (LOGIN_CODE_EMAIL). Set in terraform.tfvars (gitignored). Empty turns emailed codes off: the authenticator code is then the only second step."
-  type        = string
-  default     = ""
+variable "login_code_emails" {
+  description = "Mailboxes the emailed sign-in codes go to (LOGIN_CODE_EMAILS); each gets every code. Set in terraform.tfvars (gitignored). Required: the emailed code is the only second sign-in step, and the app refuses to start without it."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.login_code_emails) > 0
+    error_message = "Set at least one address in login_code_emails."
+  }
 }
 
 variable "mailgun_domain" {
-  description = "Mailgun sending domain for sign-in codes (MAILGUN_DOMAIN). Its API key is the Key Vault secret mailgun-api-key."
+  description = "Mailgun sending domain for sign-in codes (MAILGUN_DOMAIN); they come from budget@<domain>. Its API key is the Key Vault secret mailgun-api-key."
   type        = string
   default     = "mg.zachary-ernst.dev"
 }

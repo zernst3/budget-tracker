@@ -215,14 +215,13 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let state = AppState::from_connections(db, credentials_db)
         .map_err(|e| anyhow::anyhow!("building the webauthn engine: {e}"))?;
 
-    // The two-step sign-in's emailed codes (`LOGIN_CODE_EMAIL` + `MAILGUN_DOMAIN`,
+    // The two-step sign-in's emailed codes (`LOGIN_CODE_EMAILS` + `MAILGUN_DOMAIN`,
     // or `LOGIN_CODE_DEV_FILE` locally). Misconfigured mail fails startup.
     let challenges_db = connect()
         .await
         .context("connecting to the database (login codes)")?;
-    let signin_state =
-        crate::server_state::signin::SigninState::from_env(state.users.clone(), challenges_db)
-            .map_err(|e| anyhow::anyhow!("configuring sign-in codes: {e}"))?;
+    let signin_state = crate::server_state::signin::SigninState::from_env(challenges_db)
+        .map_err(|e| anyhow::anyhow!("configuring sign-in codes: {e}"))?;
 
     // Resolve the single provisioned user once from `BUDGET_USER_EMAIL` (SPEC §9)
     // so both `MonthViewState` (real `ConfigDrivenIncomeExpectation`, DRIFT

@@ -7,14 +7,13 @@
 //!    everyday path) or the password. The passkey resolves the account by the
 //!    typed email and runs the browser ceremony
 //!    ([`authenticate_passkey_ceremony`]).
-//! 2. **The code.** The 6-digit code just emailed to the account's mailbox, or
-//!    the authenticator app's current code. Success signs in for 24 hours.
+//! 2. **The code.** The 6-digit code just emailed to the owner's mailboxes.
+//!    Success signs in for 24 hours.
 //!
 //! Every rejection is a single opaque message (the server returns the same 401
 //! for every failure). Built for a phone first: 16px inputs (no iOS zoom),
 //! 44px tap targets, the numeric keypad and one-time-code autofill for the
-//! code. Styled via the `.auth-*` classes in `app.css`. Passkey and
-//! authenticator setup live on the authenticated `/account` screen.
+//! code. Styled via the `.auth-*` classes in `app.css`.
 
 use dioxus::prelude::*;
 
@@ -34,7 +33,7 @@ const MAX_CODE_TRIES: u32 = 5;
 enum Step {
     /// Passkey or password.
     Identify,
-    /// The emailed or authenticator code; holds what happened to the email.
+    /// The emailed code; holds what happened to the email.
     Code(CodeEmail),
 }
 
@@ -45,10 +44,8 @@ fn code_prompt(email: CodeEmail) -> &'static str {
         CodeEmail::CoolingDown { .. } => {
             "A code was emailed less than a minute ago. Use that one, or wait a moment to send another."
         }
-        CodeEmail::Failed => {
-            "The email could not be sent. Enter the code from your authenticator app instead."
-        }
-        CodeEmail::Off => "Enter the code from your authenticator app.",
+        CodeEmail::Failed => "The email could not be sent. Try sending a new code.",
+        CodeEmail::Off => "Sign-in codes are not set up on this server.",
     }
 }
 
@@ -247,7 +244,7 @@ pub fn Login() -> Element {
                         }
                     }
                     p { class: "auth-note",
-                        "Your authenticator app's code works here too. You'll stay signed in for 24 hours." }
+                        "You'll stay signed in for 24 hours." }
                     div { class: "auth-actions",
                         if !matches!(email_status, CodeEmail::Off) {
                             button {

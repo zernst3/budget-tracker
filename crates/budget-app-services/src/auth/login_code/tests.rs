@@ -8,36 +8,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 
 use budget_domain::RepositoryError;
-use budget_domain::auth::{AuthError, PasswordHasher, TotpEnrollment, TotpService};
+use budget_domain::auth::{AuthError, PasswordHasher};
 use budget_domain::ids::UserId;
 use budget_domain::login_code::{
     LoginChallenge, LoginChallengeRepository, LoginCodeGenerator, LoginCodeMailer, MAX_ATTEMPTS,
 };
-use budget_domain::repositories::UserRepository;
-use budget_domain::uow::UnitOfWork;
-use budget_domain::user::User;
-use budget_domain::validated::Email;
 
 use super::{CodeDelivery, LoginCodeService};
 
-const TOTP_SECRET: &str = "SECRET";
-const TOTP_CODE: &str = "777777";
 const EMAILED: &str = "042917";
-
-struct Users(User);
-
-#[async_trait]
-impl UserRepository for Users {
-    async fn find_by_id(&self, id: UserId) -> Result<Option<User>, RepositoryError> {
-        Ok((self.0.id == id).then(|| self.0.clone()))
-    }
-    async fn find_by_email(&self, email: &str) -> Result<Option<User>, RepositoryError> {
-        Ok((self.0.email.as_str() == email).then(|| self.0.clone()))
-    }
-    async fn save(&self, _: &User, _: Option<&dyn UnitOfWork>) -> Result<(), RepositoryError> {
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct Challenges(Mutex<Vec<LoginChallenge>>);
@@ -75,20 +54,6 @@ impl PasswordHasher for Hasher {
     }
 }
 
-struct Totp;
-
-impl TotpService for Totp {
-    fn enroll(&self, _: &str) -> Result<TotpEnrollment, AuthError> {
-        unreachable!()
-    }
-    fn verify(&self, secret: &str, code: &str) -> Result<bool, AuthError> {
-        Ok(secret == TOTP_SECRET && code == TOTP_CODE)
-    }
-    fn provisioning_uri(&self, _: &str, _: &str) -> Result<String, AuthError> {
-        unreachable!()
-    }
-}
-
 struct Fixed;
 
 impl LoginCodeGenerator for Fixed {
@@ -114,17 +79,6 @@ impl LoginCodeMailer for Outbox {
     }
 }
 
-fn user() -> User {
-    User {
-        id: UserId::generate(),
-        email: Email::try_new("me@example.com").unwrap(),
-        password_hash: "hash:pw".to_owned(),
-        totp_secret: Some(TOTP_SECRET.to_owned()),
-        tracking_start_date: chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
-        created_at: Utc::now(),
-    }
-}
-
 fn t(secs: i64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap() + Duration::seconds(secs)
 }
@@ -137,15 +91,12 @@ struct Rig {
 }
 
 fn rig_with(outbox: Option<Arc<Outbox>>) -> Rig {
-    let u = user();
-    let user_id = u.id;
+    let user_id = UserId::generate();
     let challenges = Arc::new(Challenges::default());
     let outbox_for_rig = outbox.clone().unwrap_or_default();
     let svc = LoginCodeService::new(
-        Arc::new(Users(u)),
         challenges.clone(),
         Arc::new(Hasher),
-        Arc::new(Totp),
         Arc::new(Fixed),
         outbox.map(|o| o as Arc<dyn LoginCodeMailer>),
     );
@@ -231,18 +182,7 @@ async fn a_resend_within_a_minute_waits_and_keeps_the_first_code() {
 }
 
 #[tokio::test]
-async fn the_authenticator_code_works_instead_and_closes_the_emailed_one() {
-    let r = rig();
-    r.svc.send(r.user_id, t(0)).await.unwrap();
-    r.svc.verify(r.user_id, TOTP_CODE, t(5)).await.unwrap();
-    assert_eq!(
-        r.svc.verify(r.user_id, EMAILED, t(6)).await,
-        Err(AuthError::InvalidCredentials)
-    );
-}
-
-#[tokio::test]
-async fn without_email_only_the_authenticator_code_works() {
+async fn without_email_no_code_is_accepted() {
     let r = rig_with(None);
     assert!(!r.svc.email_enabled());
     assert_eq!(
@@ -250,7 +190,15 @@ async fn without_email_only_the_authenticator_code_works() {
         CodeDelivery::NotConfigured
     );
     assert!(r.svc.verify(r.user_id, EMAILED, t(1)).await.is_err());
-    r.svc.verify(r.user_id, TOTP_CODE, t(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_emailed_code_is_accepted() {
+    let r = rig();
+    r.svc.send(r.user_id, t(0)).await.unwrap();
+    // Any other six digits (an authenticator code, a guess) is a wrong try.
+    assert!(r.svc.verify(r.user_id, "777777", t(1)).await.is_err());
+    r.svc.verify(r.user_id, EMAILED, t(2)).await.unwrap();
 }
 
 #[tokio::test]
