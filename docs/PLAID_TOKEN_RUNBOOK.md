@@ -102,6 +102,21 @@ The match is saved, so later syncs reuse it directly. **After each first sync, c
 
 ## Phase 2: Production Token Acquisition (Strict 1-Item-Per-Institution Procedure)
 
+> **Use `scripts/plaid-link.sh <slug> <products>`** (added 2026-12-09). It replaces the Quickstart steps below:
+> - It opens Plaid Hosted Link, so Plaid's own page handles each bank's login, OAuth included, and no redirect URI or Quickstart app is needed.
+> - It exchanges the token and stores it as `plaid-access-<slug>` with its tags, verified by hash. The token is never shown.
+> - It refuses a slug whose secret already holds a token, so you can't spend a second Item by accident. A secret holding exactly `PLACEHOLDER` counts as not linked.
+>
+> Institutions as Plaid lists them (`/institutions/search`, 2026-12-09):
+>
+> | Bank | Plaid entry | OAuth |
+> |---|---|---|
+> | Morgan Stanley | `ins_115699` "Morgan Stanley", not E\*TRADE | no |
+> | Bank of America | `ins_127989` "Bank of America" (transactions only) | yes |
+> | Amazon store card | `ins_110743` "Amazon.com Store Card", or `ins_116589` "Synchrony Bank" | no |
+> | Charles Schwab | `ins_11` "Charles Schwab" | yes; can take up to 5 business days |
+> | Fidelity | `ins_12` "Fidelity". There is no separate NetBenefits entry. | yes |
+
 > **STOP & CHECK BEFORE STARTING PHASE 2:**
 > - [ ] Phase 1 Sandbox sync passed end-to-end.
 > - [ ] Your **Azure Key Vault** is created and `az login` works from your terminal.
