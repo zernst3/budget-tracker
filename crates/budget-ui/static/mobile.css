@@ -1,0 +1,657 @@
+/*
+ * mobile.css — phone-width layer over app.css (375–430 px iPhones).
+ *
+ * Served as part of /app.css: server.rs concatenates app.css then this file,
+ * so these rules come later in the cascade and win on equal specificity.
+ *
+ * Everything that changes layout sits inside `@media (max-width: 640px)`, so
+ * desktop rendering is untouched. The only rule outside it hides the
+ * key-columns switch, an element that exists only for phones.
+ *
+ * `!important` appears only where it must beat an inline `style` attribute
+ * (chorale's fixed px column widths and editor font, and the min-width the
+ * Pending card sets inline on its selects).
+ *
+ * 640px must match `NARROW_MAX_WIDTH_PX` in components/key_columns.rs.
+ */
+
+/* ----- Key-columns switch (components/key_columns.rs) ----- */
+.key-cols-toggle {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  /* ===== Base ============================================================
+     Scoped to the signed-in screens (.app-shell / .page-content): the
+     sign-in screen is styled by its own rewrite and gets nothing from here. */
+  .app-shell,
+  .page-content {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    /* No double-tap zoom delay; pinch zoom still works. */
+    touch-action: manipulation;
+  }
+
+  /* iOS Safari zooms the page into any focused control under 16px. */
+  .page-content input,
+  .page-content select,
+  .page-content textarea,
+  [data-chorale-editor] {
+    font-size: 16px !important;
+  }
+
+  .page-content img,
+  .page-content svg,
+  .page-content video {
+    max-width: 100%;
+  }
+
+  .page-content {
+    padding: 0.85rem 0.75rem calc(4.5rem + env(safe-area-inset-bottom, 0px));
+    min-width: 0;
+  }
+
+  .page-title {
+    font-size: 1.25rem;
+    margin-bottom: 0.75rem;
+  }
+
+  /* ===== Nav: brand + Sign out on top, the four screens as a bottom tab bar */
+  .nav-bar {
+    padding: 0 0.75rem;
+    min-height: 48px;
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .nav-bar__brand {
+    display: flex;
+    align-items: center;
+    min-height: 48px;
+  }
+
+  .nav-bar__links {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 100;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    padding: 0.3rem 0.4rem calc(0.3rem + env(safe-area-inset-bottom, 0px));
+    background: #1f2937;
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.18);
+  }
+
+  .nav-bar__link {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0.25rem 0.2rem;
+    font-size: 0.85rem;
+    text-align: center;
+    border-radius: 8px;
+  }
+
+  /* Sign out stays in the top bar, pinned to its right edge. The top bar is
+     sticky at the top of the viewport, so a fixed position lines up with it. */
+  .nav-bar__signout {
+    position: fixed;
+    top: calc(2px + env(safe-area-inset-top, 0px));
+    right: 0.75rem;
+    z-index: 101;
+    margin: 0;
+    min-height: 44px;
+    padding: 0 0.85rem;
+    font-size: 0.85rem;
+  }
+
+  /* ===== Buttons and tap targets (>= 44px) =============================== */
+  .pull-btn,
+  .triage-btn,
+  .btn--ghost,
+  .portfolio-review .btn,
+  .month-nav__btn,
+  .data-source-toggle__opt,
+  .key-cols-toggle__btn {
+    min-height: 44px;
+  }
+
+  .btn--sm {
+    min-height: 40px;
+  }
+
+  .modal-dialog__close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .csv-file-chip__remove {
+    min-height: 36px;
+    padding: 0.3rem 0.75rem;
+  }
+
+  .page-content input[type="checkbox"],
+  .page-content input[type="radio"] {
+    width: 22px;
+    height: 22px;
+  }
+
+  .config-check-label,
+  .account-drip-toggle,
+  .account-payroll-toggle,
+  .intake-checkbox {
+    min-height: 44px;
+  }
+
+  /* Text inputs and selects outside tables get a comfortable height. */
+  .field-label select,
+  .field-label input[type="text"],
+  .field-label input[type="number"],
+  .field-label input[type="search"],
+  .settings-money-input,
+  .settings-version-select,
+  .upload-controls input[type="text"],
+  .upload-controls select,
+  .review-controls select,
+  .config-select,
+  .assistant-card__input,
+  .payroll-amount-input {
+    min-height: 44px;
+  }
+
+  /* ===== Key-columns switch ============================================= */
+  .key-cols-toggle {
+    display: flex;
+    justify-content: flex-end;
+    margin: 0 0 0.5rem;
+  }
+
+  .key-cols-toggle__btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0 0.8rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #334155;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+
+  .key-cols-toggle__track {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    background: #cbd5e1;
+    transition: background 0.15s;
+    flex: none;
+  }
+
+  .key-cols-toggle__thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.3);
+    transition: transform 0.15s;
+  }
+
+  .key-cols-toggle__btn[aria-checked="true"] .key-cols-toggle__track {
+    background: #1f2937;
+  }
+
+  .key-cols-toggle__btn[aria-checked="true"] .key-cols-toggle__thumb {
+    transform: translateX(14px);
+  }
+
+  /* Non-key columns of plain tables collapse while the setting is on. */
+  .key-cols .col-opt {
+    display: none;
+  }
+
+  /* ===== Ledger (/budget) =============================================== */
+  .month-nav {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .month-nav__btn {
+    min-width: 44px;
+    padding: 0 0.85rem;
+  }
+
+  .month-nav__label {
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 1.05rem;
+  }
+
+  .month-nav__totals {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .ledger-totals-bar {
+    padding: 0.65rem 0.75rem;
+  }
+
+  .ledger-totals-row {
+    align-items: flex-start;
+  }
+
+  .envelope-toggle {
+    min-height: 48px;
+    padding: 0.5rem 0.75rem;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .envelope-toggle__left {
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .envelope-table th,
+  .envelope-table td {
+    padding-left: 0.35rem;
+    padding-right: 0.35rem;
+  }
+
+  .envelope-table th {
+    font-size: 0.7rem;
+    letter-spacing: 0.02em;
+  }
+
+  .envelope-table td {
+    font-size: 0.82rem;
+  }
+
+  /* Badges keep their pill shape; "($454.21 closed)" may wrap under the
+     amount instead of widening the column. */
+  .envelope-table .settings-badge {
+    white-space: nowrap;
+    margin-left: 0;
+  }
+
+  .envelope-table .envelope-rem-sub {
+    white-space: normal;
+  }
+
+  .envelope-header .key-cols-toggle {
+    margin: 0;
+    padding: 0.5rem 0.5rem 0.25rem;
+  }
+
+  .envelope-unused-toggle td {
+    padding-top: 0.75rem;
+    padding-bottom: 0.75rem;
+  }
+
+  /* Day-grouped grid: the indent costs width a phone does not have. */
+  .day-detail {
+    padding: 0.25rem 0 0.5rem;
+  }
+
+  /* Chorale draws its cells at fixed px widths; at phone width the table
+     scrolls inside its own frame instead of widening the page. */
+  .chorale-root,
+  [data-chorale-theme] {
+    max-width: 100%;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* ===== Budget settings, annual actuals, backups ======================== */
+  .settings-income-row > * {
+    flex: 1 1 100%;
+  }
+
+  .settings-money-input {
+    width: 100%;
+  }
+
+  .settings-row-actions {
+    justify-content: flex-start;
+  }
+
+  /* ===== Assistant ======================================================= */
+  .assistant-card {
+    padding: 0.75rem;
+  }
+
+  .assistant-card__row > button,
+  .assistant-input-row > button,
+  .assistant-proposal__actions > button {
+    flex: 1 1 auto;
+  }
+
+  /* ===== Pending triage ================================================== */
+  .pull-bar {
+    gap: 0.5rem;
+  }
+
+  .pull-bar > button {
+    flex: 1 1 calc(50% - 0.5rem);
+  }
+
+  .pull-bar > .pull-status {
+    flex: 1 1 100%;
+  }
+
+  .data-source-toggle__options {
+    width: 100%;
+  }
+
+  .data-source-toggle__opt {
+    flex: 1 1 0;
+  }
+
+  .inbox-card {
+    padding: 0.75rem;
+  }
+
+  .inbox-card__header {
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+  }
+
+  .inbox-card__desc {
+    flex: 1 1 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .inbox-card__fields,
+  .split-hold__row,
+  .pending-match {
+    gap: 0.6rem;
+  }
+
+  .inbox-card__fields > .field-label,
+  .split-hold__row > .field-label,
+  .pending-match > .field-label {
+    flex: 1 1 100%;
+  }
+
+  .inbox-card__fields .field-label select,
+  .inbox-card__fields .field-label input,
+  .split-hold .field-label select,
+  .split-hold .field-label input,
+  .pending-match .field-label select,
+  .pending-match .field-label input {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+
+  .inbox-card__fields > button,
+  .split-hold__row > button,
+  .pending-match > button {
+    flex: 1 1 calc(33% - 0.6rem);
+    align-self: stretch;
+  }
+
+  .split-hold {
+    padding: 0.6rem;
+  }
+
+  .pre-plaid {
+    padding: 0.75rem;
+  }
+
+  /* ===== Dialogs ========================================================= */
+  .modal-backdrop {
+    padding: 0.5rem;
+    align-items: flex-end;
+  }
+
+  .modal-dialog {
+    width: 100%;
+    max-height: calc(100dvh - 1rem);
+  }
+
+  .modal-dialog__header,
+  .modal-dialog__body,
+  .modal-dialog__footer {
+    padding-left: 0.9rem;
+    padding-right: 0.9rem;
+  }
+
+  .modal-dialog__footer > button {
+    flex: 1 1 auto;
+  }
+
+  /* ===== Settings (the sign-in screen is styled with its own rewrite) ==== */
+  .account-card {
+    padding: 1.1rem 0.9rem 1.25rem;
+  }
+
+  .account-qr svg {
+    width: min(220px, 100%);
+    height: auto;
+  }
+
+  /* ===== Portfolio ======================================================= */
+  .portfolio-card {
+    padding: 0.75rem 0.5rem;
+  }
+
+  .portfolio-header-actions,
+  .portfolio-view-switcher {
+    width: 100%;
+  }
+
+  .portfolio-header-actions > .btn,
+  .portfolio-view-switcher > .btn {
+    flex: 1 1 auto;
+  }
+
+  .portfolio-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+
+  .portfolio-kpi {
+    padding: 0.6rem 0.7rem;
+    min-width: 0;
+  }
+
+  .portfolio-kpi__value {
+    font-size: 1.05rem;
+    overflow-wrap: anywhere;
+  }
+
+  /* The cash card lists its accounts; give it the full row. */
+  .portfolio-kpi:has(.cash-breakdown-list) {
+    grid-column: 1 / -1;
+  }
+
+  .account-group {
+    padding: 0.75rem;
+  }
+
+  .positions-table th,
+  .positions-table td {
+    padding-left: 0.3rem;
+    padding-right: 0.3rem;
+  }
+
+  /* A long symbol (a 401(k) fund code) may break rather than widen the table. */
+  .portfolio-unified-table td:first-child {
+    overflow-wrap: anywhere;
+  }
+
+  .portfolio-unified-table th {
+    font-size: 0.68rem;
+  }
+
+  .portfolio-unified-table td {
+    font-size: 0.82rem;
+  }
+
+  .portfolio-summary-row td,
+  .portfolio-account-group-row td {
+    height: 44px;
+  }
+
+  .portfolio-account-group-row__inner {
+    flex-wrap: wrap;
+    gap: 0.15rem 0.75rem;
+  }
+
+  .account-payroll-controls {
+    padding: 0.5rem;
+  }
+
+  .cash-summary-bar {
+    gap: 0.5rem 1rem;
+  }
+
+  .reauth-banner__row > button {
+    flex: 1 1 auto;
+  }
+
+  /* Held money: a name's rows scroll inside the card if they must. */
+  .held-money__head {
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+  }
+
+  .table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* ===== Settings: long paths and the category editor ==================== */
+  .backup-meta code {
+    overflow-wrap: anywhere;
+    word-break: break-all;
+  }
+
+  /* The category editor is a form, so it stacks into one card per category
+     instead of collapsing columns: name on top, then budget, the Assumed
+     switch, expected bills, and the row's buttons. The labels come from CSS
+     because the header row is hidden; the column order is fixed in
+     views/budget_settings_panel.rs (CategorySettingRow). */
+  .settings-cat-table,
+  .settings-cat-table tbody {
+    display: block;
+  }
+
+  .settings-cat-table thead {
+    display: none;
+  }
+
+  .settings-cat-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: end;
+    gap: 0.35rem 0.75rem;
+    padding: 0.7rem 0.15rem;
+    border-bottom: 1px solid #e2e8f0;
+  }
+
+  .settings-cat-table td {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    padding: 0;
+    border: none;
+    text-align: left !important;
+  }
+
+  .settings-cat-table td:nth-child(1) {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    font-weight: 600;
+  }
+
+  .settings-cat-table td:nth-child(2)::before,
+  .settings-cat-table td:nth-child(3)::before,
+  .settings-cat-table td:nth-child(4)::before {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: #64748b;
+  }
+
+  .settings-cat-table td:nth-child(2)::before { content: "Monthly budget ($)"; }
+  .settings-cat-table td:nth-child(3)::before { content: "Assumed"; }
+  .settings-cat-table td:nth-child(4)::before { content: "Bills / mo"; }
+
+  .settings-cat-table td:nth-child(3) {
+    align-items: center;
+    min-height: 44px;
+    justify-content: flex-end;
+  }
+
+  .settings-cat-table td:nth-child(5) {
+    grid-column: 1 / -1;
+  }
+
+  .settings-cat-table .settings-money-input--sm {
+    width: 100%;
+  }
+
+  .settings-bills-input {
+    min-height: 44px;
+    width: 4.5rem;
+  }
+
+  .settings-row-actions > button {
+    flex: 1 1 auto;
+  }
+
+  /* ===== Small fixes found at 375 px ===================================== */
+  /* Pending card header: badges keep their pill shape instead of folding
+     into a three-line circle beside the description. */
+  .inbox-card__header .badge--pending,
+  .inbox-card__header .badge--account,
+  .inbox-card__header .badge--warn-account {
+    white-space: nowrap;
+  }
+
+  /* Chorale's pager buttons are 26 px squares; give them a thumb-sized hit
+     area (their size is inline, hence !important). */
+  .chorale-root button {
+    min-width: 40px !important;
+    min-height: 40px !important;
+  }
+
+  /* Day-grid cells: chorale pads 1rem each side inline; halve it so the key
+     columns keep their text. */
+  .day-detail .chorale-root td,
+  .day-detail .chorale-root th {
+    padding-left: 0.45rem !important;
+    padding-right: 0.45rem !important;
+  }
+
+  /* The modal can be taller than a phone; its body scrolls, not the page. */
+  .modal-backdrop {
+    overflow-y: auto;
+  }
+
+  /* The pending-charge search box has no base style of its own. */
+  .field-label input[type="search"] {
+    padding: 0.3rem 0.45rem;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    background: #fff;
+  }
+
+  /* ===== Pending: a label's long select option must not set the card's
+     minimum width. */
+  .field-label {
+    min-width: 0;
+  }
+}

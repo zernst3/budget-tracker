@@ -51,7 +51,7 @@ use dioxus::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::Route;
-use crate::components::NavBar;
+use crate::components::{KeyColumnsToggle, NavBar, use_key_columns};
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
     MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
@@ -273,6 +273,61 @@ fn counted_sum(rows: &[&TxnRow]) -> CellValue {
 // ---------------------------------------------------------------------------
 // Navigation helpers
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Key columns (phone width): the day grid keeps Description, Category, Amount
+// ---------------------------------------------------------------------------
+
+/// Transaction columns that collapse at phone width while "Key columns" is on.
+/// The day is already the parent row's label, Type is a hint, and Comment is
+/// still editable with the setting off.
+const LEDGER_OPTIONAL_COLUMNS: [&str; 3] = ["date", "type", "comment"];
+
+/// Phone-width widths (px) for the columns that stay, sized so the three fit a
+/// 375 px iPhone inside the day row's frame.
+const LEDGER_KEY_COLUMN_WIDTHS: [(&str, f64); 3] = [
+    ("description", 136.0),
+    ("category", 118.0),
+    ("amount", 88.0),
+];
+
+/// The transaction table's state with the key-columns setting applied
+/// (`active`) or lifted. `None` when nothing would change, so the caller skips
+/// a redundant signal write (and re-render) on every desktop mount.
+fn apply_ledger_key_columns(
+    state: &TableState<TxnRow>,
+    active: bool,
+) -> Option<TableState<TxnRow>> {
+    let already = LEDGER_OPTIONAL_COLUMNS
+        .iter()
+        .all(|id| state.is_column_visible(ColumnId(id)) != active)
+        && LEDGER_KEY_COLUMN_WIDTHS.iter().all(|(id, w)| {
+            let set = state.column_widths.get(&ColumnId(id)).copied();
+            if active {
+                set == Some(*w)
+            } else {
+                set.is_none()
+            }
+        });
+    if already {
+        return None;
+    }
+    let mut next = state.clone();
+    for id in LEDGER_OPTIONAL_COLUMNS {
+        next = chorale_core::set_column_visibility(&next, ColumnId(id), !active);
+    }
+    for (id, width) in LEDGER_KEY_COLUMN_WIDTHS {
+        next = if active {
+            match chorale_core::set_column_width(&next, ColumnId(id), width) {
+                Ok(s) => s,
+                Err(_) => next,
+            }
+        } else {
+            chorale_core::reset_column_width(&next, ColumnId(id))
+        };
+    }
+    Some(next)
+}
 
 fn prev_month(year: i32, month: i32) -> (i32, i32) {
     if month == 1 {
@@ -670,14 +725,18 @@ fn EnvelopeSummary(
                     "No categories for this month."
                 }
             } else {
+                // Key columns (phone width): Category, Budgeted and Remaining.
+                // Actual (Closed) and Committed collapse; the totals bar above
+                // the assistant still shows both spends.
+                KeyColumnsToggle {}
                 div { class: "envelope-table-wrap",
                     table { class: "envelope-table",
                         thead {
                             tr {
                                 th { "Category" }
                                 th { "Budgeted" }
-                                th { "Actual (Closed)" }
-                                th { "Committed" }
+                                th { class: "col-opt", "Actual (Closed)" }
+                                th { class: "col-opt", "Committed" }
                                 th { "Remaining" }
                             }
                         }
@@ -736,15 +795,15 @@ fn EnvelopeSummary(
                                     tr { class: "envelope-row--total",
                                         td { "Category total (excl. Other)" }
                                         td { class: "amount", "{fmt_currency(tot_budgeted)}" }
-                                        td { class: "amount", "{fmt_currency(tot_actual)}" }
-                                        td { class: "amount", "{fmt_currency(tot_spent)}" }
+                                        td { class: "amount col-opt", "{fmt_currency(tot_actual)}" }
+                                        td { class: "amount col-opt", "{fmt_currency(tot_spent)}" }
                                         td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
                                     }
                                     tr { class: "envelope-row--total",
                                         td { "Actual (Closed Only)" }
                                         td { class: "amount", "{fmt_currency(dto.effective_income)}" }
-                                        td { class: "amount", "{fmt_currency(dto.actual_spent)}" }
-                                        td { class: "amount text-muted", "—" }
+                                        td { class: "amount col-opt", "{fmt_currency(dto.actual_spent)}" }
+                                        td { class: "amount text-muted col-opt", "—" }
                                         td { class: "{actual_rem_class}", "{fmt_currency(dto.actual_remaining)}" }
                                     }
                                     tr { class: "envelope-row--cashflow",
@@ -755,8 +814,8 @@ fn EnvelopeSummary(
                                             }
                                         }
                                         td { class: "amount", "{fmt_currency(dto.effective_income)}" }
-                                        td { class: "amount text-muted", "—" }
-                                        td { class: "amount", "{fmt_currency(dto.month_expenses)}" }
+                                        td { class: "amount text-muted col-opt", "—" }
+                                        td { class: "amount col-opt", "{fmt_currency(dto.month_expenses)}" }
                                         td { class: "{net_class}", "{fmt_currency(dto.income_minus_expenses)}" }
                                     }
                                 }
@@ -795,8 +854,8 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
                 }
             }
             td { class: "amount", "{fmt_currency(cat.budgeted)}" }
-            td { class: "amount", "{fmt_currency(cat.actual_spent)}" }
-            td { class: "amount", "{fmt_currency(cat.spent)}" }
+            td { class: "amount col-opt", "{fmt_currency(cat.actual_spent)}" }
+            td { class: "amount col-opt", "{fmt_currency(cat.spent)}" }
             td { class: "{remaining_class}",
                 "{fmt_currency(cat.remaining)}"
                 if show_closed_sub {
@@ -874,6 +933,7 @@ fn LedgerTable(
     }
 
     rsx! {
+        KeyColumnsToggle {}
         Table {
             handle: table,
             sort_enabled: true,
@@ -927,6 +987,19 @@ fn DayDetail(
         // amount column's Sum aggregator yields the per-category subtotal.
         s.grouping = vec![ColumnId("category")];
         s
+    });
+
+    // Phone width + "Key columns" on: show only Description, Category, Amount.
+    // Reads only the key-columns signals; the table signal is peeked, so the
+    // write below never re-triggers this effect.
+    let key_cols = use_key_columns();
+    use_effect(move || {
+        let active = key_cols.active();
+        let mut sig = table.signal();
+        let next = apply_ledger_key_columns(&sig.peek(), active);
+        if let Some(next) = next {
+            sig.set(next);
+        }
     });
 
     // RowId -> txn_id resolution for the commit handler (chorale RowId has no
@@ -1208,6 +1281,36 @@ mod inline_edit_tests {
             counts_in_day_total: true,
             status: "settled".to_owned(),
         }
+    }
+
+    #[test]
+    fn key_columns_hide_date_type_comment_and_restore_them() {
+        let rows = vec![(RowId::new(), sample_row())];
+        let base = TableState::new(rows, txn_columns(vec!["Groceries".to_owned()]));
+
+        // Desktop mount: nothing to change, so no redundant write.
+        assert!(apply_ledger_key_columns(&base, false).is_none());
+
+        let compact = apply_ledger_key_columns(&base, true).expect("compact changes state");
+        for id in LEDGER_OPTIONAL_COLUMNS {
+            assert!(!compact.is_column_visible(ColumnId(id)), "{id} hidden");
+        }
+        for (id, w) in LEDGER_KEY_COLUMN_WIDTHS {
+            assert!(compact.is_column_visible(ColumnId(id)), "{id} kept");
+            assert_eq!(compact.column_widths.get(&ColumnId(id)).copied(), Some(w));
+        }
+        // Applying the same setting again is a no-op.
+        assert!(apply_ledger_key_columns(&compact, true).is_none());
+
+        let full = apply_ledger_key_columns(&compact, false).expect("lifting changes state");
+        for id in LEDGER_OPTIONAL_COLUMNS {
+            assert!(full.is_column_visible(ColumnId(id)), "{id} back");
+        }
+        assert!(
+            full.column_widths.is_empty(),
+            "widths back to initial_width"
+        );
+        assert!(apply_ledger_key_columns(&full, false).is_none());
     }
 
     #[test]

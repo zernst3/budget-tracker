@@ -55,35 +55,37 @@ pub fn HeldMoney() -> Element {
                         strong { "{balance.label}" }
                         span { "{balance_text(balance.balance)}" }
                     }
-                    table { class: "held-money__rows",
-                        tbody {
-                            for row in balance.rows {
-                                tr { key: "{row.id}",
-                                    td { "{row.date}" }
-                                    td { class: "amount", "{fmt_currency(row.amount)}" }
-                                    td { "{row.description}" }
-                                    td { class: "text-muted", "{row.comment.clone().unwrap_or_default()}" }
-                                    td {
-                                        button {
-                                            r#type: "button",
-                                            class: "btn--ghost",
-                                            title: "Not held money after all: put this row back in Pending",
-                                            onclick: {
-                                                let id = row.id.clone();
-                                                move |_| {
-                                                    let id = id.clone();
-                                                    spawn(async move {
-                                                        match undo_split_or_hold(id).await {
-                                                            Ok(()) => {
-                                                                error.set(None);
-                                                                refresh.set(refresh() + 1);
+                    div { class: "table-scroll",
+                        table { class: "held-money__rows",
+                            tbody {
+                                for row in balance.rows {
+                                    tr { key: "{row.id}",
+                                        td { "{row.date}" }
+                                        td { class: "amount", "{fmt_currency(row.amount)}" }
+                                        td { "{row.description}" }
+                                        td { class: "text-muted col-opt", "{row.comment.clone().unwrap_or_default()}" }
+                                        td {
+                                            button {
+                                                r#type: "button",
+                                                class: "btn--ghost",
+                                                title: "Not held money after all: put this row back in Pending",
+                                                onclick: {
+                                                    let id = row.id.clone();
+                                                    move |_| {
+                                                        let id = id.clone();
+                                                        spawn(async move {
+                                                            match undo_split_or_hold(id).await {
+                                                                Ok(()) => {
+                                                                    error.set(None);
+                                                                    refresh.set(refresh() + 1);
+                                                                }
+                                                                Err(e) => error.set(Some(format!("Could not undo: {e}"))),
                                                             }
-                                                            Err(e) => error.set(Some(format!("Could not undo: {e}"))),
-                                                        }
-                                                    });
-                                                }
-                                            },
-                                            "Undo"
+                                                        });
+                                                    }
+                                                },
+                                                "Undo"
+                                            }
                                         }
                                     }
                                 }

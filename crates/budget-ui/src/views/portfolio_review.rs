@@ -34,7 +34,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
 use crate::Route;
-use crate::components::NavBar;
+use crate::components::{KeyColumnsToggle, NavBar};
 use crate::services::plaid_vault_sync::{plaid_vault_sync_status, sync_plaid_vault_accounts};
 use crate::services::portfolio_assistant::{
     PortfolioActionDto, PortfolioAssistantProposalDto, confirm_portfolio_action,
@@ -493,6 +493,7 @@ pub fn PortfolioReviewView() -> Element {
                             "Configurations"
                         }
                     }
+                    KeyColumnsToggle {}
                 }
 
                 match cur_view {
@@ -942,9 +943,9 @@ fn AggregateAccountTable(
                         th { class: "num", "Market Value" }
                         th { class: "num", "Today's Change" }
                         th { class: "num", "Unrealized Gain/Loss" }
-                        th { class: "num", "Adjusted Cost" }
-                        th { class: "num", "Est. Annual Div" }
-                        th { class: "num", "Current Yield" }
+                        th { class: "num col-opt", "Adjusted Cost" }
+                        th { class: "num col-opt", "Est. Annual Div" }
+                        th { class: "num col-opt", "Current Yield" }
                     }
                 }
                 tbody {
@@ -1001,9 +1002,9 @@ fn AggregateAccountTable(
                                     }
                                     td { class: "{today_cls}", "{today_txt}" }
                                     td { class: "{gain_cls}", "{gain_txt}" }
-                                    td { class: "amount", "{cost_txt}" }
-                                    td { class: "amount", "{div_txt}" }
-                                    td { class: "amount", "{yield_txt}" }
+                                    td { class: "amount col-opt", "{cost_txt}" }
+                                    td { class: "amount col-opt", "{div_txt}" }
+                                    td { class: "amount col-opt", "{yield_txt}" }
                                 }
                             }
                         }
@@ -1024,17 +1025,17 @@ fn AggregateAccountTable(
                         }
                         td { class: "{tot_today_cls}", strong { "{tot_today_txt}" } }
                         td { class: "{tot_gain_cls}", strong { "{tot_gain_txt}" } }
-                        td { class: "amount",
+                        td { class: "amount col-opt",
                             strong {
                                 {if has_cost { format!("${}", fmt_decimal_2dp(tot_cost)) } else { "—".to_owned() }}
                             }
                         }
-                        td { class: "amount",
+                        td { class: "amount col-opt",
                             strong {
                                 {if has_div { format!("${}", fmt_decimal_2dp(tot_div)) } else { "—".to_owned() }}
                             }
                         }
-                        td { class: "amount", strong { "{tot_yield}" } }
+                        td { class: "amount col-opt", strong { "{tot_yield}" } }
                     }
                 }
             }
@@ -1078,12 +1079,12 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>, cash: Vec<CashBalanceDto>) 
                         th { "Symbol" }
                         th { class: "num", "Market Value" }
                         th { class: "num", "Today's Change" }
-                        th { class: "num", "Last ($) / As Of" }
-                        th { class: "num", "Quantity" }
+                        th { class: "num col-opt", "Last ($) / As Of" }
+                        th { class: "num col-opt", "Quantity" }
                         th { class: "num", "Unrealized Gain/Loss" }
-                        th { class: "num", "Adjusted Cost" }
-                        th { class: "num", "Div. / Share ($)" }
-                        th { class: "num", "Current Yield" }
+                        th { class: "num col-opt", "Adjusted Cost" }
+                        th { class: "num col-opt", "Div. / Share ($)" }
+                        th { class: "num col-opt", "Current Yield" }
                     }
                 }
                 tbody {
@@ -1187,7 +1188,7 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>, cash: Vec<CashBalanceDto>) 
                                                         }
                                                     }
                                                     td { class: "{today_cls}", "{today_txt}" }
-                                                    td { class: "amount",
+                                                    td { class: "amount col-opt",
                                                         div { "{last_price}" }
                                                         if p.provenance.as_deref() == Some("market:sp500_proxy") {
                                                             span { class: "badge-mini badge-mini--est", title: "Estimated from CSV value scaled by S&P 500 (SPY) swings since upload", "S&P 500 proxy" }
@@ -1197,16 +1198,16 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>, cash: Vec<CashBalanceDto>) 
                                                             div { class: "cell-sub", "{as_of_short}" }
                                                         }
                                                     }
-                                                    td { class: "amount",
+                                                    td { class: "amount col-opt",
                                                         div { "{p.shares}" }
                                                         if p.shares_estimated {
                                                             span { class: "badge-mini badge-mini--est", title: "{p.estimated_badge.clone().unwrap_or_default()}", "Est." }
                                                         }
                                                     }
                                                     td { class: "{gain_cls}", "{gain_txt}" }
-                                                    td { class: "amount", "{cost_txt}" }
-                                                    td { class: "amount", "{div_txt}" }
-                                                    td { class: "amount", "{yield_txt}" }
+                                                    td { class: "amount col-opt", "{cost_txt}" }
+                                                    td { class: "amount col-opt", "{div_txt}" }
+                                                    td { class: "amount col-opt", "{yield_txt}" }
                                                 }
                                             }
                                         }
@@ -1386,11 +1387,11 @@ fn AccountConfigurationsTable(
                 thead {
                     tr {
                         th { "Account" }
-                        th { "Source Mode" }
+                        th { class: "col-opt", "Source Mode" }
                         th { "Account DRIP" }
                         th { "Auto 401(k) / Payroll" }
                         th { "Per Paycheck ($)" }
-                        th { "Last Synced" }
+                        th { class: "col-opt", "Last Synced" }
                     }
                 }
                 tbody {
@@ -1410,7 +1411,7 @@ fn AccountConfigurationsTable(
                                             {if count == 1 { "" } else { "s" }}
                                         }
                                     }
-                                    td {
+                                    td { class: "col-opt",
                                         // Read-only since m0015: the global Portfolio data
                                         // source switch (top of page) + which accounts Plaid
                                         // actually syncs decide this.
@@ -1478,7 +1479,7 @@ fn AccountConfigurationsTable(
                                             },
                                         }
                                     }
-                                    td { class: "muted-text",
+                                    td { class: "muted-text col-opt",
                                         {d.last_synced.clone().unwrap_or_else(|| "—".to_owned())}
                                     }
                                 }
