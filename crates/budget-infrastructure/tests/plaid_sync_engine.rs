@@ -1574,3 +1574,110 @@ async fn a_weak_match_adopts_nothing() {
     assert_eq!(still.status, TransactionStatus::Pending);
     assert_eq!(still.plaid_transaction_id, None);
 }
+
+/// Regression (Sandbox run 2026-12-09): a pasted "AMAZON RETAIL" $8.82 was
+/// handed to an unrelated "Amazon.com*..." $11.28. A different amount is accepted
+/// only when every merchant word matches (a tip on the same restaurant).
+#[tokio::test]
+async fn a_near_amount_needs_every_merchant_word_to_match() {
+    let h = harness_with(
+        vec![page(
+            vec![
+                named(
+                    plaid_txn("s-amzn", Decimal::new(1128, 2), date(2026, 6, 6), false),
+                    "Amazon.com*BEXCXXXFX",
+                ),
+                named(
+                    plaid_txn("s-deli", Decimal::new(1525, 2), date(2026, 6, 6), false),
+                    "LUHV VEGAN DELI PHILADELPHIA",
+                ),
+            ],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    let amazon = legacy_row(
+        &h,
+        TransactionStatus::Pending,
+        date(2026, 6, 5),
+        Decimal::new(882, 2),
+        "AMAZON RETAIL SEATTLE WA",
+    );
+    let deli = legacy_row(
+        &h,
+        TransactionStatus::Pending,
+        date(2026, 6, 5),
+        Decimal::new(1296, 2),
+        "SQ LUHV VEGAN DELI",
+    );
+    let summary = h
+        .engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 5),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.adopted, 1, "only the tipped deli charge");
+    let rows = h.txns.rows.lock().unwrap();
+    let deli_now = rows.iter().find(|t| t.id == deli.id).unwrap();
+    assert_eq!(deli_now.plaid_transaction_id.as_deref(), Some("s-deli"));
+    assert_eq!(
+        deli_now.amount.as_decimal(),
+        Decimal::new(-1525, 2),
+        "tip included"
+    );
+    let amazon_now = rows.iter().find(|t| t.id == amazon.id).unwrap();
+    assert_eq!(amazon_now.plaid_transaction_id, None, "left for the user");
+    assert_eq!(amazon_now.status, TransactionStatus::Pending);
+    assert!(
+        rows.iter()
+            .any(|t| t.plaid_transaction_id.as_deref() == Some("s-amzn") && t.id != amazon.id),
+        "the unrelated Amazon charge lands as its own row"
+    );
+}
+
+/// A settled CSV row carries a `csv:` duplicate-check key in the Plaid-id
+/// column; on the cutover day it is still handed to its Plaid charge.
+#[tokio::test]
+async fn a_cutover_day_csv_row_with_its_dedup_key_is_taken_over() {
+    let h = harness_with(
+        vec![page(
+            vec![named(
+                plaid_txn("s-spot", Decimal::new(1265, 2), date(2026, 6, 5), false),
+                "Spotify",
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    let csv = legacy_row(
+        &h,
+        TransactionStatus::Settled,
+        date(2026, 6, 5),
+        Decimal::new(1265, 2),
+        "Spotify P4A32F8111 open.spotify.NY",
+    );
+    h.txns.rows.lock().unwrap()[0].plaid_transaction_id = Some("csv:5f1e".to_owned());
+    let summary = h
+        .engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 5),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.adopted, 1);
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1, "counted once");
+    assert_eq!(rows[0].id, csv.id);
+    assert_eq!(rows[0].plaid_transaction_id.as_deref(), Some("s-spot"));
+}

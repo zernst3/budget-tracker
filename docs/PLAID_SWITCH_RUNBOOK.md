@@ -7,7 +7,7 @@ This is the day-of procedure for moving the Ledger (`/pending`, `/budget`) and t
 | Situation | What happens | Where |
 | :--- | :--- | :--- |
 | A charge already in the ledger from a CSV, dated **before** the switch day | Plaid's copy is skipped. Counted once (the CSV row). | §2.7 cutover guard |
-| A charge still **pending** from a CSV or Paste Pending when you switch | The first sync that sees its Plaid transaction (pending or posted) takes the row over: same row, your category and comment kept, now owned by Plaid. Counted once. This works even when Plaid dates it before the switch day. | §2.10 |
+| A charge still **pending** from a CSV or Paste Pending when you switch | The first sync that sees its Plaid transaction (pending or posted) takes the row over: same row, your category and comment kept, now owned by Plaid. Counted once. This works even when Plaid dates it before the switch day. If the amount changed (a tip), every merchant word must match; otherwise the row stays listed for you. | §2.10 |
 | A **posted** CSV row dated **on** the switch day (you imported a CSV the same morning) | Taken over by Plaid's posted charge only if the amount is exact, the date is within a day, and the merchant words overlap. A cash row you typed with the same amount is never merged. | §2.10 |
 | A Plaid **pending** charge that later posts | The posted charge takes over the pending row, keeping your decisions. | §2.3 |
 | A Plaid **pending** charge that disappears (hold dropped, never posted) | Plaid reports it removed; the row is deleted. If its month had already rolled over, a carryover correction gives the amount back to the next month. | §2.3, §2.4 |
@@ -88,6 +88,6 @@ If any check fails, stop and go to **Rollback**, or ask Claude with the labels o
 
 ## Rollback
 
-- **Light:** set **Data Source** on `/pending` back to **CSV / Local**. Every Plaid row and the sync position are kept; CSV import and Paste Pending work again. A later switch to Plaid stamps a new switch day.
+- **Light:** set **Data Source** on `/pending` back to **CSV / Local**. Every Plaid row and the sync position are kept; CSV import and Paste Pending work again. A later switch to Plaid stamps a new switch day. Do not import a CSV covering days Plaid already synced: CSV rows are de-duplicated against earlier CSV rows only, not against Plaid rows, so those days would count twice.
 - **Full:** stop the server and restore the step 1 dump with `pg_restore --clean` into the database. Everything after the backup is lost, including triage done since.
 - `.env`: put `PLAID_MODE=mock` back (or remove the production values) to stop the server from calling Plaid.

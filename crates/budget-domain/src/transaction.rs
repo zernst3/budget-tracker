@@ -156,9 +156,9 @@ impl Transaction {
     /// switches to Plaid, a sync hands each one to its Plaid transaction when one
     /// matches (`docs/PLAID_SYNC_DESIGN.md` §2.10); the user removes the rest.
     #[must_use]
-    pub const fn is_pre_plaid_pending(&self) -> bool {
+    pub fn is_pre_plaid_pending(&self) -> bool {
         matches!(self.status, TransactionStatus::Pending)
-            && self.plaid_transaction_id.is_none()
+            && !self.carries_plaid_id()
             && !self.is_carryover()
             && !self.is_fund_draw
     }
@@ -189,6 +189,21 @@ impl Transaction {
     #[must_use]
     pub const fn is_matched_placeholder(&self) -> bool {
         matches!(self.status, TransactionStatus::Expected) && self.matched_transaction_id.is_some()
+    }
+}
+
+/// Prefix of the duplicate-check key a CSV import stores in
+/// `plaid_transaction_id` (`"csv:<uuid-v5>"`). Such a row did not come from Plaid.
+pub const CSV_DEDUP_KEY_PREFIX: &str = "csv:";
+
+impl Transaction {
+    /// Whether this row came from Plaid's feed: it carries a real Plaid
+    /// transaction id, not a CSV import's duplicate-check key.
+    #[must_use]
+    pub fn carries_plaid_id(&self) -> bool {
+        self.plaid_transaction_id
+            .as_deref()
+            .is_some_and(|id| !id.starts_with(CSV_DEDUP_KEY_PREFIX))
     }
 }
 
@@ -247,6 +262,13 @@ mod tests {
         let mut correction = pasted_pending();
         correction.is_carryover_correction = true;
         assert!(!correction.is_pre_plaid_pending());
+
+        let mut csv_keyed = pasted_pending();
+        csv_keyed.plaid_transaction_id = Some("csv:0b7c".to_owned());
+        assert!(
+            csv_keyed.is_pre_plaid_pending(),
+            "a CSV duplicate-check key is not a Plaid id"
+        );
 
         let mut draw = pasted_pending();
         draw.is_fund_draw = true;

@@ -28,8 +28,8 @@ use std::collections::{HashMap, HashSet};
 use budget_domain::enums::TransactionStatus;
 use budget_domain::ids::{TransactionId, UserId};
 use budget_domain::pending_match::{
-    MAX_DAYS_PENDING_AFTER, MAX_DAYS_PENDING_BEFORE, MatchCandidate, merchant_overlap_score,
-    suggest_pending_matches,
+    MAX_DAYS_PENDING_AFTER, MAX_DAYS_PENDING_BEFORE, MERCHANT_MAX_SCORE, MatchCandidate,
+    merchant_overlap_score, suggest_pending_matches,
 };
 use budget_domain::plaid_api::{PlaidError, PlaidSyncPage};
 use budget_domain::transaction::Transaction;
@@ -50,14 +50,14 @@ pub(super) struct Adoption {
 }
 
 /// Whether `row` is a charge entered outside Plaid that Plaid may take over: no
-/// Plaid id, not a system row (rollover, carryover correction, fund draw), and
+/// Plaid id (a CSV import's `csv:` duplicate-check key is not one), not a system row (rollover, carryover correction, fund draw), and
 /// either still pending or settled on the cutover day itself.
 #[must_use]
 pub(super) fn is_pre_plaid_charge(row: &Transaction, cutover: NaiveDate) -> bool {
     row.is_pre_plaid_pending()
         || (row.status == TransactionStatus::Settled
             && row.date == cutover
-            && row.plaid_transaction_id.is_none()
+            && !row.carries_plaid_id()
             && !row.is_carryover()
             && !row.is_fund_draw)
 }
@@ -158,6 +158,26 @@ impl SyncApplier {
             .collect();
         let mut pairs: HashMap<TransactionId, TransactionId> =
             suggest_pending_matches(&plaid_candidates, &open_pending);
+        // The triage matcher only suggests; here the pairing is applied without
+        // review. A pair with a different amount (a tip, a currency hold) is kept
+        // only when every merchant word matches. Seen in the Sandbox run: a
+        // pasted "AMAZON RETAIL" $8.82 was paired with an unrelated
+        // "Amazon.com*..." $11.28, moving the user's category onto another
+        // purchase. Exact-amount pairs are unaffected.
+        let by_candidate: HashMap<TransactionId, &MatchCandidate> = plaid_candidates
+            .iter()
+            .chain(&open_pending)
+            .map(|c| (c.id, c))
+            .collect();
+        pairs.retain(|plaid_id, open_id| {
+            let (Some(plaid), Some(open)) = (by_candidate.get(plaid_id), by_candidate.get(open_id))
+            else {
+                return false;
+            };
+            plaid.amount.abs().round_to_cents() == open.amount.abs().round_to_cents()
+                || merchant_overlap_score(&plaid.description, &open.description)
+                    == MERCHANT_MAX_SCORE
+        });
 
         let mut used: HashSet<TransactionId> = pairs.keys().copied().collect();
         let mut cutover_day: Vec<&Transaction> = pre_plaid

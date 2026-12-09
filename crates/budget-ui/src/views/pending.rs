@@ -606,7 +606,7 @@ pub fn PendingView() -> Element {
                 // -- Plaid mode: charges from before the switch, still waiting --
                 if !csv_mode {
                     PrePlaidPending {
-                        refresh_key: refresh(),
+                        refresh,
                         on_changed: move |()| refresh.set(refresh() + 1),
                     }
                 }

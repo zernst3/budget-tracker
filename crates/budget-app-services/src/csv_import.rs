@@ -503,7 +503,7 @@ pub fn compute_csv_dedup_key(
         amount.as_decimal().normalize()
     );
     let id = Uuid::new_v5(&CSV_DEDUP_NAMESPACE, material.as_bytes());
-    format!("csv:{id}")
+    format!("{}{id}", budget_domain::transaction::CSV_DEDUP_KEY_PREFIX)
 }
 
 /// Infer a suggestion-only category hint (`TRANSFER_OUT` / `INCOME_OTHER_INCOME`)

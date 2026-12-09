@@ -177,11 +177,11 @@ At the switch, the ledger may hold pending charges that Plaid will report again:
 **Hand-over (every sync, in the engine).** Before writing a sync's rows, the engine lists the user's *pre-Plaid charges*:
 
 - open pending rows with no Plaid id that are not carryover rows or fund draws (`Transaction::is_pre_plaid_pending`), and
-- settled manual rows dated **on** the cutover day (a CSV imported the morning of the switch).
+- settled manual rows dated **on** the cutover day (a CSV imported the morning of the switch) A CSV row stores its duplicate-check key (`csv:…`) in `plaid_transaction_id`; that key is not a Plaid id (`Transaction::carries_plaid_id`).
 
 It then pairs Plaid transactions that are new to the ledger (not stored, and not settling a pending row Plaid already owns) with them:
 
-- A pending row is paired by the triage matcher (`budget_domain::pending_match`, moved from app-services so the engine can use it under `ARCH-STRICT-LAYERING-1`): one to one, minimum score, Plaid's date from 5 days before to 14 days after the row.
+- A pending row is paired by the triage matcher (`budget_domain::pending_match`, moved from app-services so the engine can use it under `ARCH-STRICT-LAYERING-1`): one to one, minimum score, Plaid's date from 5 days before to 14 days after the row. Because the pairing is applied without review (the triage matcher only suggests), a pair whose amounts differ (a tip) is kept only when every merchant word of the shorter description matches the other; exact-amount pairs need only the matcher's score. In the Sandbox run a pasted "AMAZON RETAIL" $8.82 was otherwise paired with an unrelated "Amazon.com*…" $11.28.
 - A settled cutover-day row needs a settled Plaid transaction with the exact amount, within a day, and overlapping merchant words. A hand-entered cash row must not merge with a card charge of the same amount.
 
 A paired Plaid transaction **takes over the row** (same id, Plaid's raw facts, the user's category, comment and treatment kept, as in §2.3's pending-to-settled take-over) instead of being inserted, and it is exempt from the cutover guard: a pre-switch pending charge whose Plaid twin is dated before `ledger_plaid_since` still closes. The take-over is reported to the carryover check like any other rewrite. `SyncSummary::adopted` counts them; the sync message shows the count.

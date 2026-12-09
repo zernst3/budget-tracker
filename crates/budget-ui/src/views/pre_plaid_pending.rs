@@ -14,14 +14,17 @@ use crate::services::{list_pre_plaid_pending_charges, remove_pre_plaid_pending_c
 use crate::views::ledger::fmt_currency;
 
 /// The pre-Plaid pending list. Renders nothing when the list is empty.
-/// `refresh_key` re-fetches after a sync; `on_changed` fires after a removal so
-/// the page can refresh its other lists.
+///
+/// `refresh` is the page's own refresh counter, passed as the signal itself: the
+/// list re-fetches whenever it changes (a sync, a triage, a removal here). A plain
+/// `u32` prop would be captured once by `use_resource` and never re-read, which
+/// left adopted rows on screen after Sync Plaid (seen in the Sandbox run).
+/// `on_changed` fires after a removal; the page bumps `refresh` there.
 #[component]
-pub fn PrePlaidPending(refresh_key: u32, on_changed: EventHandler<()>) -> Element {
-    let mut removed = use_signal(|| 0_u32);
+pub fn PrePlaidPending(refresh: Signal<u32>, on_changed: EventHandler<()>) -> Element {
     let mut error = use_signal(|| None::<String>);
     let rows = use_resource(move || {
-        let _ = (refresh_key, removed());
+        let _ = refresh();
         async move { list_pre_plaid_pending_charges().await }
     });
 
@@ -63,7 +66,6 @@ pub fn PrePlaidPending(refresh_key: u32, on_changed: EventHandler<()>) -> Elemen
                                             match remove_pre_plaid_pending_charge(id).await {
                                                 Ok(()) => {
                                                     error.set(None);
-                                                    removed.set(removed() + 1);
                                                     on_changed.call(());
                                                 }
                                                 Err(e) => error.set(Some(format!("Could not remove: {e}"))),
