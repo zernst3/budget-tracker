@@ -415,7 +415,13 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
             get(|| async {
                 (
                     [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../static/app.css"),
+                    // mobile.css is the phone-width layer; appended so it
+                    // wins the cascade over app.css on equal specificity.
+                    concat!(
+                        include_str!("../static/app.css"),
+                        "\n",
+                        include_str!("../static/mobile.css")
+                    ),
                 )
                     .into_response()
             }),

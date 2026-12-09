@@ -7,6 +7,7 @@
 
 use dioxus::prelude::*;
 
+use crate::components::KeyColumnsToggle;
 use crate::services::annual_actuals::{AnnualActualsDto, get_annual_actuals};
 use crate::views::ledger::fmt_currency;
 
@@ -84,13 +85,14 @@ pub fn AnnualActualsCard() -> Element {
                     p { class: "text-muted", style: "margin-bottom: 0.5rem;",
                         "Based on {dto.months_observed} month(s) of settled actuals in {dto.year} ({dto.inflation_pct} inflation)."
                     }
+                    KeyColumnsToggle {}
                     div { class: "envelope-table-wrap",
                         table { class: "envelope-table",
                             thead {
                                 tr {
                                     th { "Category" }
-                                    th { "Active Months" }
-                                    th { "YTD Actual" }
+                                    th { class: "col-opt", "Active Months" }
+                                    th { class: "col-opt", "YTD Actual" }
                                     th { "Monthly Avg" }
                                     th { "Target ({dto.inflation_pct})" }
                                 }
@@ -99,8 +101,8 @@ pub fn AnnualActualsCard() -> Element {
                                 for row in &dto.categories {
                                     tr { key: "{row.category_name}",
                                         td { "{row.category_name}" }
-                                        td { "{row.active_months}" }
-                                        td { "{fmt_currency(row.ytd_actual)}" }
+                                        td { class: "col-opt", "{row.active_months}" }
+                                        td { class: "col-opt", "{fmt_currency(row.ytd_actual)}" }
                                         td { "{fmt_currency(row.monthly_average)}" }
                                         td { "{fmt_currency(row.inflation_adjusted_monthly)}" }
                                     }
@@ -109,8 +111,8 @@ pub fn AnnualActualsCard() -> Element {
                             tfoot {
                                 tr { class: "envelope-total-row",
                                     td { strong { "Total" } }
-                                    td { "{dto.months_observed} mo" }
-                                    td { strong { "{fmt_currency(dto.total_ytd_actual)}" } }
+                                    td { class: "col-opt", "{dto.months_observed} mo" }
+                                    td { class: "col-opt", strong { "{fmt_currency(dto.total_ytd_actual)}" } }
                                     td { strong { "{fmt_currency(dto.total_monthly_average)}" } }
                                     td { strong { "{fmt_currency(dto.total_inflation_adjusted_monthly)}" } }
                                 }
