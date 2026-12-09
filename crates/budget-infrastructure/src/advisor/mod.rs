@@ -134,6 +134,33 @@ pub(crate) async fn post_gemini_json_with_retry(
     }
 }
 
+/// The rule every AI call in the app carries as its system instruction, ahead of
+/// anything else (Zach, 2026-12-08: "it is critical that it does NOT make up
+/// information at all. If it doesn't know something, it should say it, not make
+/// assumptions."). One definition so no call site can drift; the
+/// `every_gemini_call_carries_the_no_fabrication_rule` test fails if a new
+/// `generateContent` call site leaves it out.
+pub const NO_FABRICATION_RULE: &str = "CRITICAL RULE, above every other instruction: \
+never make up information. Use only the facts given in this request: the user's data, \
+the documentation or context provided, and the instructions. If something you need is \
+not there, say plainly that you do not know or that the information is not available. \
+Do not guess, assume, or fill gaps with plausible-sounding details. Never invent \
+features, buttons, pages, settings, numbers, dates, accounts, merchants, tickers, \
+prices, or rules. When you are asked to suggest or classify something, base it only on \
+the given facts and say when you are unsure. When a field cannot be determined from the \
+given facts, leave it empty or null (or use the schema's unknown option) instead of \
+inventing a value, and say what is missing.";
+
+/// `system` with [`NO_FABRICATION_RULE`] placed before it.
+#[must_use]
+pub fn with_no_fabrication_rule(system: &str) -> String {
+    if system.trim().is_empty() {
+        NO_FABRICATION_RULE.to_owned()
+    } else {
+        format!("{NO_FABRICATION_RULE}\n\n{system}")
+    }
+}
+
 /// Call Gemini's `generateContent` endpoint with JSON output, retrying on
 /// transient `429`/`5xx` errors and automatically falling back across `models`.
 ///
@@ -170,7 +197,7 @@ pub async fn generate_gemini_json(
 
     let body = serde_json::json!({
         "system_instruction": {
-            "parts": [{ "text": system_prompt }]
+            "parts": [{ "text": with_no_fabrication_rule(system_prompt) }]
         },
         "contents": [{
             "role": "user",
@@ -246,5 +273,49 @@ mod retry_tests {
         assert!(!is_transient_gemini_status(StatusCode::UNAUTHORIZED));
         assert!(!is_transient_gemini_status(StatusCode::FORBIDDEN));
         assert!(!is_transient_gemini_status(StatusCode::NOT_FOUND));
+    }
+}
+
+#[cfg(test)]
+mod no_fabrication_tests {
+    //! Structural guard (like the `CATEGORY_SPENT_SQL` test): every source file
+    //! that builds a Gemini `generateContent` request must send
+    //! [`super::NO_FABRICATION_RULE`]. A live call cannot be exercised offline, so
+    //! the honest unit-level check is the source text itself.
+
+    const SOURCES: &[(&str, &str)] = &[
+        ("mod.rs", include_str!("mod.rs")),
+        ("assistant.rs", include_str!("assistant.rs")),
+        ("gemini.rs", include_str!("gemini.rs")),
+        ("trade_intake.rs", include_str!("trade_intake.rs")),
+        ("triage.rs", include_str!("triage.rs")),
+    ];
+
+    #[test]
+    fn every_gemini_call_carries_the_no_fabrication_rule() {
+        for (name, source) in SOURCES {
+            // Every request URL in the crate ends `...:generateContent"`.
+            if !source.contains(":generateContent\"") {
+                continue;
+            }
+            assert!(
+                source.contains("NO_FABRICATION_RULE")
+                    || source.contains("with_no_fabrication_rule"),
+                "{name} calls Gemini without the no-fabrication rule"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rule_leads_every_system_instruction() {
+        let combined = super::with_no_fabrication_rule("Answer from the guide.");
+        assert!(combined.starts_with(super::NO_FABRICATION_RULE));
+        assert!(combined.ends_with("Answer from the guide."));
+        assert_eq!(
+            super::with_no_fabrication_rule("  "),
+            super::NO_FABRICATION_RULE
+        );
+        assert!(super::NO_FABRICATION_RULE.contains("never make up information"));
+        assert!(super::NO_FABRICATION_RULE.contains("you do not know"));
     }
 }

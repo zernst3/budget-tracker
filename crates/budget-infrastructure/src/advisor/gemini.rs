@@ -253,6 +253,9 @@ impl GeminiAdvisor {
 /// (§Phase 6): `responseMimeType: application/json` + the `responseSchema`.
 #[derive(Debug, Serialize)]
 struct GeminiRequest {
+    /// Always [`super::NO_FABRICATION_RULE`].
+    #[serde(rename = "systemInstruction")]
+    system_instruction: RequestContent,
     contents: Vec<RequestContent>,
     #[serde(rename = "generationConfig")]
     generation_config: GenerationConfig,
@@ -292,6 +295,11 @@ impl InvestmentAdvisor for GeminiAdvisor {
 
         // 3. Build the structured-output request.
         let body = GeminiRequest {
+            system_instruction: RequestContent {
+                parts: vec![RequestPart {
+                    text: super::NO_FABRICATION_RULE.to_owned(),
+                }],
+            },
             contents: vec![RequestContent {
                 parts: vec![RequestPart {
                     text: rendered_prompt,
