@@ -293,6 +293,10 @@ pub struct SyncSummary {
     pub skipped_pre_genesis: usize,
     /// Transactions re-reconciled in the rolling 30-day window (`SPEC §6`).
     pub reconciled: usize,
+    /// Charges entered before the switch to Plaid (Paste Pending, a cutover-day
+    /// CSV) that a Plaid transaction took over in place
+    /// (`docs/PLAID_SYNC_DESIGN.md` §2.10).
+    pub adopted: usize,
 }
 
 impl SyncSummary {
@@ -303,6 +307,7 @@ impl SyncSummary {
         self.removed += other.removed;
         self.skipped_pre_genesis += other.skipped_pre_genesis;
         self.reconciled += other.reconciled;
+        self.adopted += other.adopted;
     }
 }
 
@@ -317,9 +322,10 @@ impl SyncSummary {
 #[async_trait]
 pub trait PlaidSyncEngine: Send + Sync {
     /// Run a full cursor sync for one linked item: loop `/transactions/sync`
-    /// pages from the stored cursor, apply each page (cutover-guarded, deduped,
-    /// idempotent), persist the cursor, then run the rolling 30-day reconcile.
-    /// All writes for a page are committed atomically via the unit-of-work
+    /// pages from the stored cursor until the update is complete, apply it
+    /// (cutover-guarded, deduped, idempotent), persist the cursor, then run the
+    /// rolling 30-day reconcile. All writes for the update, the carryover
+    /// correction and the cursor commit atomically via the unit-of-work
     /// (`SERVICE-TX-1`).
     ///
     /// `access_token` is fetched from the vault by the caller and passed in; it

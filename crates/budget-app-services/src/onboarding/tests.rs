@@ -668,6 +668,7 @@ fn harness(tracking_start: NaiveDate) -> Harness {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         };
         bs.categories.push(mk(
             rollover_bucket_id,

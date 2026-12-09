@@ -60,7 +60,23 @@ fn cfg(mode: IncomeMode, ptype: PaycheckType, amount: Option<Money>) -> Paycheck
         anchor_date: NaiveDate::from_ymd_opt(2026, 6, 1).expect("valid date"),
         surplus_routing: SurplusRouting::Buffer,
         smoothing_buffer: Money::ZERO,
+        monthly_amount_override: None,
     }
+}
+
+#[test]
+fn monthly_amount_override_returns_exact_odd_cent_monthly_net_pay() {
+    let mut config = cfg(
+        IncomeMode::PerPaycheck,
+        PaycheckType::Semimonthly,
+        Some(Money::from_minor(291_802)),
+    );
+    config.monthly_amount_override = Some(Money::from_minor(583_603)); // $5,836.03
+    let exp = ConfigDrivenIncomeExpectation::from_config(&config).expect("valid config");
+    assert_eq!(
+        exp.expected_income(config.user_id, 2026, 12),
+        Money::from_minor(583_603)
+    );
 }
 
 // ---------------------------------------------------------------------------

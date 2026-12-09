@@ -28,13 +28,16 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
+
 use tower_sessions::cookie::SameSite;
 use tower_sessions::cookie::time::Duration;
-use tower_sessions::{Expiry, SessionManagerLayer};
+use tower_sessions::{Expiry, Session, SessionManagerLayer};
 use tower_sessions_sqlx_store::PostgresStore;
 
 use budget_domain::auth::AuthError;
 use budget_domain::ids::UserId;
+use budget_domain::login_code::sign_in_is_current;
 
 /// The session payload key under which the authenticated user id is stored.
 ///
@@ -42,12 +45,19 @@ use budget_domain::ids::UserId;
 /// payload lives server-side, this key never appears in the cookie.
 pub const SESSION_USER_ID_KEY: &str = "auth.user_id";
 
+/// The session payload key holding when the sign-in completed (unix seconds).
+/// A sign-in lasts [`budget_domain::login_code::SIGNED_IN_HOURS`] from this
+/// moment, however active the session is; a session without it is not signed
+/// in. Written only by [`mark_signed_in`], together with the user id.
+pub const SESSION_SIGNED_IN_AT_KEY: &str = "auth.signed_in_at";
+
 /// The session cookie name. Deliberately generic (does not name the framework).
 const COOKIE_NAME: &str = "id";
 
-/// Session lifetime. A logged-in session is valid for this long on each refresh;
-/// `tower-sessions` rotates the expiry on activity.
-const SESSION_TTL_DAYS: i64 = 14;
+/// Cookie and store lifetime after the last request. The signed-in limit
+/// itself is absolute and checked by [`signed_in_user`]; this only clears out
+/// idle sessions (including half-finished sign-ins) in the same window.
+const SESSION_IDLE_HOURS: i64 = 24;
 
 /// Configuration for the session cookie policy (`SPEC §9.1`).
 ///
@@ -93,7 +103,7 @@ pub async fn build_session_layer(
         .with_http_only(true)
         .with_same_site(SameSite::Strict)
         .with_path("/")
-        .with_expiry(Expiry::OnInactivity(Duration::days(SESSION_TTL_DAYS)));
+        .with_expiry(Expiry::OnInactivity(Duration::hours(SESSION_IDLE_HOURS)));
     Ok(layer)
 }
 
@@ -113,6 +123,59 @@ impl SessionUser {
     pub fn new(user_id: UserId) -> Self {
         Self { user_id }
     }
+}
+
+/// Record a completed sign-in: the user id and the moment it completed. The
+/// only writer of [`SESSION_USER_ID_KEY`] / [`SESSION_SIGNED_IN_AT_KEY`]; the
+/// caller rotates the session id afterwards (fixation).
+///
+/// # Errors
+/// [`AuthError::SessionStore`] if the session cannot be written.
+pub async fn mark_signed_in(
+    session: &Session,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    session
+        .insert(SESSION_USER_ID_KEY, user_id)
+        .await
+        .map_err(|e| AuthError::SessionStore(format!("session write: {e}")))?;
+    session
+        .insert(SESSION_SIGNED_IN_AT_KEY, now.timestamp())
+        .await
+        .map_err(|e| AuthError::SessionStore(format!("session write: {e}")))
+}
+
+/// The signed-in user of `session` at `now`, or `None` when it is not signed
+/// in or its sign-in is older than
+/// [`SIGNED_IN_HOURS`](budget_domain::login_code::SIGNED_IN_HOURS). A stale
+/// sign-in is erased so the session cannot be revived.
+///
+/// # Errors
+/// [`AuthError::SessionStore`] if the session cannot be read or cleared.
+pub async fn signed_in_user(
+    session: &Session,
+    now: DateTime<Utc>,
+) -> Result<Option<UserId>, AuthError> {
+    let user_id: Option<UserId> = session
+        .get(SESSION_USER_ID_KEY)
+        .await
+        .map_err(|e| AuthError::SessionStore(format!("session read: {e}")))?;
+    let Some(user_id) = user_id else {
+        return Ok(None);
+    };
+    let signed_in_at: Option<i64> = session
+        .get(SESSION_SIGNED_IN_AT_KEY)
+        .await
+        .map_err(|e| AuthError::SessionStore(format!("session read: {e}")))?;
+    if sign_in_is_current(signed_in_at, now) {
+        return Ok(Some(user_id));
+    }
+    session
+        .flush()
+        .await
+        .map_err(|e| AuthError::SessionStore(format!("session clear: {e}")))?;
+    Ok(None)
 }
 
 /// Build the [`Arc`]'d Postgres store directly (without the layer), for callers

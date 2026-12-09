@@ -19,7 +19,9 @@
 use std::sync::Arc;
 
 use azure_core::credentials::TokenCredential;
-use azure_identity::ManagedIdentityCredential;
+use azure_identity::{
+    AzureCliCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId,
+};
 use azure_security_keyvault_secrets::SecretClient;
 use azure_security_keyvault_secrets::models::SetSecretParameters;
 
@@ -34,17 +36,46 @@ pub struct AzureKeyVault {
     client: SecretClient,
 }
 
+/// Managed-identity options: the user-assigned identity named by its client id
+/// (`AZURE_CLIENT_ID`), or `None` for a system-assigned identity when unset or
+/// blank.
+fn managed_identity_options(client_id: Option<&str>) -> Option<ManagedIdentityCredentialOptions> {
+    let id = client_id.map(str::trim).filter(|id| !id.is_empty())?;
+    Some(ManagedIdentityCredentialOptions {
+        user_assigned_id: Some(UserAssignedId::ClientId(id.to_owned())),
+        ..ManagedIdentityCredentialOptions::default()
+    })
+}
+
 impl AzureKeyVault {
     /// Build the client against `vault_url` (e.g.
-    /// `https://budget-portal-kv-prod.vault.azure.net/`) using the ambient
-    /// **system-assigned managed identity**.
+    /// `https://budgettrackerprodkv.vault.azure.net/`).
+    ///
+    /// Uses **Managed Identity** when running on Azure (`IDENTITY_ENDPOINT` /
+    /// `MSI_ENDPOINT` / `AZURE_CLIENT_ID` present), and falls back to
+    /// [`AzureCliCredential`] (`az login`) for local development so local runs
+    /// authenticate in milliseconds instead of timing out against Azure IMDS.
     ///
     /// # Errors
-    /// [`AuthError::SecretVault`] if the managed-identity credential cannot be
-    /// constructed or the client cannot bind to the endpoint.
+    /// [`AuthError::SecretVault`] if the credential cannot be constructed or
+    /// the client cannot bind to the endpoint.
     pub fn new(vault_url: &str) -> Result<Self, AuthError> {
-        let credential = ManagedIdentityCredential::new(None)
-            .map_err(|e| AuthError::SecretVault(format!("managed identity: {e}")))?;
+        let on_azure_mi = std::env::var_os("IDENTITY_ENDPOINT").is_some()
+            || std::env::var_os("MSI_ENDPOINT").is_some()
+            || std::env::var_os("AZURE_CLIENT_ID").is_some();
+        let credential: Arc<dyn TokenCredential> = if on_azure_mi {
+            // The Container App carries only a USER-assigned identity. The
+            // credential does not read AZURE_CLIENT_ID itself (azure_identity
+            // 1.0): without it, it asks for a system-assigned identity, which
+            // does not exist, and every vault read fails on Azure.
+            ManagedIdentityCredential::new(managed_identity_options(
+                std::env::var("AZURE_CLIENT_ID").ok().as_deref(),
+            ))
+            .map_err(|e| AuthError::SecretVault(format!("managed identity: {e}")))?
+        } else {
+            AzureCliCredential::new(None)
+                .map_err(|e| AuthError::SecretVault(format!("azure cli credential: {e}")))?
+        };
         Self::with_credential(vault_url, credential)
     }
 
@@ -114,7 +145,18 @@ mod tests {
     #![allow(clippy::expect_used)]
     #![allow(clippy::panic)]
 
-    use super::AzureKeyVault;
+    use super::{AzureKeyVault, UserAssignedId, managed_identity_options};
+
+    #[test]
+    fn a_client_id_selects_the_user_assigned_identity() {
+        let options = managed_identity_options(Some(" 1111-2222 ")).expect("options");
+        match options.user_assigned_id {
+            Some(UserAssignedId::ClientId(id)) => assert_eq!(id, "1111-2222"),
+            other => panic!("expected a client id, got {other:?}"),
+        }
+        assert!(managed_identity_options(None).is_none());
+        assert!(managed_identity_options(Some("  ")).is_none());
+    }
 
     // A live Key Vault read needs an Azure identity + a real vault, neither of
     // which exists in CI (SPEC §12: Zach provisions Azure out of band). These

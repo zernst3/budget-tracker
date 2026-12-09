@@ -691,6 +691,7 @@ fn config(
         anchor_date: ymd(2026, 6, 1),
         surplus_routing: SurplusRouting::Buffer,
         smoothing_buffer: Money::ZERO,
+        monthly_amount_override: None,
     }
 }
 
@@ -726,6 +727,7 @@ fn seed_budget(budgets: &MemBudgetRepo, user_id: UserId) -> (BudgetId, CategoryI
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         });
     }
     (budget_id, rollover_bucket_id)
@@ -747,6 +749,9 @@ fn base_txn(user_id: UserId, month_id: MonthId, amount: Money) -> Transaction {
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

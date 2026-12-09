@@ -656,6 +656,7 @@ fn harness_with_income(income: Arc<dyn crate::income::IncomeExpectation>) -> Har
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         });
     }
 
@@ -699,6 +700,7 @@ fn add_expense_category(h: &Harness, name: &str) -> CategoryId {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     });
     id
 }
@@ -722,6 +724,7 @@ fn add_fund_category(h: &Harness, name: &str) -> CategoryId {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 2,
+        effective_until: None,
     });
     id
 }
@@ -748,6 +751,9 @@ fn base_txn(h: &Harness, month_id: MonthId, amount: Money) -> Transaction {
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -872,6 +878,56 @@ async fn rollover_refuses_when_income_exists_under_unwired_stub() {
     }
 }
 
+/// Regression (BUG #8 / BUDGET-POINTS-INCOME-1): a NEW income row (the D11
+/// `CountAsIncome` triage result — points/cashback redemption) must NOT trip the
+/// untrustworthy-income rollover guard, because NEW income is a pure additive
+/// inflow that is correct even under the zero-expectation stub (`actual - 0 =
+/// actual`). Only BUDGETED (paycheck) income, reconciled against `expected_income`,
+/// is distorted by the stub. Before the fix the guard summed ALL income, so a
+/// single points-redemption triage would permanently brick month lazy-init for a
+/// user whose paycheck wiring is not yet live.
+#[tokio::test]
+async fn rollover_proceeds_under_unwired_stub_with_only_new_income() {
+    let h = harness_with_income(Arc::new(UnwiredIncomeStub::new()));
+
+    // Jan 2026 with a single +$25 NEW income row (a points redemption) and no
+    // expenses — exactly what a D11 CountAsIncome triage produces.
+    let jan = h
+        .service
+        .ensure_current_month(h.user_id, ny_noon(2026, 1, 10))
+        .await
+        .expect("init jan");
+
+    let mut points = base_txn(&h, jan.id, Money::from_major(25));
+    points.income_kind = Some(IncomeKind::New);
+    push_txn(&h, points);
+
+    // Advancing to Feb must SUCCEED (the guard is budgeted-income-only now).
+    h.service
+        .ensure_current_month(h.user_id, ny_noon(2026, 2, 10))
+        .await
+        .expect("rollover must proceed: NEW income is exempt from the stub guard");
+
+    // And the committed Feb rollover carries the correct +$25 (actual - 0 = +25).
+    let feb = h
+        .months
+        .find_by_year_month(h.user_id, 2026, 2)
+        .await
+        .expect("feb lookup")
+        .expect("feb exists");
+    let rollover = h
+        .transactions
+        .find_rollover_for_month(feb.id)
+        .await
+        .expect("rollover lookup")
+        .expect("a rollover row was committed");
+    assert_eq!(
+        rollover.amount,
+        Money::from_major(25),
+        "NEW income nets forward at its true value under the stub (actual - 0)"
+    );
+}
+
 /// Companion: the SAME unwired stub does NOT block a month with zero income
 /// rows. The guard keys off the presence of actual income, not merely the
 /// untrustworthy expectation, so the read-only month view keeps working today
@@ -934,7 +990,7 @@ async fn rollover_proceeds_under_unwired_stub_when_no_income_rows() {
 /// an income row (+$4,000, exactly the expected figure), and one ordinary
 /// expense (−$100), the deleted path would have returned +$4,400. The surviving
 /// `month_net_for` (which folds `counts_in_month_expense_remaining`) excludes the
-/// fund draw from expense_remaining and nets income through the
+/// fund draw from `expense_remaining` and nets income through the
 /// `(actual_income − expected_income)` term, yielding −$100.
 #[tokio::test]
 async fn month_net_for_excludes_fund_draws_and_income_single_path() {
@@ -973,6 +1029,43 @@ async fn month_net_for_excludes_fund_draws_and_income_single_path() {
         "the surviving path excludes the +$500 fund draw and nets income via the \
          income term; only the −$100 ordinary expense remains (the deleted \
          MONTH_NET_SQL would have wrongly returned +$4,400)"
+    );
+}
+
+#[tokio::test]
+async fn points_redemption_new_income_raises_the_month_net_by_the_redemption_amount() {
+    // BUDGET-POINTS-INCOME-1 / SPEC §4.12 / D11: a points/cashback redemption triaged
+    // as income (income_kind = New, positive amount) is EXCLUDED from expense-remaining
+    // and INCLUDED in actual_income, so it nets into Other by the D5 formula
+    // (net = (actual - expected) + Σ expense remaining), counted exactly once.
+    let h = harness(); // semimonthly $2,000 => expected $4,000/month
+
+    let jan = h
+        .service
+        .ensure_current_month(h.user_id, ny_noon(2026, 1, 10))
+        .await
+        .expect("init jan");
+
+    // Budgeted income exactly meets the $4,000 expectation (no paycheck variance)...
+    let mut paycheck = base_txn(&h, jan.id, Money::from_major(4_000));
+    paycheck.income_kind = Some(IncomeKind::Budgeted);
+    push_txn(&h, paycheck);
+
+    // ...plus a +$25 points redemption marked NEW income (the D11 treatment result).
+    let mut points = base_txn(&h, jan.id, Money::from_major(25));
+    points.income_kind = Some(IncomeKind::New);
+    push_txn(&h, points);
+
+    let net = h.service.month_net_for(&jan).await.expect("month net");
+
+    // actual_income = 4,000 + 25 = 4,025; expected = 4,000; no expenses.
+    // net = (4,025 - 4,000) + 0 = +$25 — the redemption raised Other by exactly $25,
+    // and it never touched a category's spent (it carries no category).
+    assert_eq!(
+        net,
+        Money::from_major(25),
+        "the +$25 points redemption raises the month net (rolling Other) by exactly $25 \
+         via the D5 income term, counted once"
     );
 }
 
@@ -1302,7 +1395,7 @@ async fn rolling_chain_conserves_cents_with_income_variance() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn pending_transactions_are_excluded_from_the_rollover_net() {
+async fn in_month_pending_counts_in_rollover_while_last_bday_pending_defers() {
     let h = harness();
     let exp_cat = add_expense_category(&h, "Groceries");
 
@@ -1317,15 +1410,24 @@ async fn pending_transactions_are_excluded_from_the_rollover_net() {
     income.income_kind = Some(IncomeKind::Budgeted);
     push_txn(&h, income);
 
-    // A settled -$50 expense (counts) and a pending -$500 expense (excluded).
+    // A settled -$50 expense (counts), an in-month pending -$500 expense
+    // (counts in committed per BUDGET-STATUS-DRIVES-INCLUSION-1 override), and
+    // a last-business-day pending -$200 expense (Fri Jan 30, deferred to Feb).
     let mut settled = base_txn(&h, jan.id, Money::from_major(-50));
     settled.category_id = Some(exp_cat);
     push_txn(&h, settled);
 
-    let mut pending = base_txn(&h, jan.id, Money::from_major(-500));
-    pending.category_id = Some(exp_cat);
-    pending.status = TransactionStatus::Pending;
-    push_txn(&h, pending);
+    let mut pending_in_month = base_txn(&h, jan.id, Money::from_major(-500));
+    pending_in_month.category_id = Some(exp_cat);
+    pending_in_month.status = TransactionStatus::Pending;
+    pending_in_month.date = chrono::NaiveDate::from_ymd_opt(2026, 1, 15).expect("valid date");
+    push_txn(&h, pending_in_month);
+
+    let mut pending_last_bday = base_txn(&h, jan.id, Money::from_major(-200));
+    pending_last_bday.category_id = Some(exp_cat);
+    pending_last_bday.status = TransactionStatus::Pending;
+    pending_last_bday.date = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).expect("valid date");
+    push_txn(&h, pending_last_bday);
 
     h.service
         .ensure_current_month(h.user_id, ny_noon(2026, 2, 8))
@@ -1346,8 +1448,8 @@ async fn pending_transactions_are_excluded_from_the_rollover_net() {
         .expect("rollover");
     assert_eq!(
         rollover.amount,
-        Money::from_major(-50),
-        "pending excluded: only the settled -$50 nets"
+        Money::from_major(-550),
+        "in-month pending counts in committed (-$50 + -$500); last-business-day pending (-$200) is deferred to Feb"
     );
 }
 

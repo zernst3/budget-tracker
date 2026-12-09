@@ -10,11 +10,14 @@
 //! Services land in build step 3+ (see `.build-progress.md`).
 
 pub mod auth;
+pub mod carryover;
 pub mod config;
+pub mod csv_import;
 pub mod deficit_financing;
 pub mod error;
 pub mod expected_expense;
 pub mod fund;
+pub mod historical_backfill;
 pub mod income;
 pub mod month_lifecycle;
 pub mod onboarding;
@@ -24,12 +27,23 @@ pub mod portfolio_review;
 pub mod portfolio_snapshot;
 pub mod triage;
 
-pub use auth::AuthService;
+pub use auth::{AuthService, CodeDelivery, LoginCodeService};
+pub use carryover::{CarryoverService, RowChange, row_net_contribution};
 pub use config::DeficitFinancingConfig;
+pub use csv_import::{
+    BankCsvParseReport, CsvImportService, CsvImportSummary, ParsedBankRow, compute_csv_dedup_key,
+    extract_bank_csv_ending_balance, parse_bank_csv, sanitize_csv_for_archive,
+    strip_sensitive_account_info,
+};
 pub use deficit_financing::{DeficitFinancingOffer, DeficitFinancingService};
 pub use error::ServiceError;
 pub use expected_expense::ExpectedExpenseService;
 pub use fund::{BufferHealth, FundService, LargePurchaseResolution};
+pub use historical_backfill::{
+    AnnualActualsReport, AnnualCategoryActual, HistoricalEntry, ParsedHistoricalMonth,
+    compute_annual_actuals_report, normalize_historical_category_name, parse_monthly_sheet_tsv,
+    parse_sheet_money,
+};
 pub use income::{
     ConfigDrivenIncomeExpectation, FixedExpectation, IncomeExpectation, IncomeSurplusRouter,
     IncomeSurplusRouting, SemimonthlyFixedExpectation, UnwiredIncomeStub,

@@ -33,4 +33,8 @@ pub struct PaycheckConfig {
     /// Income smoothing buffer for `smoothed` mode; dormant for the semimonthly
     /// case (always 2 paychecks/month, nothing to smooth).
     pub smoothing_buffer: Money,
+    /// Optional exact monthly budgeted net pay override (e.g. `$5,836.03` for
+    /// unequal semimonthly paychecks). When `Some`, takes precedence over
+    /// `2 × amount`.
+    pub monthly_amount_override: Option<Money>,
 }

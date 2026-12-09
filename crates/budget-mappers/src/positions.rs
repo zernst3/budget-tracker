@@ -133,7 +133,7 @@ mod tests {
     fn investment_position_round_trips() {
         let m = sample_model(
             "AAPL",
-            Some(Decimal::new(150000, 2)),
+            Some(Decimal::new(150_000, 2)),
             accounts::AccountType::Investment,
         );
         let expected_id = m.id;
@@ -149,7 +149,7 @@ mod tests {
         // ActiveModel preserves the values going back out.
         let am = domain_to_active_model(&domain);
         assert_eq!(am.ticker, Set("AAPL".to_owned()));
-        assert_eq!(am.cost_basis, Set(Some(Decimal::new(150000, 2))));
+        assert_eq!(am.cost_basis, Set(Some(Decimal::new(150_000, 2))));
         assert_eq!(am.id, Set(expected_id));
         assert_eq!(am.drip_enabled, Set(true));
     }

@@ -48,6 +48,17 @@ mod m0005_transaction_comment;
 mod m0006_transfer_flag;
 mod m0007_portfolio_insights;
 mod m0008_drip_realtime;
+mod m0009_category_effective_until;
+mod m0010_external_sync_health;
+mod m0011_paycheck_monthly_override;
+mod m0012_account_institution_mask;
+mod m0013_account_mask_5_and_401k_contributions;
+mod m0014_position_fallback_price;
+mod m0015_user_data_source_modes;
+mod m0016_transaction_carryover_correction;
+mod m0017_plaid_ledger_cutover;
+mod m0018_transaction_split_and_held;
+mod m0019_login_challenges;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -67,6 +78,17 @@ impl MigratorTrait for Migrator {
             Box::new(m0006_transfer_flag::Migration),
             Box::new(m0007_portfolio_insights::Migration),
             Box::new(m0008_drip_realtime::Migration),
+            Box::new(m0009_category_effective_until::Migration),
+            Box::new(m0010_external_sync_health::Migration),
+            Box::new(m0011_paycheck_monthly_override::Migration),
+            Box::new(m0012_account_institution_mask::Migration),
+            Box::new(m0013_account_mask_5_and_401k_contributions::Migration),
+            Box::new(m0014_position_fallback_price::Migration),
+            Box::new(m0015_user_data_source_modes::Migration),
+            Box::new(m0016_transaction_carryover_correction::Migration),
+            Box::new(m0017_plaid_ledger_cutover::Migration),
+            Box::new(m0018_transaction_split_and_held::Migration),
+            Box::new(m0019_login_challenges::Migration),
         ]
     }
 }

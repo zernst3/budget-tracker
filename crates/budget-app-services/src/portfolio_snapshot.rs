@@ -277,6 +277,8 @@ mod tests {
             price: Money::from_minor(price_cents),
             provenance,
             as_of: Utc::now(),
+            daily_change: None,
+            daily_change_pct: None,
         }
     }
 

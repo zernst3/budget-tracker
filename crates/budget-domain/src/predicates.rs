@@ -23,18 +23,27 @@ use crate::transaction::Transaction;
 /// Whether a transaction counts toward budget math (category spent, month net,
 /// free-to-spend) is decided here, keyed on status:
 ///   - [`TransactionStatus::Settled`] -> included,
-///   - [`TransactionStatus::Expected`] -> included (it reserves budget, `SPEC §4.10`),
-///   - [`TransactionStatus::Pending`] -> excluded (transient Plaid-seen, `SPEC §4.4`).
+///   - [`TransactionStatus::Expected`] -> included (manual pending/expected placeholder, `SPEC §4.10`),
+///   - [`TransactionStatus::Pending`] -> included in **Committed** math
+///     (updated with explicit sign-off per `ORCH-CONTEXT-OVERRIDE-1`, 2026-12-07).
 ///
-/// The deliberately-opposite handling of `pending` (excluded) and `expected`
-/// (included) is encoded in this one place. Every aggregation MUST call this
-/// rather than inlining a status filter.
+/// Every committed aggregation MUST call this rather than inlining a status filter.
+/// For **Actual (Closed Only)** totals, use [`counts_in_actual`].
 #[must_use]
 pub const fn counts_in_budget(status: TransactionStatus) -> bool {
     match status {
-        TransactionStatus::Settled | TransactionStatus::Expected => true,
-        TransactionStatus::Pending => false,
+        TransactionStatus::Settled | TransactionStatus::Expected | TransactionStatus::Pending => {
+            true
+        }
     }
+}
+
+/// `BUDGET-STATUS-DRIVES-INCLUSION-1` — whether a transaction counts in
+/// **Actual (Closed Only)** totals (`settled` only; excludes both manual
+/// `expected` placeholders and API-synced `pending` authorizations).
+#[must_use]
+pub const fn counts_in_actual(status: TransactionStatus) -> bool {
+    matches!(status, TransactionStatus::Settled)
 }
 
 /// The settlement state of a fixed category, for [`fixed_category_spent`].
@@ -193,6 +202,39 @@ pub fn plaid_category_suggests_transfer(detailed: &str) -> bool {
         || d.starts_with("TRANSFER_IN_")
 }
 
+/// `BUDGET-POINTS-INCOME-1` / `SPEC §4.12` — pure suggestion predicate: does
+/// Plaid's `personal_finance_category.detailed` string indicate an inflow that
+/// should be treated as INCOME rather than an expense offset — specifically a
+/// **credit-card points / cashback redemption** posted as a statement credit, or
+/// Plaid's catch-all miscellaneous income leaf?
+///
+/// This drives the triage income AUTO-SUGGEST **only** (mirrors
+/// [`plaid_category_suggests_transfer`]). When it returns `true`, the triage UI
+/// pre-selects the "Count as income" treatment for the user to confirm; it NEVER
+/// auto-applies `income_kind` (a Plaid mis-tag must not silently mutate budget
+/// math — the user confirms or overrides). Match is case-insensitive:
+///   - anything containing `REWARD` — Plaid's rewards leaves + issuer reward
+///     redemption strings (`..._REWARDS`, `CREDIT_CARD_REWARDS`, etc.),
+///   - anything containing `CASHBACK` / `CASH_BACK` — cashback redemptions,
+///   - `INCOME_OTHER_INCOME` — Plaid's miscellaneous-income catch-all leaf, the
+///     most common bucket a card statement credit lands in.
+///
+/// Ordinary wage/paycheck income (`INCOME_WAGES`) is intentionally NOT matched
+/// here: recurring pay flows in through `paycheck_config` reconciliation
+/// (`SPEC §4.8`), not the triage inbox. Ordinary spending categories return
+/// `false`.
+///
+/// Pure + total: no I/O, no allocation beyond the uppercase normalization; a
+/// domain fact, unit-tested below.
+#[must_use]
+pub fn plaid_category_suggests_income(detailed: &str) -> bool {
+    let d = detailed.trim().to_ascii_uppercase();
+    d.contains("REWARD")
+        || d.contains("CASHBACK")
+        || d.contains("CASH_BACK")
+        || d == "INCOME_OTHER_INCOME"
+}
+
 /// `BUDGET-NO-DOUBLE-CHARGE-1` / `SPEC §4.5` — the per-category envelope spent
 /// for the month, given the signed sum of that category's budget-counting
 /// transactions.
@@ -204,38 +246,101 @@ pub fn plaid_category_suggests_transfer(detailed: &str) -> bool {
 ///   - A **fixed** category (`CategoryGrp::Fixed`) uses
 ///     [`fixed_category_spent`]: while UNSETTLED its spent is the budgeted
 ///     placeholder (`-amount`, an outflow); once SETTLED its spent is the real
-///     transaction sum. Settlement is proxied here by "has at least one
-///     budget-counting transaction" (`counting_sum != ZERO`), because the SQL
-///     aggregate that produces `counting_sum` already applied the
-///     `BUDGET-STATUS-DRIVES-INCLUSION-1` filter, so a non-zero sum means a real
-///     counting charge has landed. (A genuine $0.00 settled charge is
-///     indistinguishable from "no charge" at this granularity and stays on the
-///     placeholder — the conservative read-only choice; a manual "mark settled"
-///     button, `SPEC §4.2`, is the precise override and is not part of this read.)
+///     transaction sum. Settlement is `counting_sum.is_some()` — i.e. whether
+///     the SQL aggregate found AT LEAST ONE budget-counting row for this
+///     category this month (`BUDGET-STATUS-DRIVES-INCLUSION-1` already
+///     filtered which rows counted), never whether the resulting sum happens
+///     to equal `Money::ZERO`. A genuine $0.00 settled charge (e.g. a charge
+///     fully offset by a same-amount credit) is `Some(Money::ZERO)` — a real
+///     row landed, so it settles the category and reports $0 spent — and MUST
+///     NOT be conflated with `None` ("no counting row exists yet", the
+///     placeholder case). Collapsing the two onto the same `Money::ZERO`
+///     value is exactly the bug this `Option` wrapper prevents: it would
+///     silently reinstate the placeholder over a real $0 spend, hiding live
+///     budget with no automatic recovery path (SPEC §4.5).
 ///   - A **discretionary** category uses the raw transaction sum (no
-///     placeholder; you only ever spent what you spent).
+///     placeholder; you only ever spent what you spent), defaulting to
+///     `Money::ZERO` when `None`.
 ///
-/// `counting_sum` is the signed sum (negative = outflow) of the category's
-/// settled + expected transactions in the month (the
-/// [`crate::projections::CategorySpent::spent`] value); the rollover bucket's
-/// `counting_sum` is the rolling-Other balance and is returned verbatim (it is a
-/// discretionary-style raw sum, never a placeholder).
+/// `counting_sum` is `None` when the category has no budget-counting
+/// transactions this month, or `Some(sum)` — the signed sum (negative =
+/// outflow) of its settled + expected transactions — when at least one does
+/// (the [`crate::projections::CategorySpent::spent`] value, looked up by
+/// presence in the per-category map, not defaulted away before this call).
+/// The rollover bucket's `counting_sum` is the rolling-Other balance and is
+/// returned verbatim (it is a discretionary-style raw sum, never a
+/// placeholder).
 #[must_use]
-pub fn envelope_category_spent(category: &Category, counting_sum: Money) -> Money {
+pub fn envelope_category_spent(category: &Category, counting_sum: Option<Money>) -> Money {
     // The rollover bucket is never a fixed placeholder: its spent IS the rolling
     // Other balance (the signed sum of its line items), returned as-is.
     if category.is_rollover_bucket || category.grp == CategoryGrp::Discretionary {
-        return counting_sum;
+        return counting_sum.unwrap_or(Money::ZERO);
     }
     // Fixed category: settled ? sum : placeholder (BUDGET-NO-DOUBLE-CHARGE-1).
-    let settlement = if counting_sum == Money::ZERO {
-        FixedSettlement::Unsettled
-    } else {
+    // Settlement is presence of a counting row, NEVER whether its sum is zero
+    // — a real $0.00 net settled charge must settle the category, not fall
+    // back onto the placeholder.
+    let settlement = if counting_sum.is_some() {
         FixedSettlement::Settled
+    } else {
+        FixedSettlement::Unsettled
     };
     // Placeholder = the budgeted amount as an outflow (negative).
     let placeholder = -category.amount;
-    fixed_category_spent(settlement, placeholder, counting_sum)
+    fixed_category_spent(settlement, placeholder, counting_sum.unwrap_or(Money::ZERO))
+}
+
+/// The last US bank business day (Mon–Fri, excluding Friday Dec 31 when Jan 1
+/// is a Saturday / observed New Year's Day bank holiday) of `(year, month)`.
+///
+/// Used to route pending/unposted charges initiated on or after the last
+/// business day of a month into the **next** month, since banks will not settle
+/// them before the month rolls over.
+#[must_use]
+pub fn last_business_day_of_month(year: i32, month: u32) -> chrono::NaiveDate {
+    use chrono::{Datelike, NaiveDate, Weekday};
+
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first_of_next = NaiveDate::from_ymd_opt(next_y, next_m, 1).unwrap_or(NaiveDate::MIN);
+    let mut day = first_of_next.pred_opt().unwrap_or(first_of_next);
+
+    while matches!(day.weekday(), Weekday::Sat | Weekday::Sun)
+        || (day.month() == 12 && day.day() == 31 && day.weekday() == Weekday::Fri)
+    {
+        day = day.pred_opt().unwrap_or(day);
+    }
+    day
+}
+
+/// Resolve the target budget-month date for a newly created pending (`expected`)
+/// charge given the date it started pending.
+///
+/// If `pending_start_date` is on or after [`last_business_day_of_month`] for
+/// its calendar month (e.g. Friday Jan 29 when Jan 31 is Sunday, or Saturday
+/// Jan 30 / Sunday Jan 31), returns the **1st of the following month** so the
+/// pending charge lands in next month's `Pending` row instead of the closing
+/// month. Otherwise returns `pending_start_date` unchanged.
+#[must_use]
+pub fn effective_pending_month_date(pending_start_date: chrono::NaiveDate) -> chrono::NaiveDate {
+    use chrono::{Datelike, NaiveDate};
+
+    let last_bday =
+        last_business_day_of_month(pending_start_date.year(), pending_start_date.month());
+    if pending_start_date >= last_bday {
+        let (next_y, next_m) = if pending_start_date.month() == 12 {
+            (pending_start_date.year() + 1, 1)
+        } else {
+            (pending_start_date.year(), pending_start_date.month() + 1)
+        };
+        NaiveDate::from_ymd_opt(next_y, next_m, 1).unwrap_or(pending_start_date)
+    } else {
+        pending_start_date
+    }
 }
 
 #[cfg(test)]
@@ -247,7 +352,11 @@ mod tests {
         // BUDGET-STATUS-DRIVES-INCLUSION-1: enumerate all three statuses.
         assert!(counts_in_budget(TransactionStatus::Settled));
         assert!(counts_in_budget(TransactionStatus::Expected));
-        assert!(!counts_in_budget(TransactionStatus::Pending));
+        assert!(counts_in_budget(TransactionStatus::Pending));
+
+        assert!(counts_in_actual(TransactionStatus::Settled));
+        assert!(!counts_in_actual(TransactionStatus::Expected));
+        assert!(!counts_in_actual(TransactionStatus::Pending));
     }
 
     #[test]
@@ -311,6 +420,9 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1: default false — not a transfer.
@@ -548,6 +660,56 @@ mod tests {
     }
 
     #[test]
+    fn plaid_category_suggests_income_matches_rewards_and_misc_income_only() {
+        // BUDGET-POINTS-INCOME-1 / SPEC §4.12: rewards / cashback leaves + Plaid's
+        // miscellaneous-income catch-all pre-select the income treatment.
+        assert!(plaid_category_suggests_income("INCOME_OTHER_INCOME"));
+        assert!(plaid_category_suggests_income("CREDIT_CARD_REWARDS"));
+        assert!(plaid_category_suggests_income("REWARDS_REDEMPTION"));
+        assert!(plaid_category_suggests_income("CASHBACK_REWARD"));
+        assert!(plaid_category_suggests_income("CASH_BACK"));
+        // Case / whitespace insensitive.
+        assert!(plaid_category_suggests_income("  income_other_income "));
+        assert!(plaid_category_suggests_income("statement cashback"));
+
+        // Ordinary spending never suggests income.
+        assert!(!plaid_category_suggests_income("GENERAL_MERCHANDISE"));
+        assert!(!plaid_category_suggests_income("FOOD_AND_DRINK"));
+        // Wage income is NOT triage-suggested — it reconciles via paycheck_config
+        // (SPEC §4.8), not the triage inbox.
+        assert!(!plaid_category_suggests_income("INCOME_WAGES"));
+        // A card PAYMENT is a transfer, not income — the two suggestions are disjoint.
+        assert!(!plaid_category_suggests_income(
+            "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"
+        ));
+        assert!(!plaid_category_suggests_income("TRANSFER_IN"));
+        // Empty / junk.
+        assert!(!plaid_category_suggests_income(""));
+        assert!(!plaid_category_suggests_income("INCOME_DIVIDENDS"));
+    }
+
+    #[test]
+    fn income_and_transfer_suggestions_are_disjoint() {
+        // Defensive: no Plaid taxonomy value we key on should match BOTH predicates
+        // (the UI pre-selects transfer if both matched, but they must not overlap for
+        // the values we actually classify).
+        for cat in [
+            "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT",
+            "TRANSFER_IN",
+            "TRANSFER_OUT",
+            "INCOME_OTHER_INCOME",
+            "CREDIT_CARD_REWARDS",
+            "CASHBACK_REWARD",
+            "GENERAL_MERCHANDISE",
+        ] {
+            assert!(
+                !(plaid_category_suggests_transfer(cat) && plaid_category_suggests_income(cat)),
+                "{cat} must not suggest both transfer and income"
+            );
+        }
+    }
+
+    #[test]
     fn matched_expected_placeholder_is_excluded() {
         // BUDGET-SETTLE-ON-MATCH-1: an expected placeholder that has been matched
         // to a real txn no longer counts (the real txn counts instead), so the
@@ -591,27 +753,80 @@ mod tests {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         }
     }
 
     #[test]
     fn envelope_fixed_unsettled_uses_placeholder_not_sum() {
-        // No counting transactions yet -> spent == the budgeted placeholder
+        // No counting transactions at all this month (absent from the
+        // per-category map -> None) -> spent == the budgeted placeholder
         // (-amount), NEVER the placeholder plus any stray sum.
         let cat = category(CategoryGrp::Fixed, Money::from_minor(200_000), false); // $2000 rent
-        let spent = envelope_category_spent(&cat, Money::ZERO);
+        let spent = envelope_category_spent(&cat, None);
         assert_eq!(spent, Money::from_minor(-200_000));
     }
 
     #[test]
     fn envelope_fixed_settled_uses_real_sum_not_placeholder_plus_sum() {
-        // A real charge landed (non-zero counting sum) -> spent is the real sum,
-        // and is provably NOT placeholder + sum (the double-charge bug).
+        // A real charge landed (Some(non-zero counting sum)) -> spent is the
+        // real sum, and is provably NOT placeholder + sum (the double-charge
+        // bug).
         let cat = category(CategoryGrp::Fixed, Money::from_minor(200_000), false);
         let real = Money::from_minor(-201_500); // $2015 actual rent
-        let spent = envelope_category_spent(&cat, real);
+        let spent = envelope_category_spent(&cat, Some(real));
         assert_eq!(spent, real);
         assert_ne!(spent, Money::from_minor(-200_000) + real);
+    }
+
+    #[test]
+    fn envelope_fixed_zero_net_real_charge_is_settled_not_placeholder() {
+        // BUDGET-NO-DOUBLE-CHARGE-1 / SPEC §4.5 regression: a genuine $0.00 net
+        // settled charge (e.g. a -$15.99 charge fully offset by a +$15.99
+        // credit, both Settled, assigned to the category) MUST settle the
+        // category and report $0 spent -- NOT fall back onto the placeholder.
+        // Settlement is decided by whether a counting ROW EXISTS
+        // (`Some(sum)`), never by whether that sum happens to equal
+        // `Money::ZERO`; conflating the two silently reinstates the
+        // placeholder over a real $0 spend and hides live, unspent budget
+        // with no automatic recovery path (only a manual "mark settled"
+        // override).
+        let cat = category(CategoryGrp::Fixed, Money::from_minor(1_599), false); // $15.99 "Streaming subscription"
+
+        // Independent rust_decimal oracle: -$15.99 charge + $15.99 credit nets
+        // to exactly zero, re-derived without trusting the predicate to also
+        // do the summing.
+        let charge = rust_decimal::Decimal::new(-1_599, 2);
+        let credit = rust_decimal::Decimal::new(1_599, 2);
+        assert_eq!(charge + credit, rust_decimal::Decimal::ZERO);
+
+        // The SQL aggregate found a row for this category (GROUP BY produced
+        // one) whose SUM(amount) is exactly zero -- that is `Some(Money::ZERO)`,
+        // never the "category absent from the map" `None` case.
+        let spent = envelope_category_spent(&cat, Some(Money::ZERO));
+        assert_eq!(
+            spent,
+            Money::ZERO,
+            "a genuine $0.00 settled charge must report $0 spent, not the \
+             -$15.99 placeholder"
+        );
+        let remaining = cat.amount + spent;
+        assert_eq!(
+            remaining,
+            Money::from_minor(1_599),
+            "the full $15.99 must remain available -- it was never actually spent"
+        );
+
+        // Contrast: a category with NO counting transactions at all (None) is
+        // still correctly Unsettled and uses the placeholder, so the fix does
+        // not just always report $0.
+        let no_txns = envelope_category_spent(&cat, None);
+        assert_eq!(no_txns, Money::from_minor(-1_599));
+        assert_ne!(
+            spent, no_txns,
+            "a real $0 net settlement must not collapse to the same answer as \
+             no counting transactions at all"
+        );
     }
 
     #[test]
@@ -619,9 +834,14 @@ mod tests {
         // Discretionary never uses a placeholder: spent is exactly what was spent.
         let cat = category(CategoryGrp::Discretionary, Money::from_minor(50_000), false);
         let sum = Money::from_minor(-31_277);
-        assert_eq!(envelope_category_spent(&cat, sum), sum);
+        assert_eq!(envelope_category_spent(&cat, Some(sum)), sum);
         // Zero spend on a discretionary category is zero, not the budget.
-        assert_eq!(envelope_category_spent(&cat, Money::ZERO), Money::ZERO);
+        assert_eq!(
+            envelope_category_spent(&cat, Some(Money::ZERO)),
+            Money::ZERO
+        );
+        // No counting rows at all also defaults to zero (never the budget).
+        assert_eq!(envelope_category_spent(&cat, None), Money::ZERO);
     }
 
     #[test]
@@ -630,6 +850,40 @@ mod tests {
         // placeholder, even if its grp were Fixed.
         let cat = category(CategoryGrp::Fixed, Money::from_minor(0), true);
         let other_balance = Money::from_minor(21_200); // +$212 carryover
-        assert_eq!(envelope_category_spent(&cat, other_balance), other_balance);
+        assert_eq!(
+            envelope_category_spent(&cat, Some(other_balance)),
+            other_balance
+        );
+    }
+
+    #[test]
+    fn last_business_day_and_pending_next_month_rollover() {
+        use chrono::NaiveDate;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap_or_default();
+
+        // Jan 2027 ends Sunday Jan 31 -> last business day is Friday Jan 29.
+        assert_eq!(last_business_day_of_month(2027, 1), d(2027, 1, 29));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 28)), d(2027, 1, 28));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 29)), d(2027, 2, 1));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 30)), d(2027, 2, 1));
+        assert_eq!(effective_pending_month_date(d(2027, 1, 31)), d(2027, 2, 1));
+
+        // Dec 2026 ends Thursday Dec 31 -> Dec 31 rolls into Jan 2027; Dec 30 stays in Dec.
+        assert_eq!(last_business_day_of_month(2026, 12), d(2026, 12, 31));
+        assert_eq!(
+            effective_pending_month_date(d(2026, 12, 30)),
+            d(2026, 12, 30)
+        );
+        assert_eq!(effective_pending_month_date(d(2026, 12, 31)), d(2027, 1, 1));
+
+        // Dec 2027: Fri Dec 31 is observed New Year's Day (Jan 1 2028 is Sat),
+        // so Thu Dec 30 is the last business day.
+        assert_eq!(last_business_day_of_month(2027, 12), d(2027, 12, 30));
+        assert_eq!(effective_pending_month_date(d(2027, 12, 30)), d(2028, 1, 1));
+
+        // Leap year Feb 2028 ends Tue Feb 29.
+        assert_eq!(last_business_day_of_month(2028, 2), d(2028, 2, 29));
+        assert_eq!(effective_pending_month_date(d(2028, 2, 28)), d(2028, 2, 28));
+        assert_eq!(effective_pending_month_date(d(2028, 2, 29)), d(2028, 3, 1));
     }
 }

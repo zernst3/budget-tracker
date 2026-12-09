@@ -101,6 +101,7 @@ pub fn model_to_domain(m: categories::Model) -> Result<Category, MapperError> {
         fund_balance: Money::from_decimal(m.fund_balance),
         next_due_date: m.next_due_date,
         sort_order: m.sort_order,
+        effective_until: m.effective_until,
     })
 }
 
@@ -122,6 +123,7 @@ pub fn domain_to_active_model(v: &Category) -> categories::ActiveModel {
         fund_balance: Set(v.fund_balance.as_decimal()),
         next_due_date: Set(v.next_due_date),
         sort_order: Set(v.sort_order),
+        effective_until: Set(v.effective_until),
     }
 }
 
@@ -147,6 +149,7 @@ mod tests {
             fund_balance: Decimal::ZERO,
             next_due_date: None,
             sort_order: 1,
+            effective_until: None,
         }
     }
 

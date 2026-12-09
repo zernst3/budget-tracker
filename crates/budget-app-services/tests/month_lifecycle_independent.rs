@@ -603,6 +603,7 @@ fn harness_with_income(income: Arc<dyn IncomeExpectation>) -> Harness {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 0,
+            effective_until: None,
         });
     }
 
@@ -657,6 +658,7 @@ fn add_expense_category(h: &Harness) -> CategoryId {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     });
     id
 }
@@ -678,6 +680,7 @@ fn add_fund_category(h: &Harness) -> CategoryId {
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 2,
+        effective_until: None,
     });
     id
 }
@@ -698,6 +701,9 @@ fn txn(h: &Harness, month_id: MonthId, amount: Money) -> Transaction {
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

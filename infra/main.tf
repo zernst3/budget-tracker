@@ -2,11 +2,14 @@
 # Core infrastructure for the budget tracker (SPEC.md §8), Agora infra pattern
 # shrunk to a single-user app:
 #
-#   Neon (serverless Postgres, scale-to-zero, $0 single-user)
-#     project -> branch -> database -> role
+#   Neon Postgres (Free plan, AWS us-east-1), project lingering-snow-93393908,
+#   created with the Neon CLI outside Terraform. Neon's Azure Native
+#   integration (Neon.Postgres/organizations) was retired in March 2026, so it
+#   is no longer provisioned here (docs/AZURE_CONSOLIDATION.md).
 #       |
-#       v  connection string assembled from Neon outputs
-#   Azure Key Vault secret  (neon-database-url)
+#       v  connection URIs stored once, out of band, as Key Vault secrets
+#   Azure Key Vault  database-url (pooled, for the app)
+#                    database-url-direct (for scripts/transfer-db.sh)
 #       |
 #       v  secret reference (Key Vault -> Container App secret)
 #   Azure Container App  (scale-to-zero monolith, image from GHCR)
@@ -14,7 +17,9 @@
 #   + Log Analytics (free tier) -> Container Apps environment
 #   + User-assigned managed identity with Key Vault access (Get/List secrets)
 #
-# No secret values are committed; everything secret comes from variables.tf.
+# No secret values are committed or held in Terraform state: the database URL
+# and Plaid credentials are written to Key Vault out of band, and the Container
+# App references each by its vault URI.
 ###############################################################################
 
 locals {
@@ -73,8 +78,8 @@ resource "azurerm_key_vault" "main" {
   tenant_id                  = data.azurerm_client_config.current.tenant_id
   sku_name                   = "standard"
   rbac_authorization_enabled = true
-  purge_protection_enabled   = false
-  soft_delete_retention_days = 7
+  purge_protection_enabled   = true
+  soft_delete_retention_days = 90
   tags                       = local.tags
 }
 
@@ -92,95 +97,14 @@ resource "azurerm_role_assignment" "app_kv_reader" {
   principal_id         = azurerm_user_assigned_identity.app.principal_id
 }
 
-# ---- Neon: project -> branch -> database -> role ----------------------------
-
-resource "neon_project" "main" {
-  name      = local.name_prefix
-  region_id = var.neon_region_id
-}
-
-resource "neon_branch" "main" {
-  project_id = neon_project.main.id
-  name       = "main"
-}
-
-resource "neon_role" "app" {
-  project_id = neon_project.main.id
-  branch_id  = neon_branch.main.id
-  name       = "budget_app"
-}
-
-resource "neon_database" "main" {
-  project_id = neon_project.main.id
-  branch_id  = neon_branch.main.id
-  name       = "budget"
-  owner_name = neon_role.app.name
-}
-
-# Compute endpoint for the branch — exposes the connection `host` used to
-# assemble the connection string. Scale-to-zero is Neon's default; the
-# autoscaling floor of 0.25 CU keeps the single-user cost at ~$0 (SPEC.md §8).
-resource "neon_endpoint" "main" {
-  project_id               = neon_project.main.id
-  branch_id                = neon_branch.main.id
-  type                     = "read_write"
-  autoscaling_limit_min_cu = 0.25
-  autoscaling_limit_max_cu = 0.25
-  region_id                = var.neon_region_id
-}
-
-# ---- Neon connection string -> Key Vault secret -----------------------------
-# Assemble the libpq/sqlx URL from Neon outputs and the role password, then
-# store it ONLY in Key Vault. The Container App references it (below); the URL
-# never lives in app config, the image, or git.
-
+# ---- Database URL (Key Vault, set out of band) ------------------------------
+# The Neon CLI wrote the URIs to the vault (docs/DEPLOYMENT.md), so Terraform
+# never sees or stores them. The Container App points at the secret by its
+# versionless URI and always resolves the latest version.
 locals {
-  # neon_role exposes the connection password via the provider; fall back to
-  # the supplied var when a password was provided explicitly for reproducibility.
-  neon_password = var.neon_role_password != "" ? var.neon_role_password : neon_role.app.password
-
-  neon_database_url = format(
-    "postgresql://%s:%s@%s/%s?sslmode=require",
-    neon_role.app.name,
-    local.neon_password,
-    neon_endpoint.main.host,
-    neon_database.main.name,
-  )
-}
-
-resource "azurerm_key_vault_secret" "neon_database_url" {
-  name         = "neon-database-url"
-  value        = local.neon_database_url
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
-}
-
-resource "azurerm_key_vault_secret" "plaid_client_id" {
-  count        = var.plaid_client_id != "" ? 1 : 0
-  name         = "plaid-client-id"
-  value        = var.plaid_client_id
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
-}
-
-resource "azurerm_key_vault_secret" "plaid_secret" {
-  count        = var.plaid_secret != "" ? 1 : 0
-  name         = "plaid-secret"
-  value        = var.plaid_secret
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
-}
-
-resource "azurerm_key_vault_secret" "app_auth_secret" {
-  count        = var.app_auth_secret != "" ? 1 : 0
-  name         = "app-auth-secret"
-  value        = var.app_auth_secret
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
+  database_url_secret_id    = "${azurerm_key_vault.main.vault_uri}secrets/database-url"
+  plaid_client_id_secret_id = "${azurerm_key_vault.main.vault_uri}secrets/plaid-client-id"
+  plaid_secret_secret_id    = "${azurerm_key_vault.main.vault_uri}secrets/plaid-secret"
 }
 
 # ---- Container Apps environment ---------------------------------------------
@@ -196,8 +120,8 @@ resource "azurerm_container_app_environment" "main" {
 # ---- Container App (scale-to-zero monolith) ---------------------------------
 # min_replicas = 0 is the scale-to-zero behavior the lazy-init design relies on
 # (SPEC.md §4.6 / BUDGET-IDEMPOTENT-MONTH-INIT-1). The image is pulled from
-# GHCR; the Neon URL is injected as a Key Vault secret reference, resolved by
-# the managed identity.
+# GHCR; the database URL is injected as a Key Vault secret reference, resolved
+# by the managed identity.
 
 resource "azurerm_container_app" "main" {
   name                         = "${local.name_prefix}-app"
@@ -231,10 +155,25 @@ resource "azurerm_container_app" "main" {
   }
 
   # Key Vault secret reference: Key Vault -> Container App secret -> env var.
+  # The database-url secret must exist before this app is created
+  # (docs/DEPLOYMENT.md); a missing secret fails the revision, never the data.
   secret {
     name                = "database-url"
-    key_vault_secret_id = azurerm_key_vault_secret.neon_database_url.versionless_id
+    key_vault_secret_id = local.database_url_secret_id
     identity            = azurerm_user_assigned_identity.app.id
+  }
+
+  # Plaid credentials, by vault URI, once var.plaid_enabled says they exist.
+  dynamic "secret" {
+    for_each = var.plaid_enabled ? {
+      "plaid-client-id" = local.plaid_client_id_secret_id
+      "plaid-secret"    = local.plaid_secret_secret_id
+    } : {}
+    content {
+      name                = secret.key
+      key_vault_secret_id = secret.value
+      identity            = azurerm_user_assigned_identity.app.id
+    }
   }
 
   ingress {
@@ -264,19 +203,133 @@ resource "azurerm_container_app" "main" {
         secret_name = "database-url"
       }
 
+      # The app's Key Vault client must name the USER-assigned identity: without
+      # its client id the credential asks for a system-assigned identity, which
+      # this app does not have, and every vault read fails
+      # (crates/budget-infrastructure/src/auth/key_vault.rs).
+      env {
+        name  = "AZURE_CLIENT_ID"
+        value = azurerm_user_assigned_identity.app.client_id
+      }
+
       env {
         name  = "TZ"
         value = "America/New_York" # D2 home TZ for month membership
       }
 
       env {
-        name  = "KEY_VAULT_URI"
+        name  = "KEY_VAULT_URL"
         value = azurerm_key_vault.main.vault_uri
       }
+
+      # Single-user binding and sign-in. Passkeys are bound to the RP ID, so
+      # it is the custom domain from the first deploy, never the default
+      # *.azurecontainerapps.io name (that would orphan every passkey later).
+      env {
+        name  = "BUDGET_USER_EMAIL"
+        value = var.budget_user_email
+      }
+
+      # Two-step sign-in: each code is emailed from budget@<MAILGUN_DOMAIN> to
+      # the one address picked at sign-in. The API key (mailgun-api-key) lives
+      # in the shared vault (shared-infra repo), which the app identity can read.
+      env {
+        name  = "LOGIN_CODE_EMAILS"
+        value = join(",", var.login_code_emails)
+      }
+
+      env {
+        name  = "MAILGUN_DOMAIN"
+        value = var.mailgun_domain
+      }
+
+      env {
+        name  = "MAILGUN_KEY_VAULT_URL"
+        value = var.mailgun_key_vault_url
+      }
+
+      env {
+        name  = "WEBAUTHN_RP_ID"
+        value = var.custom_domain
+      }
+
+      env {
+        name  = "WEBAUTHN_RP_ORIGIN"
+        value = "https://${var.custom_domain}"
+      }
+
+      env {
+        name  = "PLAID_ENV"
+        value = var.plaid_environment
+      }
+
+      dynamic "env" {
+        for_each = var.plaid_token_refs != "" ? [var.plaid_token_refs] : []
+        content {
+          name  = "PLAID_TOKEN_REFS"
+          value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.plaid_enabled ? {
+          PLAID_CLIENT_ID = "plaid-client-id"
+          PLAID_SECRET    = "plaid-secret"
+        } : {}
+        content {
+          name        = env.key
+          secret_name = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.gemini_model_ids != "" ? [var.gemini_model_ids] : []
+        content {
+          name  = "GEMINI_MODEL_IDS"
+          value = env.value
+        }
+      }
     }
+  }
+
+  # CI deploys new images (`az containerapp update --image`); Terraform owns
+  # everything else and must not roll the image back.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
   }
 
   depends_on = [
     azurerm_role_assignment.app_kv_reader,
   ]
+}
+
+# ---- Custom domain + free managed certificate ---------------------------------
+# Runs once DNS exists (var.custom_domain_dns_ready). Azure first verifies the
+# asuid TXT record (hostname add), then issues a managed certificate by CNAME
+# validation and binds it with SNI (hostname bind), the same two commands
+# rust-portfolio and itinerary-app were bound with. In azurerm the managed
+# certificate depends on the domain, and the domain's binding would depend on
+# the certificate, a cycle; the CLI does both in one step. The bound domain
+# shows up as the app's computed ingress.custom_domain, so plans stay clean.
+resource "terraform_data" "custom_domain" {
+  count = var.custom_domain_dns_ready ? 1 : 0
+
+  triggers_replace = [azurerm_container_app.main.id, var.custom_domain]
+
+  provisioner "local-exec" {
+    command     = <<-EOT
+      set -euo pipefail
+      az containerapp hostname add \
+        --resource-group '${azurerm_resource_group.main.name}' \
+        --name '${azurerm_container_app.main.name}' \
+        --hostname '${var.custom_domain}'
+      az containerapp hostname bind \
+        --resource-group '${azurerm_resource_group.main.name}' \
+        --name '${azurerm_container_app.main.name}' \
+        --environment '${azurerm_container_app_environment.main.name}' \
+        --hostname '${var.custom_domain}' \
+        --validation-method CNAME
+    EOT
+    interpreter = ["/bin/bash", "-c"]
+  }
 }

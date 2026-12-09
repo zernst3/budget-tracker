@@ -196,7 +196,9 @@ async fn authenticated_call_yields_the_scoped_user() {
     // holds the login-written user id (the SessionManagerLayer hydrates this from
     // the store on a real request; here we seed it directly).
     let session = fresh_session(&store);
-    session.insert(SESSION_USER_ID_KEY, user_id).await.unwrap();
+    budget_infrastructure::mark_signed_in(&session, user_id, chrono::Utc::now())
+        .await
+        .unwrap();
 
     let authed = run_gate_with(state, session)
         .await
@@ -217,8 +219,7 @@ async fn session_for_a_deleted_user_fails_closed_401() {
     let state = app_state(Arc::new(EmptyUserRepo));
 
     let session = fresh_session(&store);
-    session
-        .insert(SESSION_USER_ID_KEY, UserId::generate())
+    budget_infrastructure::mark_signed_in(&session, UserId::generate(), chrono::Utc::now())
         .await
         .unwrap();
     session.save().await.unwrap();
@@ -229,6 +230,45 @@ async fn session_for_a_deleted_user_fails_closed_401() {
         panic!("expected a ServerError(401), got {err:?}");
     };
     assert_eq!(code, 401, "a session for a non-existent user must 401");
+}
+
+#[tokio::test]
+async fn a_sign_in_older_than_24_hours_is_refused_and_erased() {
+    let store = Arc::new(MemoryStore::default());
+    let user = sample_user();
+    let user_id = user.id;
+    let state = app_state(Arc::new(FakeUserRepo { user }));
+
+    let session = fresh_session(&store);
+    let yesterday = chrono::Utc::now() - chrono::Duration::hours(24) - chrono::Duration::minutes(1);
+    budget_infrastructure::mark_signed_in(&session, user_id, yesterday)
+        .await
+        .unwrap();
+
+    let err = run_gate_with(state, session.clone())
+        .await
+        .expect_err("a sign-in older than 24 hours must 401");
+    let dioxus::prelude::ServerFnError::ServerError { code, .. } = err else {
+        panic!("expected a ServerError(401), got {err:?}");
+    };
+    assert_eq!(code, 401);
+    let left: Option<UserId> = session.get(SESSION_USER_ID_KEY).await.unwrap();
+    assert!(left.is_none(), "the stale sign-in is erased");
+}
+
+#[tokio::test]
+async fn a_user_id_without_a_sign_in_time_is_not_signed_in() {
+    // Only `mark_signed_in` (after both steps) writes a session the gate
+    // accepts; a bare user id, as older sessions carry, is refused.
+    let store = Arc::new(MemoryStore::default());
+    let user = sample_user();
+    let user_id = user.id;
+    let state = app_state(Arc::new(FakeUserRepo { user }));
+
+    let session = fresh_session(&store);
+    session.insert(SESSION_USER_ID_KEY, user_id).await.unwrap();
+
+    assert!(run_gate_with(state, session).await.is_err());
 }
 
 // Touch `Id` and `SessionStore` so the imports that document the store-backed

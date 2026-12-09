@@ -17,7 +17,7 @@
 //! (`uq_positions_user_ticker_account`, `ix_positions_user_id` in m0007); the
 //! entity macro cannot express a composite unique, so it is documented here.
 //!
-//! Per ENTITIES-4 the `Relation::User` belongs_to is declared on this side with
+//! Per ENTITIES-4 the `Relation::User` `belongs_to` is declared on this side with
 //! `ON DELETE Cascade` (a user's positions go when the user does).
 
 use sea_orm::entity::prelude::*;

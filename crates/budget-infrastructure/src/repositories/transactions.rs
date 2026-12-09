@@ -81,9 +81,21 @@ struct CategorySpentRow {
 // PayFromSavings triage) — the money was already expensed at contribution time, so
 // the categorized draw row must NOT re-charge its category (BUDGET-NO-DOUBLE-CHARGE-1
 // / BUDGET-FUND-EARMARK-1); this matches the close-path predicate
-// counts_in_month_expense_remaining. The buffer-financed full-price tracking row is
-// uncategorized (category_id IS NULL) and is therefore already excluded by
-// construction.
+// counts_in_month_expense_remaining.
+//
+// The NOT IN (SELECT transaction_id FROM repayment_obligations WHERE
+// transaction_id IS NOT NULL) clause excludes a buffer-financed full-price tracking
+// row (SPEC §4.9 D7, the `&& !buffer_financed_txn_ids.contains(&txn.id)` term of
+// counts_in_month_expense_remaining, and the row set
+// list_buffer_financed_transaction_ids reads). A triage-originated SpreadOverMonths
+// purchase (TriageService::triage / FundService::prepare_existing_buffer_finance) IS
+// categorized — it is NOT excluded by construction via category_id IS NULL, contrary
+// to an earlier assumption here. Its budget effect is the compulsory installments
+// flowing back into the buffer, not the tracked full price, so leaving this filter
+// out double-charges the category by the full purchase price
+// (BUDGET-NO-DOUBLE-CHARGE-1). A deficit-financing obligation (ObligationSource::
+// Deficit) has transaction_id = NULL (SPEC §12 D9, no single source row), so the
+// `IS NOT NULL` guard never over-excludes.
 //
 // is_transfer = false mirrors the `&& !txn.is_transfer` term of
 // counts_in_month_expense_remaining (BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 D10): an
@@ -93,14 +105,25 @@ struct CategorySpentRow {
 // A transfer row may carry a category_id (the user can leave a categorized row that
 // they later mark Transfer), so this filter is required here, not implied by
 // category_id. Source table: transactions (m0001, columns from m0006).
+//
+// income_kind IS NULL mirrors the `&& !txn.is_income()` term of
+// counts_in_month_expense_remaining (BUDGET-POINTS-INCOME-1 / SPEC §4.12): an income
+// flow (a points/cashback redemption, other unplanned inflow) belongs to the
+// (actual_income - expected_income) term of the D5 net, NOT to any category's spent,
+// so it is excluded here on the same defensive footing as is_transfer.
 const CATEGORY_SPENT_SQL: &str = "SELECT category_id, SUM(amount) AS spent \
      FROM transactions \
      WHERE month_id = $1 \
        AND category_id IS NOT NULL \
-       AND status IN ('settled', 'expected') \
+       AND status IN ('settled', 'expected', 'pending') \
        AND matched_transaction_id IS NULL \
        AND is_fund_draw = false \
+       AND id NOT IN ( \
+         SELECT transaction_id FROM repayment_obligations \
+         WHERE transaction_id IS NOT NULL \
+       ) \
        AND is_transfer = false \
+       AND income_kind IS NULL \
      GROUP BY category_id";
 
 #[async_trait]
@@ -130,20 +153,68 @@ impl TransactionRepository for PostgresTransactionRepository {
         &self,
         user_id: UserId,
     ) -> Result<Vec<Transaction>, RepositoryError> {
-        // The triage inbox (SPEC §7 / §4.11): settled + uncategorized + NOT a
-        // transfer. The `Settled` status filter is what keeps Plaid `pending`
-        // charges (status='pending') out of the inbox (SPEC §4.4) — they are
-        // excluded by construction, not by a separate guard. The `is_transfer =
-        // false` filter (BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 D10) is what lets a
-        // triaged transfer LEAVE the inbox without a category: the Transfer treatment
-        // sets is_transfer=true (not a category), so the inbox predicate is
-        // `status='settled' AND category_id IS NULL AND is_transfer = false`. Scoped
-        // to user_id (SPEC §9.1).
+        // The triage inbox (SPEC §7 / §4.11 / BUDGET-STATUS-DRIVES-INCLUSION-1):
+        // settled OR pending + uncategorized + NOT a transfer + NOT income.
+        // Allowing `Pending` rows lets users triage both API-synced and pasted
+        // bank pending charges through the same inbox before they settle.
         let models = transactions::Entity::find()
             .filter(transactions::Column::UserId.eq(user_id.value()))
-            .filter(transactions::Column::Status.eq(transactions::TransactionStatus::Settled))
+            .filter(transactions::Column::Status.is_in([
+                transactions::TransactionStatus::Settled,
+                transactions::TransactionStatus::Pending,
+            ]))
             .filter(transactions::Column::CategoryId.is_null())
             .filter(transactions::Column::IsTransfer.eq(false))
+            // BUDGET-POINTS-INCOME-1 / SPEC §4.12: a row triaged as income leaves the
+            // inbox via income_kind IS NOT NULL (parallel to is_transfer), so exclude
+            // income rows here just as transfers are excluded.
+            .filter(transactions::Column::IncomeKind.is_null())
+            .order_by_asc(transactions::Column::Date)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        Self::map_txns(models)
+    }
+
+    async fn list_held(&self, user_id: UserId) -> Result<Vec<Transaction>, RepositoryError> {
+        // Migration m0018 / §2.11: one query, scoped to the user, served by the
+        // partial index ix_transactions_held_label.
+        let models = transactions::Entity::find()
+            .filter(transactions::Column::UserId.eq(user_id.value()))
+            .filter(transactions::Column::HeldLabel.is_not_null())
+            .order_by_asc(transactions::Column::Date)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        Self::map_txns(models)
+    }
+
+    async fn list_open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        use sea_orm::Condition;
+
+        // BUDGET-NO-DOUBLE-CHARGE-1: the open charges a closed CSV/bank row may
+        // settle at triage — `pending` rows (categorized or not) plus UNMATCHED
+        // `expected` placeholders. Rollover and transfer rows are never candidates.
+        // One query, scoped to the user (SQL-DB-NPLUSONE-1, SPEC §9.1).
+        let models = transactions::Entity::find()
+            .filter(transactions::Column::UserId.eq(user_id.value()))
+            .filter(transactions::Column::IsRollover.eq(false))
+            .filter(transactions::Column::IsTransfer.eq(false))
+            .filter(
+                Condition::any()
+                    .add(transactions::Column::Status.eq(transactions::TransactionStatus::Pending))
+                    .add(
+                        Condition::all()
+                            .add(
+                                transactions::Column::Status
+                                    .eq(transactions::TransactionStatus::Expected),
+                            )
+                            .add(transactions::Column::MatchedTransactionId.is_null()),
+                    ),
+            )
             .order_by_asc(transactions::Column::Date)
             .all(&self.db)
             .await
@@ -313,6 +384,6 @@ mod sql_tests {
         // one while adding the transfer filter).
         assert!(CATEGORY_SPENT_SQL.contains("is_fund_draw = false"));
         assert!(CATEGORY_SPENT_SQL.contains("matched_transaction_id IS NULL"));
-        assert!(CATEGORY_SPENT_SQL.contains("status IN ('settled', 'expected')"));
+        assert!(CATEGORY_SPENT_SQL.contains("status IN ('settled', 'expected', 'pending')"));
     }
 }

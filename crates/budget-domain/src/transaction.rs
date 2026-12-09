@@ -27,6 +27,11 @@ use crate::money::Money;
 use crate::predicates::counts_in_budget;
 
 /// A transaction record.
+///
+/// `is_rollover`, `is_fund_draw`, `is_carryover_correction` and `is_transfer`
+/// are independent flags, each mirroring its own column, not a state machine,
+/// so the `struct_excessive_bools` lint is allowed here.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transaction {
     /// Stable identity.
@@ -71,6 +76,17 @@ pub struct Transaction {
     /// and therefore COUNT. The buffer-financed full-price tracking row uses its own
     /// obligation-keyed exclusion (`SPEC §4.9` D7) and leaves this `false`.
     pub is_fund_draw: bool,
+    /// `true` for a system **carryover correction** (migration m0016,
+    /// `BUDGET-ROLLOVER-INTEGRITY-1` / `BUDGET-NO-DOUBLE-CHARGE-1`).
+    ///
+    /// A month's net is frozen into the next month's rollover row, which is never
+    /// edited. When a later change lands in such a frozen month (a March pending
+    /// charge settled by an April bank charge, or a late-imported row dated in a
+    /// closed month), the difference is posted as one of these rows in the
+    /// current month, in the rollover bucket. Like the rollover row it COUNTS in
+    /// the month net (it is carryover, not spending) and is excluded from expense
+    /// totals, annual actuals, and every user edit path ([`Transaction::is_carryover`]).
+    pub is_carryover_correction: bool,
     /// The real transaction that settled this `expected` placeholder
     /// (`SPEC §4.10` / `§12`, `BUDGET-SETTLE-ON-MATCH-1`). `Some` ONLY on an
     /// `expected` placeholder that has been matched to a real charge; `None`
@@ -117,6 +133,16 @@ pub struct Transaction {
     /// never used in budget math. The actual exclusion is driven by
     /// [`Transaction::is_transfer`].
     pub plaid_category: Option<String>,
+    /// For one part of a split payment: the bank row it was split from (migration
+    /// m0018, `docs/PLAID_SYNC_DESIGN.md` §2.11). The bank row is then a transfer
+    /// (excluded from budget math) and only its parts count. `None` otherwise.
+    pub split_parent_id: Option<TransactionId>,
+    /// For held money, money that is not the user's to spend (migration m0018,
+    /// §2.11): the name of the balance the row belongs to, e.g. "Sublet security
+    /// deposit". The row is also a transfer, so it never counts as income or
+    /// expense; the label's sum is what is still held (positive: held for someone
+    /// else; negative: owed back to the user). `None` otherwise.
+    pub held_label: Option<String>,
     /// When the row was created (UTC, `DOMAIN-7`).
     pub created_at: DateTime<Utc>,
     /// When the row was last updated (UTC, `DOMAIN-7`).
@@ -130,6 +156,35 @@ impl Transaction {
     #[must_use]
     pub const fn counts_in_budget(&self) -> bool {
         counts_in_budget(self.status)
+    }
+
+    /// `true` for a system carryover line: the 1st-of-month rollover row or a
+    /// carryover correction (`BUDGET-ROLLOVER-INTEGRITY-1`). These count in the
+    /// month net but are not spending, and no user path may edit or delete them.
+    #[must_use]
+    pub const fn is_carryover(&self) -> bool {
+        self.is_rollover || self.is_carryover_correction
+    }
+
+    /// `true` for a pending charge entered outside Plaid (Paste Pending, a CSV
+    /// pending row): pending, no Plaid id, not a system row. After the Ledger
+    /// switches to Plaid, a sync hands each one to its Plaid transaction when one
+    /// matches (`docs/PLAID_SYNC_DESIGN.md` §2.10); the user removes the rest.
+    #[must_use]
+    pub fn is_pre_plaid_pending(&self) -> bool {
+        matches!(self.status, TransactionStatus::Pending)
+            && !self.carries_plaid_id()
+            && !self.is_carryover()
+            && !self.is_fund_draw
+    }
+
+    /// `true` once the user has decided what this row is: a category, the
+    /// transfer flag, or an income kind. The exact inverse of triage-inbox
+    /// membership (`SPEC §7`), which lists rows with none of the three. Bank syncs
+    /// never set these, so a bank-imported row is untriaged until the user acts.
+    #[must_use]
+    pub const fn is_triaged(&self) -> bool {
+        self.category_id.is_some() || self.is_transfer || self.income_kind.is_some()
     }
 
     /// `true` when this row represents an income inflow (`income_kind` is set).
@@ -149,5 +204,105 @@ impl Transaction {
     #[must_use]
     pub const fn is_matched_placeholder(&self) -> bool {
         matches!(self.status, TransactionStatus::Expected) && self.matched_transaction_id.is_some()
+    }
+}
+
+impl Transaction {
+    /// Whether this row is held money (not the user's to spend, §2.11).
+    #[must_use]
+    pub const fn is_held(&self) -> bool {
+        self.held_label.is_some()
+    }
+
+    /// Whether this row is one part of a split payment (§2.11).
+    #[must_use]
+    pub const fn is_split_part(&self) -> bool {
+        self.split_parent_id.is_some()
+    }
+}
+
+/// Prefix of the duplicate-check key a CSV import stores in
+/// `plaid_transaction_id` (`"csv:<uuid-v5>"`). Such a row did not come from Plaid.
+pub const CSV_DEDUP_KEY_PREFIX: &str = "csv:";
+
+impl Transaction {
+    /// Whether this row came from Plaid's feed: it carries a real Plaid
+    /// transaction id, not a CSV import's duplicate-check key.
+    #[must_use]
+    pub fn carries_plaid_id(&self) -> bool {
+        self.plaid_transaction_id
+            .as_deref()
+            .is_some_and(|id| !id.starts_with(CSV_DEDUP_KEY_PREFIX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn pasted_pending() -> Transaction {
+        let now = Utc::now();
+        Transaction {
+            id: TransactionId::generate(),
+            user_id: UserId::generate(),
+            month_id: MonthId::generate(),
+            category_id: Some(CategoryId::generate()),
+            account_id: None,
+            date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            amount: Money::from_minor(-1_927),
+            description: "SQ SHARDA OFFICE SUPP".to_owned(),
+            source: TransactionSource::Manual,
+            plaid_transaction_id: None,
+            status: TransactionStatus::Pending,
+            income_kind: None,
+            is_rollover: false,
+            is_fund_draw: false,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
+            matched_transaction_id: None,
+            comment: None,
+            is_transfer: false,
+            plaid_category: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn only_a_pending_charge_entered_outside_plaid_is_pre_plaid() {
+        assert!(pasted_pending().is_pre_plaid_pending());
+
+        let mut plaid = pasted_pending();
+        plaid.plaid_transaction_id = Some("p-1".to_owned());
+        assert!(!plaid.is_pre_plaid_pending(), "Plaid's own pending charge");
+
+        let mut settled = pasted_pending();
+        settled.status = TransactionStatus::Settled;
+        assert!(!settled.is_pre_plaid_pending());
+
+        let mut expected = pasted_pending();
+        expected.status = TransactionStatus::Expected;
+        assert!(
+            !expected.is_pre_plaid_pending(),
+            "a placeholder, not a charge"
+        );
+
+        let mut correction = pasted_pending();
+        correction.is_carryover_correction = true;
+        assert!(!correction.is_pre_plaid_pending());
+
+        let mut csv_keyed = pasted_pending();
+        csv_keyed.plaid_transaction_id = Some("csv:0b7c".to_owned());
+        assert!(
+            csv_keyed.is_pre_plaid_pending(),
+            "a CSV duplicate-check key is not a Plaid id"
+        );
+
+        let mut draw = pasted_pending();
+        draw.is_fund_draw = true;
+        assert!(!draw.is_pre_plaid_pending());
     }
 }

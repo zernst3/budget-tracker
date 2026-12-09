@@ -51,6 +51,25 @@
         "detailed": "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT",
         "confidence_level": "VERY_HIGH"
       }
+    },
+    {
+      "transaction_id": "mock-txn-0009-points-redemption",
+      "account_id": "mock-account-credit",
+      "amount": -25.00,
+      "iso_currency_code": "USD",
+      "unofficial_currency_code": null,
+      "date": "2026-06-09",
+      "authorized_date": "2026-06-09",
+      "name": "CASH BACK REWARD REDEMPTION",
+      "merchant_name": null,
+      "pending": false,
+      "pending_transaction_id": null,
+      "payment_channel": "online",
+      "personal_finance_category": {
+        "primary": "INCOME",
+        "detailed": "INCOME_OTHER_INCOME",
+        "confidence_level": "HIGH"
+      }
     }
   ],
   "modified": [],

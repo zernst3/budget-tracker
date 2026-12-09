@@ -27,6 +27,9 @@
 #![allow(clippy::expect_used)]
 #![allow(clippy::panic)]
 
+mod pre_plaid;
+mod split_hold;
+
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
@@ -37,21 +40,27 @@ use rust_decimal::Decimal;
 use budget_domain::budget::Budget;
 use budget_domain::category::Category;
 use budget_domain::enums::{
-    FundKind, ObligationSource, ObligationStatus, TransactionSource, TransactionStatus,
+    Cadence, CategoryGrp, FundKind, MonthStatus, ObligationSource, ObligationStatus,
+    TransactionSource, TransactionStatus,
 };
 use budget_domain::error::DomainError;
 use budget_domain::fund::Fund;
 use budget_domain::ids::{
-    BudgetId, CategoryId, FundId, MonthId, RepaymentObligationId, TransactionId, UserId,
+    BudgetId, CategoryId, CategoryKey, FundId, MonthId, RepaymentObligationId, TransactionId,
+    UserId,
 };
 use budget_domain::money::Money;
+use budget_domain::month::Month;
 use budget_domain::predicates::counts_in_month_expense_remaining;
 use budget_domain::repayment_obligation::RepaymentObligation;
-use budget_domain::repositories::{BudgetRepository, FundRepository, TransactionRepository};
+use budget_domain::repositories::{
+    BudgetRepository, FundRepository, MonthRepository, TransactionRepository,
+};
 use budget_domain::transaction::Transaction;
 use budget_domain::uow::{UnitOfWork, UowFuture, UowProvider};
 use budget_domain::{CategorySpent, RepositoryError};
 
+use crate::carryover::{CarryoverService, RowChange};
 use crate::fund::FundService;
 
 use super::{Treatment, TriageInput, TriageService};
@@ -264,19 +273,25 @@ impl TransactionRepository for FakeTransactionRepo {
         &self,
         user_id: UserId,
     ) -> Result<Vec<Transaction>, RepositoryError> {
-        // The real query (SPEC §7 / §4.11): settled + uncategorized + NOT a transfer
-        // + this user, oldest first. The `Settled` filter excludes Plaid `pending`
-        // rows (SPEC §4.4); the `!is_transfer` filter is what lets a triaged transfer
-        // LEAVE the inbox via is_transfer=true (BUDGET-TRANSFER-EXCLUDE-1).
+        // The real query (SPEC §7 / §4.11 / §4.12): settled + uncategorized + NOT a
+        // transfer + NOT income + this user, oldest first. The `Settled` filter excludes
+        // Plaid `pending` rows (SPEC §4.4); the `!is_transfer` filter lets a triaged
+        // transfer LEAVE the inbox via is_transfer=true (BUDGET-TRANSFER-EXCLUDE-1); the
+        // `income_kind.is_none()` filter lets a triaged income row LEAVE the inbox via
+        // income_kind IS NOT NULL (BUDGET-POINTS-INCOME-1).
         let store = self.store.lock().map_err(poisoned)?;
         let mut rows: Vec<Transaction> = store
             .txns
             .iter()
             .filter(|t| {
                 t.user_id == user_id
-                    && t.status == TransactionStatus::Settled
+                    && matches!(
+                        t.status,
+                        TransactionStatus::Settled | TransactionStatus::Pending
+                    )
                     && t.category_id.is_none()
                     && !t.is_transfer
+                    && t.income_kind.is_none()
             })
             .cloned()
             .collect();
@@ -340,6 +355,38 @@ impl TransactionRepository for FakeTransactionRepo {
             .iter()
             .find(|t| t.matched_transaction_id == Some(real_transaction_id))
             .cloned())
+    }
+    async fn list_held(&self, user_id: UserId) -> Result<Vec<Transaction>, RepositoryError> {
+        let store = self.store.lock().map_err(poisoned)?;
+        let mut rows: Vec<Transaction> = store
+            .txns
+            .iter()
+            .filter(|t| t.user_id == user_id && t.held_label.is_some())
+            .cloned()
+            .collect();
+        rows.sort_by_key(|t| t.date);
+        Ok(rows)
+    }
+    async fn list_open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        let store = self.store.lock().map_err(poisoned)?;
+        let mut rows: Vec<Transaction> = store
+            .txns
+            .iter()
+            .filter(|t| {
+                t.user_id == user_id
+                    && !t.is_rollover
+                    && !t.is_transfer
+                    && (t.status == TransactionStatus::Pending
+                        || (t.status == TransactionStatus::Expected
+                            && t.matched_transaction_id.is_none()))
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|t| t.date);
+        Ok(rows)
     }
     async fn category_spent_for_month(
         &self,
@@ -423,6 +470,158 @@ impl BudgetRepository for FakeBudgetRepo {
     }
 }
 
+// Month + rollover-bucket fakes for the carryover correction
+// (BUDGET-ROLLOVER-INTEGRITY-1).
+#[derive(Default)]
+struct FakeMonthRepo {
+    months: Mutex<Vec<Month>>,
+}
+
+impl FakeMonthRepo {
+    fn add(&self, month: Month) {
+        self.months.lock().unwrap().push(month);
+    }
+}
+
+#[async_trait]
+impl MonthRepository for FakeMonthRepo {
+    async fn find_by_id(&self, id: MonthId) -> Result<Option<Month>, RepositoryError> {
+        let months = self.months.lock().map_err(poisoned)?;
+        Ok(months.iter().find(|m| m.id == id).cloned())
+    }
+    async fn find_by_year_month(
+        &self,
+        user_id: UserId,
+        year: i32,
+        month: i32,
+    ) -> Result<Option<Month>, RepositoryError> {
+        let months = self.months.lock().map_err(poisoned)?;
+        Ok(months
+            .iter()
+            .find(|m| m.user_id == user_id && m.year == year && m.month == month)
+            .cloned())
+    }
+    async fn find_latest(&self, user_id: UserId) -> Result<Option<Month>, RepositoryError> {
+        let months = self.months.lock().map_err(poisoned)?;
+        Ok(months
+            .iter()
+            .filter(|m| m.user_id == user_id)
+            .max_by_key(|m| m.sort_key())
+            .cloned())
+    }
+    async fn list_for_user(&self, user_id: UserId) -> Result<Vec<Month>, RepositoryError> {
+        let months = self.months.lock().map_err(poisoned)?;
+        Ok(months
+            .iter()
+            .filter(|m| m.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+    async fn create_if_absent(
+        &self,
+        month: &Month,
+        _uow: Option<&dyn UnitOfWork>,
+    ) -> Result<Month, RepositoryError> {
+        self.months.lock().map_err(poisoned)?.push(month.clone());
+        Ok(month.clone())
+    }
+    async fn save(
+        &self,
+        month: &Month,
+        _uow: Option<&dyn UnitOfWork>,
+    ) -> Result<(), RepositoryError> {
+        self.months.lock().map_err(poisoned)?.push(month.clone());
+        Ok(())
+    }
+}
+
+/// A budget repo whose only job is to name the rollover bucket.
+struct BucketBudgetRepo {
+    bucket: Category,
+}
+
+#[async_trait]
+impl BudgetRepository for BucketBudgetRepo {
+    async fn find_by_id(&self, _id: BudgetId) -> Result<Option<Budget>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_active_for_date(
+        &self,
+        _user_id: UserId,
+        _date: NaiveDate,
+    ) -> Result<Option<Budget>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_current(&self, _user_id: UserId) -> Result<Option<Budget>, RepositoryError> {
+        Ok(None)
+    }
+    async fn list_for_user(&self, _user_id: UserId) -> Result<Vec<Budget>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn list_categories(
+        &self,
+        _budget_id: BudgetId,
+    ) -> Result<Vec<Category>, RepositoryError> {
+        Ok(vec![self.bucket.clone()])
+    }
+    async fn find_category(&self, _id: CategoryId) -> Result<Option<Category>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_rollover_bucket(
+        &self,
+        budget_id: BudgetId,
+    ) -> Result<Option<Category>, RepositoryError> {
+        Ok((self.bucket.budget_id == budget_id).then(|| self.bucket.clone()))
+    }
+    async fn save(
+        &self,
+        _budget: &Budget,
+        _uow: Option<&dyn UnitOfWork>,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn save_category(
+        &self,
+        _category: &Category,
+        _uow: Option<&dyn UnitOfWork>,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+fn rollover_bucket(budget_id: BudgetId) -> Category {
+    Category {
+        id: CategoryId::generate(),
+        budget_id,
+        category_key: CategoryKey::generate(),
+        name: "Other".to_owned(),
+        amount: Money::ZERO,
+        grp: CategoryGrp::Discretionary,
+        settle_type: None,
+        expected_bills: None,
+        is_rollover_bucket: true,
+        cadence: Cadence::Monthly,
+        period_months: None,
+        fund_balance: Money::ZERO,
+        next_due_date: None,
+        sort_order: 99,
+        effective_until: None,
+    }
+}
+
+fn month_row(user_id: UserId, budget_id: BudgetId, year: i32, month: i32) -> Month {
+    Month {
+        id: MonthId::generate(),
+        user_id,
+        budget_id,
+        year,
+        month,
+        status: MonthStatus::Open,
+        opened_at: Utc::now(),
+        closed_at: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Harness + fixtures
 // ---------------------------------------------------------------------------
@@ -430,9 +629,12 @@ impl BudgetRepository for FakeBudgetRepo {
 struct Harness {
     funds: Arc<FakeFundRepo>,
     transactions: Arc<FakeTransactionRepo>,
+    months: Arc<FakeMonthRepo>,
     triage: TriageService,
     user_id: UserId,
     month_id: MonthId,
+    budget_id: BudgetId,
+    bucket_id: CategoryId,
 }
 
 fn harness() -> Harness {
@@ -447,18 +649,38 @@ fn harness() -> Harness {
         Arc::new(FakeUowProvider) as Arc<dyn UowProvider>,
     ));
 
+    // The default month is a running month (no successor rollover): triage in it
+    // never needs a carryover correction.
+    let user_id = UserId::generate();
+    let budget_id = BudgetId::generate();
+    let months = Arc::new(FakeMonthRepo::default());
+    let home = month_row(user_id, budget_id, 2026, 7);
+    let month_id = home.id;
+    months.add(home);
+    let bucket = rollover_bucket(budget_id);
+    let bucket_id = bucket.id;
+    let carryover = Arc::new(CarryoverService::new(
+        Arc::clone(&months) as Arc<dyn MonthRepository>,
+        Arc::clone(&transactions) as Arc<dyn TransactionRepository>,
+        Arc::new(BucketBudgetRepo { bucket }) as Arc<dyn BudgetRepository>,
+    ));
+
     let triage = TriageService::new(
         Arc::clone(&transactions) as Arc<dyn TransactionRepository>,
         Arc::clone(&fund_service),
         Arc::new(FakeUowProvider) as Arc<dyn UowProvider>,
+        carryover,
     );
 
     Harness {
         funds,
         transactions,
+        months,
         triage,
-        user_id: UserId::generate(),
-        month_id: MonthId::generate(),
+        user_id,
+        month_id,
+        budget_id,
+        bucket_id,
     }
 }
 
@@ -484,6 +706,9 @@ fn settled_uncategorized(user_id: UserId, month_id: MonthId, amount: Money) -> T
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -557,6 +782,7 @@ async fn pay_directly_is_a_plain_counted_expense_no_fund_touched() {
                 category_id: Some(cat),
                 comment: Some("lunch".to_owned()),
                 treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -612,6 +838,7 @@ async fn pay_from_savings_draws_the_fund_once_and_excludes_from_net() {
                 category_id: Some(cat),
                 comment: None,
                 treatment: Treatment::PayFromSavings { fund_id },
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -663,6 +890,7 @@ async fn spread_over_months_posts_zero_net_month_impact_plus_an_obligation() {
                 category_id: Some(cat),
                 comment: Some("MacBook".to_owned()),
                 treatment: Treatment::SpreadOverMonths { fund_id, months: 6 },
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -670,11 +898,15 @@ async fn spread_over_months_posts_zero_net_month_impact_plus_an_obligation() {
         .expect("triage ok");
     let obligation_id = out.obligation_id.expect("obligation created");
 
-    // The tracking row: categorized, is_fund_draw = false, but EXCLUDED from the net
-    // via the obligation list (D7) — so its ZERO net month impact comes from the
-    // exclusion, not the flag.
+    // The tracking row: `prepare_existing_buffer_finance` clears the category
+    // `TriageService::apply` just assigned back to `None` (mirroring the
+    // brand-new-purchase path's `purchase_txn(.., None, ..)`) — CATEGORY_SPENT_SQL
+    // excludes a buffer-financed row purely via `category_id IS NOT NULL`, so a
+    // left-over `cat` here would re-charge the full price to that category every
+    // month even though the row is (also, separately) excluded from the month net
+    // via the obligation list (D7).
     let saved = h.transactions.get(txn_id);
-    assert_eq!(saved.category_id, Some(cat));
+    assert_eq!(saved.category_id, None);
     assert!(!saved.is_fund_draw, "tracking row is not a fund-draw");
 
     // The obligation IS the buffer-financed exclusion key.
@@ -743,6 +975,7 @@ async fn spread_over_months_final_installment_absorbs_the_rounding_remainder() {
                 category_id: Some(CategoryId::generate()),
                 comment: None,
                 treatment: Treatment::SpreadOverMonths { fund_id, months: 3 },
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -769,7 +1002,9 @@ async fn plaid_pending_charge_never_enters_the_inbox() {
     let settled_id = settled.id;
     h.transactions.insert(settled);
 
-    // A Plaid `pending` charge (status='pending'): excluded from the inbox by §4.4.
+    // An uncategorized `Pending` charge (pasted or API-synced): included in
+    // the triage inbox with `is_pending = true` so the user can triage it just
+    // like a closed transaction (BUDGET-STATUS-DRIVES-INCLUSION-1).
     let mut pending = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-9_999));
     pending.status = TransactionStatus::Pending;
     pending.plaid_transaction_id = Some("plaid-pending".to_owned());
@@ -777,42 +1012,74 @@ async fn plaid_pending_charge_never_enters_the_inbox() {
     h.transactions.insert(pending);
 
     let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
-    let ids: Vec<TransactionId> = inbox.iter().map(|p| p.id).collect();
-    assert!(ids.contains(&settled_id), "settled row IS in the inbox");
-    assert!(
-        !ids.contains(&pending_id),
-        "Plaid pending charge is NOT in the inbox (§4.4)"
-    );
-    assert_eq!(inbox.len(), 1);
+    let settled_row = inbox
+        .iter()
+        .find(|p| p.id == settled_id)
+        .expect("settled row IS in the inbox");
+    assert!(!settled_row.is_pending);
+    let pending_row = inbox
+        .iter()
+        .find(|p| p.id == pending_id)
+        .expect("pending charge IS in the inbox");
+    assert!(pending_row.is_pending);
+    assert_eq!(inbox.len(), 2);
 }
 
 #[tokio::test]
-async fn triaging_a_plaid_pending_charge_is_rejected_and_never_mutates() {
+async fn triaging_a_pending_charge_categorizes_it_and_preserves_pending_status() {
     let h = harness();
     let mut pending = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-5_000));
     pending.status = TransactionStatus::Pending;
     let pending_id = pending.id;
     h.transactions.insert(pending);
 
-    let err = h
-        .triage
+    let cat_id = CategoryId::generate();
+    h.triage
         .triage(
             TriageInput {
                 transaction_id: pending_id,
-                category_id: Some(CategoryId::generate()),
-                comment: None,
+                category_id: Some(cat_id),
+                comment: Some("Amazon order".to_owned()),
                 treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
         .await
-        .expect_err("triaging a pending charge must be rejected");
-    assert!(matches!(err, DomainError::IllegalState(_)));
+        .expect("triaging a pending charge succeeds");
 
-    // Unmutated: still pending, still uncategorized.
+    // Categorized and leaves the inbox while keeping status = Pending.
     let after = h.transactions.get(pending_id);
     assert_eq!(after.status, TransactionStatus::Pending);
-    assert!(after.category_id.is_none());
+    assert_eq!(after.category_id, Some(cat_id));
+    assert!(
+        h.triage
+            .pending_inbox(h.user_id)
+            .await
+            .expect("inbox")
+            .is_empty()
+    );
+
+    // Manual `Expected` placeholders are still rejected by triage.
+    let mut expected = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-3_000));
+    expected.status = TransactionStatus::Expected;
+    let expected_id = expected.id;
+    h.transactions.insert(expected);
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: expected_id,
+                category_id: Some(cat_id),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("expected placeholder must be rejected by triage");
+    assert!(matches!(err, DomainError::IllegalState(_)));
 }
 
 // ---------------------------------------------------------------------------
@@ -839,6 +1106,7 @@ async fn triaged_row_leaves_the_inbox() {
                 category_id: Some(CategoryId::generate()),
                 comment: None,
                 treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -866,6 +1134,7 @@ async fn double_triage_is_rejected() {
                 category_id: Some(CategoryId::generate()),
                 comment: None,
                 treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -881,6 +1150,7 @@ async fn double_triage_is_rejected() {
                 category_id: Some(CategoryId::generate()),
                 comment: None,
                 treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -910,6 +1180,7 @@ async fn spread_over_months_requires_a_buffer_fund() {
                 category_id: Some(CategoryId::generate()),
                 comment: None,
                 treatment: Treatment::SpreadOverMonths { fund_id, months: 4 },
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -979,6 +1250,7 @@ async fn transfer_treatment_sets_is_transfer_assigns_no_category_and_leaves_inbo
                 category_id: None, // Transfer requires NO category
                 comment: Some("paid Amex".to_owned()),
                 treatment: Treatment::Transfer,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -1039,6 +1311,7 @@ async fn transfer_inflow_leg_is_triaged_and_excluded_not_counted_as_income() {
                 category_id: None,
                 comment: None,
                 treatment: Treatment::Transfer,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -1073,6 +1346,7 @@ async fn re_triaging_an_already_transfer_row_is_rejected() {
                 category_id: Some(CategoryId::generate()),
                 comment: None,
                 treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
             },
             Utc::now(),
         )
@@ -1116,4 +1390,879 @@ fn oracle_counts_with_transfer(t: &Transaction, buffer_financed_ids: &[Transacti
         return false;
     }
     oracle_counts(t, buffer_financed_ids)
+}
+
+// ---------------------------------------------------------------------------
+// CountAsIncome — SPEC §4.12 / BUDGET-POINTS-INCOME-1: a points/cashback
+// redemption is income, counted once via the D5 term, never an expense.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn count_as_income_sets_income_kind_new_assigns_no_category_and_leaves_inbox() {
+    // Property: triaging CountAsIncome sets income_kind=New, assigns NO category,
+    // touches NO fund/obligation, and removes the row from the inbox via the income
+    // flag (not a category).
+    let h = harness();
+    // A +$50 statement credit from redeeming card points — an inflow.
+    let credit = settled_with_plaid_category(
+        h.user_id,
+        h.month_id,
+        Money::from_minor(5_000),
+        "INCOME_OTHER_INCOME",
+    );
+    let txn_id = credit.id;
+    h.transactions.insert(credit);
+
+    // In the inbox before triage, and carrying the income auto-suggest.
+    let before = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    let row = before.iter().find(|p| p.id == txn_id).expect("row present");
+    assert!(
+        row.suggested_income,
+        "an INCOME_OTHER_INCOME row suggests income"
+    );
+    assert!(!row.suggested_transfer, "and does not suggest a transfer");
+
+    let out = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: txn_id,
+                category_id: None, // income requires NO category
+                comment: Some("Amex points redemption".to_owned()),
+                treatment: Treatment::CountAsIncome,
+                settles_pending_id: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("income triage ok");
+    assert_eq!(out.obligation_id, None, "income creates no obligation");
+
+    let saved = h.transactions.get(txn_id);
+    assert_eq!(
+        saved.income_kind,
+        Some(budget_domain::enums::IncomeKind::New),
+        "income_kind set to New"
+    );
+    assert!(saved.is_income(), "the row is now an income flow");
+    assert_eq!(saved.category_id, None, "income assigns NO category");
+    assert!(!saved.is_fund_draw, "income is not a fund draw");
+    assert!(!saved.is_transfer, "income is not a transfer");
+    assert_eq!(saved.amount, Money::from_minor(5_000), "amount unchanged");
+    assert_eq!(saved.comment.as_deref(), Some("Amex points redemption"));
+
+    // It LEFT the inbox — via income_kind, not a category.
+    let after = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(
+        after.iter().all(|p| p.id != txn_id),
+        "the triaged income row no longer appears in the inbox"
+    );
+
+    // No fund / obligation touched.
+    assert!(h.funds.obligations().is_empty());
+    assert!(h.funds.store.lock().unwrap().funds.is_empty());
+
+    // Counted-once invariant: excluded from expense-remaining (it is income), so it
+    // never lands in a category's spent or the expense term of the net. It reaches the
+    // net solely through the D5 actual_income term (asserted by the domain predicate
+    // here; the actual_income summation is covered in month_lifecycle tests).
+    assert!(
+        !counts_in_month_expense_remaining(&saved, &[], &[]),
+        "an income row is excluded from the expense-remaining sum"
+    );
+    assert!(
+        !oracle_counts(&saved, &[]),
+        "independent oracle agrees an income row is excluded from expenses"
+    );
+}
+
+#[tokio::test]
+async fn count_as_income_rejects_a_non_positive_amount() {
+    // Guard: income is money coming IN. Marking an outflow (negative) — or a $0 row —
+    // as income is rejected, so actual_income can never be corrupted by an expense.
+    let h = harness();
+    let outflow = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-4_250));
+    let txn_id = outflow.id;
+    h.transactions.insert(outflow);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: txn_id,
+                category_id: None,
+                comment: None,
+                treatment: Treatment::CountAsIncome,
+                settles_pending_id: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("a negative amount cannot be marked income");
+    assert!(matches!(err, DomainError::Invariant(_)));
+
+    // Untouched: not income, still in the inbox.
+    let after = h.transactions.get(txn_id);
+    assert!(after.income_kind.is_none(), "row not mutated on rejection");
+    let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(
+        inbox.iter().any(|p| p.id == txn_id),
+        "the rejected row is still in the inbox"
+    );
+}
+
+#[tokio::test]
+async fn re_triaging_an_already_income_row_is_rejected() {
+    // Guard symmetry with transfer: a row already marked income has left the inbox; a
+    // second triage of any treatment is rejected and nothing is mutated.
+    let h = harness();
+    let mut txn = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(5_000));
+    txn.income_kind = Some(budget_domain::enums::IncomeKind::New); // already income
+    let txn_id = txn.id;
+    h.transactions.insert(txn);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: txn_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("an already-income row cannot be re-triaged");
+    assert!(matches!(err, DomainError::IllegalState(_)));
+
+    let after = h.transactions.get(txn_id);
+    assert!(after.is_income(), "still income");
+    assert!(after.category_id.is_none(), "row not mutated on rejection");
+}
+
+#[tokio::test]
+async fn ordinary_plaid_category_does_not_suggest_income() {
+    // Negative case: an ordinary spend category does NOT pre-select income, and a
+    // paycheck category (INCOME_WAGES) is deliberately NOT suggested here (it flows
+    // through paycheck reconciliation, not triage).
+    let h = harness();
+    let spend = settled_with_plaid_category(
+        h.user_id,
+        h.month_id,
+        Money::from_minor(-4_250),
+        "GENERAL_MERCHANDISE",
+    );
+    let spend_id = spend.id;
+    h.transactions.insert(spend);
+    let wages = settled_with_plaid_category(
+        h.user_id,
+        h.month_id,
+        Money::from_minor(500_000),
+        "INCOME_WAGES",
+    );
+    let wages_id = wages.id;
+    h.transactions.insert(wages);
+
+    let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(
+        !inbox
+            .iter()
+            .find(|p| p.id == spend_id)
+            .expect("spend row")
+            .suggested_income,
+        "GENERAL_MERCHANDISE must NOT suggest income"
+    );
+    assert!(
+        !inbox
+            .iter()
+            .find(|p| p.id == wages_id)
+            .expect("wages row")
+            .suggested_income,
+        "INCOME_WAGES must NOT suggest triage income (it reconciles via paycheck_config)"
+    );
+}
+
+#[tokio::test]
+async fn budgeted_income_tags_paycheck_and_reconciles_without_double_counting() {
+    use budget_domain::enums::IncomeKind;
+
+    let h = harness();
+    let paycheck = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(300_000));
+    let pay_id = paycheck.id;
+    h.transactions.insert(paycheck);
+
+    let outcome = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: pay_id,
+                category_id: None,
+                comment: Some("Mid-month paycheck".to_owned()),
+                treatment: Treatment::BudgetedIncome,
+                settles_pending_id: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("budgeted income triage succeeds");
+    assert_eq!(outcome.transaction_id, pay_id);
+    assert!(outcome.obligation_id.is_none());
+
+    let saved = h.transactions.get(pay_id);
+    assert_eq!(saved.income_kind, Some(IncomeKind::Budgeted));
+    assert!(saved.category_id.is_none());
+    assert!(!saved.is_transfer);
+    assert!(!counts_in_month_expense_remaining(&saved, &[], &[]));
+
+    // Leaves the pending inbox immediately.
+    let inbox = h.triage.pending_inbox(h.user_id).await.expect("inbox ok");
+    assert!(inbox.is_empty());
+
+    // Two identical $3,000 paychecks reconcile against $6,000 expected income to $0 variance.
+    let expected = Money::from_minor(600_000);
+    let actual = Money::from_minor(300_000) + Money::from_minor(300_000);
+    let expenses = Money::from_minor(-450_000);
+    assert_eq!(
+        crate::net_leftover(actual, expected, expenses),
+        expenses,
+        "exact paychecks must never double-count as unexpected income"
+    );
+}
+
+#[tokio::test]
+async fn budgeted_income_rejects_non_positive_amounts() {
+    let h = harness();
+    let outflow = settled_uncategorized(h.user_id, h.month_id, Money::from_minor(-5_000));
+    let id = outflow.id;
+    h.transactions.insert(outflow);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: id,
+                category_id: None,
+                comment: None,
+                treatment: Treatment::BudgetedIncome,
+                settles_pending_id: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("outflow cannot be triaged as BudgetedIncome");
+    assert!(matches!(err, DomainError::Invariant(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Settling an open pending charge at triage (BUDGET-NO-DOUBLE-CHARGE-1)
+// ---------------------------------------------------------------------------
+
+/// An open charge (`Pending` or `Expected`) already sitting in the ledger.
+fn open_charge(
+    user_id: UserId,
+    month_id: MonthId,
+    amount: Money,
+    status: TransactionStatus,
+) -> Transaction {
+    let mut t = settled_uncategorized(user_id, month_id, amount);
+    t.id = TransactionId::generate();
+    t.status = status;
+    t.source = TransactionSource::Manual;
+    t.plaid_transaction_id = None;
+    t.category_id = Some(CategoryId::generate());
+    t.description = "Pasted pending".to_owned();
+    t
+}
+
+#[tokio::test]
+async fn triage_settling_a_pending_charge_deletes_it_in_the_same_unit_of_work() {
+    let h = harness();
+    let cat = CategoryId::generate();
+    let amount = Money::from_minor(-2_399);
+    let closed = settled_uncategorized(h.user_id, h.month_id, amount);
+    let pending = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Pending);
+    let (closed_id, pending_id) = (closed.id, pending.id);
+    h.transactions.insert(closed);
+    h.transactions.insert(pending);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(cat),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(pending_id),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("triage with settlement succeeds");
+
+    assert_eq!(h.transactions.get(closed_id).category_id, Some(cat));
+    let remaining = h
+        .transactions
+        .find_by_id(pending_id)
+        .await
+        .expect("lookup works");
+    assert!(
+        remaining.is_none(),
+        "the settled pending charge must be removed so the purchase counts exactly once"
+    );
+}
+
+#[tokio::test]
+async fn triage_settling_an_expected_placeholder_links_it_instead_of_deleting() {
+    let h = harness();
+    let amount = Money::from_minor(-150_000);
+    let closed = settled_uncategorized(h.user_id, h.month_id, amount);
+    let placeholder = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Expected);
+    let (closed_id, placeholder_id) = (closed.id, placeholder.id);
+    h.transactions.insert(closed);
+    h.transactions.insert(placeholder);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(placeholder_id),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("triage with placeholder link succeeds");
+
+    let linked = h.transactions.get(placeholder_id);
+    assert_eq!(linked.matched_transaction_id, Some(closed_id));
+    assert!(linked.is_matched_placeholder());
+}
+
+#[tokio::test]
+async fn transfer_treatment_also_settles_the_selected_pending_charge() {
+    let h = harness();
+    let amount = Money::from_minor(-50_000);
+    let closed = settled_uncategorized(h.user_id, h.month_id, amount);
+    let pending = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Pending);
+    let (closed_id, pending_id) = (closed.id, pending.id);
+    h.transactions.insert(closed);
+    h.transactions.insert(pending);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: None,
+                comment: None,
+                treatment: Treatment::Transfer,
+                settles_pending_id: Some(pending_id),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("transfer with settlement succeeds");
+
+    assert!(h.transactions.get(closed_id).is_transfer);
+    assert!(
+        h.transactions
+            .find_by_id(pending_id)
+            .await
+            .expect("lookup works")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_pending_row_cannot_settle_another_pending_charge() {
+    let h = harness();
+    let amount = Money::from_minor(-1_000);
+    let mut not_closed = settled_uncategorized(h.user_id, h.month_id, amount);
+    not_closed.status = TransactionStatus::Pending;
+    let target = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Pending);
+    let (row_id, target_id) = (not_closed.id, target.id);
+    h.transactions.insert(not_closed);
+    h.transactions.insert(target);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: row_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(target_id),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("a pending row must not settle another pending row");
+    assert!(matches!(err, DomainError::IllegalState(_)));
+    // Nothing was written: the row is still uncategorized and the target survives.
+    assert!(h.transactions.get(row_id).category_id.is_none());
+    let _still_there = h.transactions.get(target_id);
+}
+
+#[tokio::test]
+async fn a_fund_draw_pending_charge_is_never_deleted_by_settlement() {
+    let h = harness();
+    let amount = Money::from_minor(-80_000);
+    let closed = settled_uncategorized(h.user_id, h.month_id, amount);
+    let mut drawn = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Pending);
+    drawn.is_fund_draw = true;
+    let (closed_id, drawn_id) = (closed.id, drawn.id);
+    h.transactions.insert(closed);
+    h.transactions.insert(drawn);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(drawn_id),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("settling a fund-draw pending row must be rejected");
+    assert!(matches!(err, DomainError::IllegalState(_)));
+    assert!(h.transactions.get(closed_id).category_id.is_none());
+    let _still_there = h.transactions.get(drawn_id);
+}
+
+#[tokio::test]
+async fn another_users_pending_charge_cannot_be_settled() {
+    let h = harness();
+    let amount = Money::from_minor(-1_234);
+    let closed = settled_uncategorized(h.user_id, h.month_id, amount);
+    let foreign = open_charge(
+        UserId::generate(),
+        h.month_id,
+        amount,
+        TransactionStatus::Pending,
+    );
+    let (closed_id, foreign_id) = (closed.id, foreign.id);
+    h.transactions.insert(closed);
+    h.transactions.insert(foreign);
+
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(foreign_id),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("cross-user settlement must be rejected");
+    assert!(matches!(err, DomainError::Invariant(_)));
+    let _still_there = h.transactions.get(foreign_id);
+}
+
+#[tokio::test]
+async fn open_pending_charges_lists_pending_and_unmatched_expected_only() {
+    let h = harness();
+    let amount = Money::from_minor(-999);
+    let pending = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Pending);
+    let expected = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Expected);
+    let mut matched = open_charge(h.user_id, h.month_id, amount, TransactionStatus::Expected);
+    matched.matched_transaction_id = Some(TransactionId::generate());
+    let settled = settled_uncategorized(h.user_id, h.month_id, amount);
+    let (pending_id, expected_id) = (pending.id, expected.id);
+    for t in [pending, expected, matched, settled] {
+        h.transactions.insert(t);
+    }
+
+    let mut ids: Vec<TransactionId> = h
+        .triage
+        .open_pending_charges(h.user_id)
+        .await
+        .expect("listing works")
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    ids.sort_by_key(ToString::to_string);
+    let mut want = vec![pending_id, expected_id];
+    want.sort_by_key(ToString::to_string);
+    assert_eq!(ids, want);
+}
+
+// ---------------------------------------------------------------------------
+// Carryover corrections across months (BUDGET-ROLLOVER-INTEGRITY-1 /
+// BUDGET-NO-DOUBLE-CHARGE-1)
+// ---------------------------------------------------------------------------
+
+fn utc(y: i32, m: u32, d: u32, h: u32) -> chrono::DateTime<Utc> {
+    ymd(y, m, d)
+        .and_hms_opt(h, 0, 0)
+        .map_or_else(Utc::now, |ndt| ndt.and_utc())
+}
+
+/// March (already rolled into April) and April (the running month, with its
+/// rollover row posted at 2026-04-01 05:00 UTC). Returns (march, april).
+fn march_rolled_into_april(h: &Harness) -> (MonthId, MonthId) {
+    let march = month_row(h.user_id, h.budget_id, 2026, 3);
+    let april = month_row(h.user_id, h.budget_id, 2026, 4);
+    let (march_id, april_id) = (march.id, april.id);
+    h.months.add(march);
+    h.months.add(april);
+
+    let mut rollover = settled_uncategorized(h.user_id, april_id, Money::from_minor(-12_345));
+    rollover.is_rollover = true;
+    rollover.category_id = Some(h.bucket_id);
+    rollover.source = TransactionSource::Manual;
+    rollover.plaid_transaction_id = None;
+    rollover.date = ymd(2026, 4, 1);
+    rollover.created_at = utc(2026, 4, 1, 5);
+    h.transactions.insert(rollover);
+    (march_id, april_id)
+}
+
+fn corrections_in(h: &Harness, month_id: MonthId) -> Vec<Transaction> {
+    h.transactions
+        .store
+        .lock()
+        .unwrap()
+        .txns
+        .iter()
+        .filter(|t| t.month_id == month_id && t.is_carryover_correction)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn march_pending_settled_by_an_april_charge_is_counted_once() {
+    let h = harness();
+    let (march, april) = march_rolled_into_april(&h);
+    let now = utc(2026, 4, 10, 15);
+
+    // A March pending charge, created before March was rolled into April: April's
+    // rollover already subtracted it.
+    let mut pending = open_charge(
+        h.user_id,
+        march,
+        Money::from_minor(-2_930),
+        TransactionStatus::Pending,
+    );
+    pending.date = ymd(2026, 3, 20);
+    pending.created_at = utc(2026, 3, 20, 12);
+    // It settles in April with a tip.
+    let mut closed = settled_uncategorized(h.user_id, april, Money::from_minor(-3_450));
+    closed.created_at = utc(2026, 4, 9, 12);
+    let (pending_id, closed_id) = (pending.id, closed.id);
+    h.transactions.insert(pending);
+    h.transactions.insert(closed);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(pending_id),
+            },
+            now,
+        )
+        .await
+        .expect("cross-month settlement succeeds");
+
+    assert!(
+        h.transactions
+            .find_by_id(pending_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let corrections = corrections_in(&h, april);
+    assert_eq!(corrections.len(), 1, "exactly one correction row");
+    let c = &corrections[0];
+    // +29.30 cancels what April's rollover already charged for the March pending,
+    // so April carries -34.50 once (the real charge), not -63.80.
+    assert_eq!(c.amount, Money::from_minor(2_930));
+    assert_eq!(c.category_id, Some(h.bucket_id));
+    assert_eq!(c.status, TransactionStatus::Settled);
+    assert!(c.is_carryover() && !c.is_rollover);
+    assert_eq!(c.date, ymd(2026, 4, 10));
+}
+
+#[tokio::test]
+async fn late_import_dated_in_a_rolled_month_is_carried_forward() {
+    let h = harness();
+    let (march, april) = march_rolled_into_april(&h);
+
+    // Dated March 30, but imported April 5 — after March was rolled forward.
+    let mut late = settled_uncategorized(h.user_id, march, Money::from_minor(-5_000));
+    late.date = ymd(2026, 3, 30);
+    late.created_at = utc(2026, 4, 5, 12);
+    let late_id = late.id;
+    h.transactions.insert(late);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: late_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
+            },
+            utc(2026, 4, 10, 15),
+        )
+        .await
+        .expect("triage succeeds");
+
+    let corrections = corrections_in(&h, april);
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].amount, Money::from_minor(-5_000));
+}
+
+#[tokio::test]
+async fn late_settlement_inside_a_rolled_month_carries_only_the_difference() {
+    let h = harness();
+    let (march, april) = march_rolled_into_april(&h);
+
+    // Pending seen by the freeze; its settled charge (dated March) imported later.
+    let mut pending = open_charge(
+        h.user_id,
+        march,
+        Money::from_minor(-2_930),
+        TransactionStatus::Pending,
+    );
+    pending.date = ymd(2026, 3, 20);
+    pending.created_at = utc(2026, 3, 20, 12);
+    let mut closed = settled_uncategorized(h.user_id, march, Money::from_minor(-3_450));
+    closed.date = ymd(2026, 3, 23);
+    closed.created_at = utc(2026, 4, 5, 12);
+    let (pending_id, closed_id) = (pending.id, closed.id);
+    h.transactions.insert(pending);
+    h.transactions.insert(closed);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(pending_id),
+            },
+            utc(2026, 4, 10, 15),
+        )
+        .await
+        .expect("triage succeeds");
+
+    let corrections = corrections_in(&h, april);
+    assert_eq!(corrections.len(), 1);
+    // Only the $5.20 tip was never carried forward.
+    assert_eq!(corrections[0].amount, Money::from_minor(-520));
+}
+
+#[tokio::test]
+async fn a_row_the_freeze_counted_as_spending_then_marked_transfer_is_credited_back() {
+    let h = harness();
+    let (march, april) = march_rolled_into_april(&h);
+
+    // Imported before the freeze (counted as an expense), triaged later as a transfer.
+    let mut card_payment = settled_uncategorized(h.user_id, march, Money::from_minor(-8_000));
+    card_payment.date = ymd(2026, 3, 25);
+    card_payment.created_at = utc(2026, 3, 25, 12);
+    let id = card_payment.id;
+    h.transactions.insert(card_payment);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: id,
+                category_id: None,
+                comment: None,
+                treatment: Treatment::Transfer,
+                settles_pending_id: None,
+            },
+            utc(2026, 4, 10, 15),
+        )
+        .await
+        .expect("transfer triage succeeds");
+
+    let corrections = corrections_in(&h, april);
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].amount, Money::from_minor(8_000));
+}
+
+#[tokio::test]
+async fn settlement_within_the_running_month_posts_no_correction() {
+    let h = harness();
+    let (_march, april) = march_rolled_into_april(&h);
+
+    let pending = open_charge(
+        h.user_id,
+        april,
+        Money::from_minor(-1_899),
+        TransactionStatus::Pending,
+    );
+    let closed = settled_uncategorized(h.user_id, april, Money::from_minor(-1_899));
+    let (pending_id, closed_id) = (pending.id, closed.id);
+    h.transactions.insert(pending);
+    h.transactions.insert(closed);
+
+    h.triage
+        .triage(
+            TriageInput {
+                transaction_id: closed_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: Some(pending_id),
+            },
+            utc(2026, 4, 10, 15),
+        )
+        .await
+        .expect("triage succeeds");
+
+    assert!(corrections_in(&h, april).is_empty());
+}
+
+#[tokio::test]
+async fn a_rolled_month_change_needs_the_current_month_to_exist() {
+    let h = harness();
+    let (march, _april) = march_rolled_into_april(&h);
+    let mut late = settled_uncategorized(h.user_id, march, Money::from_minor(-5_000));
+    late.created_at = utc(2026, 4, 5, 12);
+    let late_id = late.id;
+    h.transactions.insert(late);
+
+    // "Now" is in May, which has not been opened yet.
+    let err = h
+        .triage
+        .triage(
+            TriageInput {
+                transaction_id: late_id,
+                category_id: Some(CategoryId::generate()),
+                comment: None,
+                treatment: Treatment::PayDirectly,
+                settles_pending_id: None,
+            },
+            utc(2026, 5, 3, 15),
+        )
+        .await
+        .expect_err("no current month to carry the correction");
+    assert!(matches!(err, DomainError::IllegalState(_)));
+    // Nothing was written: the row is still in the inbox.
+    assert!(h.transactions.get(late_id).category_id.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// The shared "what a rolled month already carried" rule (docs/PLAID_SYNC_DESIGN.md
+// §2.4), as the Plaid sync engine uses it through the CarryoverCorrector port.
+// ---------------------------------------------------------------------------
+
+fn carryover_for(h: &Harness) -> CarryoverService {
+    CarryoverService::new(
+        Arc::clone(&h.months) as Arc<dyn MonthRepository>,
+        Arc::clone(&h.transactions) as Arc<dyn TransactionRepository>,
+        Arc::new(BucketBudgetRepo {
+            bucket: rollover_bucket(h.budget_id),
+        }) as Arc<dyn BudgetRepository>,
+    )
+}
+
+/// A March charge imported on April 5, after March rolled into April.
+fn late_march_row(h: &Harness, march: MonthId, triaged: bool) -> Transaction {
+    let mut late = settled_uncategorized(h.user_id, march, Money::from_minor(-5_000));
+    late.date = ymd(2026, 3, 30);
+    late.created_at = utc(2026, 4, 5, 12);
+    if triaged {
+        late.category_id = Some(CategoryId::generate());
+    }
+    late
+}
+
+#[tokio::test]
+async fn a_triaged_row_imported_after_the_freeze_was_already_carried() {
+    let h = harness();
+    let (march, _april) = march_rolled_into_april(&h);
+    let row = late_march_row(&h, march, true);
+    // Triaging it posted a correction, so Plaid removing it must give that back.
+    let missed = carryover_for(&h)
+        .missed_net_change(&[RowChange::Deleted(&row)])
+        .await
+        .unwrap();
+    assert_eq!(missed, Money::from_minor(5_000));
+}
+
+#[tokio::test]
+async fn an_untriaged_row_imported_after_the_freeze_carries_nothing_yet() {
+    let h = harness();
+    let (march, _april) = march_rolled_into_april(&h);
+    let row = late_march_row(&h, march, false);
+    let missed = carryover_for(&h)
+        .missed_net_change(&[RowChange::Deleted(&row)])
+        .await
+        .unwrap();
+    assert_eq!(
+        missed,
+        Money::ZERO,
+        "triage has not carried it, so nothing to undo"
+    );
+
+    // A bank amount correction on it moves nothing either; triage will carry it.
+    let mut corrected = row.clone();
+    corrected.amount = Money::from_minor(-5_500);
+    let missed = carryover_for(&h)
+        .missed_net_change(&[RowChange::Rewritten {
+            before: &row,
+            after: &corrected,
+            after_buffer_financed: false,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(missed, Money::ZERO);
+}
+
+#[tokio::test]
+async fn a_bank_date_change_across_months_moves_the_carry_with_the_row() {
+    let h = harness();
+    let (march, april) = march_rolled_into_april(&h);
+    // Counted by the March freeze, then the bank re-dates it into running April.
+    let mut in_march = settled_uncategorized(h.user_id, march, Money::from_minor(-4_000));
+    in_march.date = ymd(2026, 3, 31);
+    in_march.created_at = utc(2026, 3, 31, 12);
+    in_march.category_id = Some(CategoryId::generate());
+    let mut in_april = in_march.clone();
+    in_april.month_id = april;
+    in_april.date = ymd(2026, 4, 1);
+
+    let service = carryover_for(&h);
+    let out_of_march = service
+        .missed_net_change(&[RowChange::Rewritten {
+            before: &in_march,
+            after: &in_april,
+            after_buffer_financed: false,
+        }])
+        .await
+        .unwrap();
+    // April counts it directly now, so March's carried -40.00 is given back.
+    assert_eq!(out_of_march, Money::from_minor(4_000));
+
+    // The reverse move (April back into rolled March) carries it again.
+    let into_march = service
+        .missed_net_change(&[RowChange::Rewritten {
+            before: &in_april,
+            after: &in_march,
+            after_buffer_financed: false,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(into_march, Money::from_minor(-4_000));
 }

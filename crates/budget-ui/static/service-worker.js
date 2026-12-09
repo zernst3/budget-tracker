@@ -11,7 +11,7 @@
  * network-first for the HTML shell (always fetch fresh, but use stale cache if offline).
  */
 
-const CACHE_NAME = 'budget-tracker-v1-shell';
+const CACHE_NAME = 'budget-tracker-v2-shell';
 const SHELL_ASSETS = [
   '/',
   '/favicon.ico',
@@ -99,46 +99,17 @@ self.addEventListener('fetch', (event) => {
     return event.respondWith(fetch(request));
   }
 
-  // HTML shell: network-first (fetch fresh, fall back to cache if offline).
-  if (url.pathname === '/' || url.pathname.endsWith('.html')) {
-    return event.respondWith(
-      fetch(request)
-        .then((response) => {
-          // Cache a successful response (even if stale later). Clone SYNCHRONOUSLY
-          // here — before `return response` lets the browser start consuming the
-          // body — then stash the copy once the cache opens. Cloning inside the
-          // async `.then` would race the body read ("Response body is already
-          // used").
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(request, copy));
-          }
-          return response;
-        })
-        .catch(() => {
-          // Network failed; try the cache.
-          return caches.match(request);
-        })
-    );
-  }
-
-  // Versioned static assets (JS, CSS, fonts, images): cache-first.
-  // The browser's default cache headers already mark these as immutable.
+  // Unversioned app assets (HTML, CSS, WASM, JS): network-first so rebuilds
+  // and deploys take effect on normal reload, falling back to cache offline.
   event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) {
-        return cached;
-      }
-      return fetch(request).then((response) => {
-        // Cache successful responses for future offline access. Clone
-        // SYNCHRONOUSLY before returning (see the HTML-shell handler above), or
-        // the body read races the clone ("Response body is already used").
+    fetch(request)
+      .then((response) => {
         if (response.ok) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((c) => c.put(request, copy));
         }
         return response;
-      });
-    })
+      })
+      .catch(() => caches.match(request))
   );
 });

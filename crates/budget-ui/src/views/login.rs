@@ -1,30 +1,79 @@
 //! The login view — the only unauthenticated affordance (`BUDGET-AUTH-GATE-1`:
 //! no public signup, the site exposes only a login).
 //!
-//! Two sign-in paths (`SPEC §9.1`):
-//! - **Password + mandatory TOTP** (the [`login`](crate::services::login) server
-//!   function). The fallback factor; fully wired here.
-//! - **Passkey / `WebAuthn`** (the day-to-day biometric path: Touch ID / Face ID /
-//!   a phone passkey). "Sign in with passkey" resolves the account by the typed
-//!   email, runs the browser ceremony
-//!   ([`authenticate_passkey_ceremony`](crate::components::webauthn::authenticate_passkey_ceremony)),
-//!   and establishes the session through the finish server function.
+//! Signing in is two steps ([`crate::services::signin`]):
 //!
-//! Both establish the same server-side session and navigate to the budget view.
-//! On failure each shows a single opaque error (anti-enumeration: the server
-//! returns the same 401 for every credential failure / unknown account, so the UI
-//! cannot say which factor was wrong or whether the account exists). Styled via
-//! the `.auth-*` classes in `app.css` (centered card on a slate backdrop); the
-//! TOTP-enrollment QR flow lives on the authenticated `/account` screen
-//! ([`crate::views::AccountView`]).
+//! 1. **Who you are.** A passkey (Face ID / Touch ID / a phone passkey, the
+//!    everyday path) or the password. The passkey resolves the account by the
+//!    typed email and runs the browser ceremony
+//!    ([`authenticate_passkey_ceremony`]).
+//! 2. **The code.** Pick one of your addresses (shown partly masked), then
+//!    enter the 6-digit code emailed there. Success signs in for 24 hours.
+//!
+//! Every rejection is a single opaque message (the server returns the same 401
+//! for every failure). Built for a phone first: 16px inputs (no iOS zoom),
+//! 44px tap targets, the numeric keypad and one-time-code autofill for the
+//! code. Styled via the `.auth-*` classes in `app.css`.
 
 use dioxus::prelude::*;
 
 use crate::Route;
 use crate::components::webauthn::authenticate_passkey_ceremony;
 use crate::services::{
-    LoginRequest, finish_passkey_authentication, login, start_passkey_authentication,
+    CodeEmail, SecondStep, finish_passkey_authentication, finish_signin, local_login,
+    local_login_available, send_login_code, start_passkey_authentication, start_password_signin,
 };
+
+/// Wrong codes allowed before the server makes you start over (mirrors
+/// `budget_domain::login_code::MAX_ATTEMPTS`, which the client cannot import).
+const MAX_CODE_TRIES: u32 = 5;
+
+/// Which step the screen shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// Passkey or password.
+    Identify,
+    /// Pick the address the code goes to (masked addresses, in order).
+    Choose(Vec<String>),
+    /// Enter the code.
+    Code {
+        /// What happened to the email.
+        email: CodeEmail,
+        /// All masked addresses (to offer another one).
+        destinations: Vec<String>,
+        /// The position the code went to, if one was sent.
+        sent_to: Option<usize>,
+    },
+}
+
+impl Step {
+    /// The step a server answer leads to.
+    fn from_answer(second: SecondStep) -> Self {
+        match second.email {
+            None => Self::Choose(second.destinations),
+            Some(email) => Self::Code {
+                email,
+                destinations: second.destinations,
+                sent_to: second.sent_to,
+            },
+        }
+    }
+}
+
+/// The line above the code field, from what happened to the email.
+fn code_prompt(email: CodeEmail, address: &str) -> String {
+    match email {
+        CodeEmail::Sent => {
+            format!("We emailed a 6-digit code to {address}. It works once, for 10 minutes.")
+        }
+        CodeEmail::CoolingDown { .. } => {
+            "A code was emailed less than a minute ago. Use that one, or wait a moment to send another."
+                .to_owned()
+        }
+        CodeEmail::Failed => format!("The email to {address} could not be sent. Try again."),
+        CodeEmail::Off => "Sign-in codes are not set up on this server.".to_owned(),
+    }
+}
 
 /// Login page.
 ///
@@ -33,76 +82,142 @@ use crate::services::{
 #[component]
 #[must_use]
 pub fn Login() -> Element {
-    // Raw form text held in signals (RUST-DIOXUS-3). The domain validates the
-    // email shape server-side; the UI does not re-implement validation
+    // Raw form text held in signals (RUST-DIOXUS-3). Validation is server-side
     // (RUST-DIOXUS-13).
     let mut email = use_signal(String::new);
     let mut password = use_signal(String::new);
-    let mut totp_code = use_signal(String::new);
-    // None = no attempt yet; Some(true) = in flight; the error string is shown
-    // verbatim from the server's opaque rejection.
+    let mut code = use_signal(String::new);
+    let mut step = use_signal(|| Step::Identify);
+    let mut wrong_tries = use_signal(|| 0_u32);
+    let mut notice = use_signal(|| Option::<String>::None);
     let mut error = use_signal(|| Option::<String>::None);
     let mut submitting = use_signal(|| false);
 
     let nav = use_navigator();
 
-    let on_submit = move |evt: FormEvent| {
-        evt.prevent_default();
-        // Fire-and-await the login server call (RUST-DIOXUS-6: this is a
-        // mutation, driven by spawn, not use_resource which is for displayed
-        // data).
+    // Step one passed: choose an address (or, with one address, the code).
+    let mut go_to_code = move |second: SecondStep| {
+        code.set(String::new());
+        password.set(String::new());
+        wrong_tries.set(0);
+        notice.set(None);
+        step.set(Step::from_answer(second));
+    };
+
+    // Email a code to the address at `position` (also "Send a new code").
+    let send_to = move |position: usize| {
         spawn(async move {
             submitting.set(true);
             error.set(None);
-            let request = LoginRequest {
-                email: email.read().clone(),
-                password: password.read().clone(),
-                totp_code: totp_code.read().clone(),
-            };
-            match login(request).await {
+            let position_u32 = u32::try_from(position).unwrap_or(u32::MAX);
+            if let Ok(second) = send_login_code(position_u32).await {
+                notice.set(match second.email {
+                    Some(CodeEmail::CoolingDown { retry_after_secs }) => Some(format!(
+                        "Please wait {retry_after_secs} seconds before sending another."
+                    )),
+                    _ => None,
+                });
+                code.set(String::new());
+                step.set(Step::from_answer(second));
+            } else {
+                step.set(Step::Identify);
+                error.set(Some("That sign-in expired. Please start again.".to_owned()));
+            }
+            submitting.set(false);
+        });
+    };
+
+    // Local passwordless sign-in (`LOCAL_LOGIN=1`, local runs only).
+    let local_mode = use_resource(|| async { local_login_available().await });
+    let is_local_mode = matches!(&*local_mode.read(), Some(Ok(true)));
+    let on_local = move |_| {
+        spawn(async move {
+            submitting.set(true);
+            error.set(None);
+            match local_login().await {
                 Ok(()) => {
-                    // Session established; go to the gated budget view.
                     nav.push(Route::LedgerView {});
                 }
-                Err(_) => {
-                    // Opaque: the server does not reveal which factor failed.
-                    error.set(Some("Invalid email, password, or code.".to_owned()));
+                Err(_) => error.set(Some("Local sign-in is not available.".to_owned())),
+            }
+            submitting.set(false);
+        });
+    };
+
+    // Step one by passkey (RUST-DIOXUS-6: a mutation, driven by spawn).
+    let on_passkey = move |_| {
+        spawn(async move {
+            submitting.set(true);
+            error.set(None);
+            let typed_email = email.read().trim().to_owned();
+            let result = async {
+                if typed_email.is_empty() {
+                    return Err("Enter your email first.".to_owned());
+                }
+                let options = start_passkey_authentication(typed_email)
+                    .await
+                    .map_err(|_| "No passkey is available for that email.".to_owned())?;
+                let assertion = authenticate_passkey_ceremony(options).await?;
+                finish_passkey_authentication(assertion)
+                    .await
+                    .map_err(|_| "Passkey sign-in failed.".to_owned())
+            }
+            .await;
+            match result {
+                Ok(second) => go_to_code(second),
+                Err(message) => error.set(Some(message)),
+            }
+            submitting.set(false);
+        });
+    };
+
+    // Step one by password.
+    let on_password = move |evt: FormEvent| {
+        evt.prevent_default();
+        spawn(async move {
+            submitting.set(true);
+            error.set(None);
+            let (e, p) = (email.read().clone(), password.read().clone());
+            match start_password_signin(e, p).await {
+                Ok(second) => go_to_code(second),
+                Err(_) => error.set(Some("Wrong email or password.".to_owned())),
+            }
+            submitting.set(false);
+        });
+    };
+
+    // Step two.
+    let on_code = move |evt: FormEvent| {
+        evt.prevent_default();
+        spawn(async move {
+            submitting.set(true);
+            error.set(None);
+            let typed = code.read().clone();
+            if let Ok(()) = finish_signin(typed).await {
+                nav.push(Route::LedgerView {});
+            } else {
+                let tries = wrong_tries() + 1;
+                wrong_tries.set(tries);
+                code.set(String::new());
+                if tries >= MAX_CODE_TRIES {
+                    step.set(Step::Identify);
+                    error.set(Some("Too many wrong codes. Sign in again.".to_owned()));
+                } else {
+                    error.set(Some(
+                        "That code didn't work. It may have expired; you can send a new one."
+                            .to_owned(),
+                    ));
                 }
             }
             submitting.set(false);
         });
     };
 
-    // The passkey (biometric) sign-in path. Uses the typed email to resolve which
-    // credentials to challenge (non-discoverable WebAuthn), runs the browser
-    // ceremony, then finishes server-side to establish the session.
-    let on_passkey = move |_| {
-        spawn(async move {
-            submitting.set(true);
-            error.set(None);
-            let typed_email = email.read().clone();
-            let result = async {
-                // 1. Server issues the challenge for this account's credentials.
-                let options = start_passkey_authentication(typed_email)
-                    .await
-                    .map_err(|_| "No passkey is available for that email.".to_owned())?;
-                // 2. The browser runs the OS biometric ceremony.
-                let assertion = authenticate_passkey_ceremony(options).await?;
-                // 3. The server verifies the assertion and writes the session.
-                finish_passkey_authentication(assertion)
-                    .await
-                    .map_err(|_| "Passkey sign-in failed.".to_owned())?;
-                Ok::<(), String>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    nav.push(Route::LedgerView {});
-                }
-                Err(message) => error.set(Some(message)),
-            }
-            submitting.set(false);
-        });
+    let on_start_over = move |_| {
+        error.set(None);
+        notice.set(None);
+        code.set(String::new());
+        step.set(Step::Identify);
     };
 
     rsx! {
@@ -112,13 +227,112 @@ pub fn Login() -> Element {
                     span { class: "auth-card__logo", "$" }
                     h1 { class: "auth-card__title", "Budget Tracker" }
                 }
-                p { class: "auth-card__subtitle", "Sign in to continue." }
-
-                // method="post" is defense-in-depth: if the client bundle has not
-                // hydrated yet, a native submit must POST credentials in the body,
-                // never fall back to a GET that puts email/password/TOTP in the URL
-                // query string (where they leak into logs, history, and referers).
-                form { class: "auth-form", method: "post", onsubmit: on_submit,
+                if is_local_mode {
+                    p { class: "auth-card__subtitle",
+                        "Local mode: this server only accepts connections from this computer, so no password is needed." }
+                    button {
+                        class: "auth-btn auth-btn--primary",
+                        r#type: "button",
+                        disabled: submitting(),
+                        onclick: on_local,
+                        if submitting() { "Signing in…" } else { "Sign in" }
+                    }
+                } else if let Step::Choose(destinations) = step() {
+                    p { class: "auth-card__subtitle", "Where should we send your sign-in code?" }
+                    div { class: "auth-form",
+                        for (position, address) in destinations.iter().enumerate() {
+                            button {
+                                key: "{position}",
+                                class: "auth-btn auth-btn--secondary",
+                                r#type: "button",
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    let send = send_to;
+                                    send(position);
+                                },
+                                "Email {address}"
+                            }
+                        }
+                    }
+                    div { class: "auth-actions",
+                        button {
+                            class: "auth-link",
+                            r#type: "button",
+                            disabled: submitting(),
+                            onclick: on_start_over,
+                            "Start over"
+                        }
+                    }
+                } else if let Step::Code { email: email_status, destinations, sent_to } = step() {
+                    p { class: "auth-card__subtitle",
+                        {code_prompt(email_status, sent_to.and_then(|i| destinations.get(i)).map_or("your address", String::as_str))}
+                    }
+                    // method="post": an unhydrated native submit must never GET
+                    // the code into the URL.
+                    form { class: "auth-form", method: "post", onsubmit: on_code,
+                        div { class: "auth-field",
+                            label { class: "auth-field__label", r#for: "login-code", "Code" }
+                            input {
+                                id: "login-code",
+                                class: "auth-field__input auth-field__input--code",
+                                r#type: "text",
+                                name: "code",
+                                inputmode: "numeric",
+                                autocomplete: "one-time-code",
+                                pattern: "[0-9 ]*",
+                                maxlength: "7",
+                                autofocus: true,
+                                value: "{code}",
+                                oninput: move |e| code.set(e.value()),
+                            }
+                        }
+                        button {
+                            class: "auth-btn auth-btn--primary",
+                            r#type: "submit",
+                            disabled: submitting(),
+                            if submitting() { "Checking…" } else { "Sign in" }
+                        }
+                    }
+                    p { class: "auth-note", "You'll stay signed in for 24 hours." }
+                    div { class: "auth-actions",
+                        if let Some(position) = sent_to {
+                            button {
+                                class: "auth-link",
+                                r#type: "button",
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    let send = send_to;
+                                    send(position);
+                                },
+                                "Send a new code"
+                            }
+                        }
+                        if destinations.len() > 1 {
+                            button {
+                                class: "auth-link",
+                                r#type: "button",
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    error.set(None);
+                                    notice.set(None);
+                                    step.set(Step::Choose(destinations.clone()));
+                                },
+                                "Use another address"
+                            }
+                        }
+                        button {
+                            class: "auth-link",
+                            r#type: "button",
+                            disabled: submitting(),
+                            onclick: on_start_over,
+                            "Start over"
+                        }
+                    }
+                    if let Some(message) = notice() {
+                        p { class: "auth-notice", role: "status", "{message}" }
+                    }
+                } else {
+                    p { class: "auth-card__subtitle", "Sign in to continue." }
                     div { class: "auth-field",
                         label { class: "auth-field__label", r#for: "login-email", "Email" }
                         input {
@@ -126,53 +340,44 @@ pub fn Login() -> Element {
                             class: "auth-field__input",
                             r#type: "email",
                             name: "email",
-                            autocomplete: "username",
+                            autocomplete: "username webauthn",
+                            autocapitalize: "none",
                             value: "{email}",
                             oninput: move |e| email.set(e.value()),
                         }
                     }
-                    div { class: "auth-field",
-                        label { class: "auth-field__label", r#for: "login-password", "Password" }
-                        input {
-                            id: "login-password",
-                            class: "auth-field__input",
-                            r#type: "password",
-                            name: "password",
-                            autocomplete: "current-password",
-                            value: "{password}",
-                            oninput: move |e| password.set(e.value()),
-                        }
-                    }
-                    div { class: "auth-field",
-                        label { class: "auth-field__label", r#for: "login-totp", "Authenticator code" }
-                        input {
-                            id: "login-totp",
-                            class: "auth-field__input",
-                            r#type: "text",
-                            name: "totp",
-                            inputmode: "numeric",
-                            autocomplete: "one-time-code",
-                            value: "{totp_code}",
-                            oninput: move |e| totp_code.set(e.value()),
-                        }
-                    }
                     button {
-                        class: "auth-btn auth-btn--primary",
-                        r#type: "submit",
+                        class: "auth-btn auth-btn--primary auth-btn--spaced",
+                        r#type: "button",
                         disabled: submitting(),
-                        if submitting() { "Signing in…" } else { "Sign in" }
+                        onclick: on_passkey,
+                        if submitting() { "Waiting for your passkey…" } else { "Sign in with passkey" }
                     }
-                }
 
-                // Passkey (biometric) sign-in. Uses the email typed above to
-                // resolve the account; the OS handles the fingerprint / face prompt.
-                div { class: "auth-divider", "or" }
-                button {
-                    class: "auth-btn auth-btn--secondary",
-                    r#type: "button",
-                    disabled: submitting(),
-                    onclick: on_passkey,
-                    "Sign in with passkey"
+                    div { class: "auth-divider", "or use your password" }
+
+                    // method="post": an unhydrated native submit must never GET
+                    // the password into the URL.
+                    form { class: "auth-form", method: "post", onsubmit: on_password,
+                        div { class: "auth-field",
+                            label { class: "auth-field__label", r#for: "login-password", "Password" }
+                            input {
+                                id: "login-password",
+                                class: "auth-field__input",
+                                r#type: "password",
+                                name: "password",
+                                autocomplete: "current-password",
+                                value: "{password}",
+                                oninput: move |e| password.set(e.value()),
+                            }
+                        }
+                        button {
+                            class: "auth-btn auth-btn--secondary",
+                            r#type: "submit",
+                            disabled: submitting(),
+                            "Continue"
+                        }
+                    }
                 }
 
                 if let Some(message) = error() {

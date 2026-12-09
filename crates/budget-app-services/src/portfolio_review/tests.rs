@@ -100,6 +100,8 @@ impl MarketDataProvider for FakeMarket {
                 source: "test".to_owned(),
             },
             as_of: Utc::now(),
+            daily_change: None,
+            daily_change_pct: None,
         }))
     }
 }
@@ -115,7 +117,7 @@ impl InvestmentAdvisor for PanicAdvisor {
     ) -> Result<AdvisorOutput, AdvisorError> {
         panic!("advisor must NOT be called for an empty portfolio");
     }
-    fn model_id(&self) -> &str {
+    fn model_id(&self) -> &'static str {
         "panic-advisor"
     }
 }
@@ -132,7 +134,7 @@ impl InvestmentAdvisor for ScriptedAdvisor {
     ) -> Result<AdvisorOutput, AdvisorError> {
         self.result.clone()
     }
-    fn model_id(&self) -> &str {
+    fn model_id(&self) -> &'static str {
         "scripted-advisor"
     }
 }

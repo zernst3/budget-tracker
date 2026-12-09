@@ -51,12 +51,14 @@ use dioxus::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::Route;
-use crate::components::NavBar;
+use crate::components::{KeyColumnsToggle, NavBar, use_key_columns};
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
-    MonthLedgerDto, ensure_month, get_envelope_summary, get_month_ledger, logout,
+    MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
+    get_envelope_summary, get_month_ledger, logout, set_transaction_transfer, undo_split_or_hold,
     update_transaction_inline,
 };
+use crate::views::BudgetAssistantPanel;
 
 // ---------------------------------------------------------------------------
 // Row types for the chorale tables
@@ -69,7 +71,8 @@ use crate::services::{
 /// recomputed here. `date_iso` (`YYYY-MM-DD`) drives the date cell.
 #[derive(Clone, PartialEq)]
 struct DayRow {
-    date: chrono::NaiveDate,
+    /// Display label in the Date column (`"Pending"` or ISO `"YYYY-MM-DD"`).
+    date_label: String,
     /// The day's transactions, carried so the detail renderer can build the
     /// child table without an extra fetch (the ledger fetch already returned
     /// them).
@@ -83,6 +86,8 @@ struct DayRow {
 /// `category` + `comment` are the two editable fields. `txn_id` is the stable
 /// server id used by the inline-edit server function; it is NOT a chorale column
 /// (read-only display columns + the two editors are the only visible cells).
+// The bool flags are independent facts, not a state machine, so separate fields are clearest.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, PartialEq)]
 struct TxnRow {
     /// Server transaction id (the inline-edit target). Not displayed.
@@ -97,9 +102,15 @@ struct TxnRow {
     amount_f64: f64,
     /// `true` for an internal account movement (credit-card payment,
     /// checking-to-savings transfer) — `BUDGET-TRANSFER-EXCLUDE-1`.
-    /// Drives the "Transfer" badge column; the row is already excluded from
-    /// the day-total server-side.
     is_transfer: bool,
+    /// Held money (§2.11): never income or an expense.
+    is_held: bool,
+    /// A split payment's bank row or one of its parts (§2.11).
+    is_split: bool,
+    /// Adds to the day total (server-computed); the group Σ sums only these.
+    counts_in_day_total: bool,
+    /// Lowercase settlement status (`"settled"` / `"expected"` / `"pending"`).
+    status: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -158,9 +169,8 @@ pub(crate) fn fmt_currency(m: budget_domain::Money) -> String {
 fn day_columns() -> Vec<ColumnDef<DayRow>> {
     vec![
         ColumnDef::new(ColumnId("date"), "Date", |d: &DayRow| {
-            CellValue::Date(d.date)
+            CellValue::Text(d.date_label.clone())
         })
-        .render_kind(RenderKind::Date)
         .sortable()
         .initial_width(160.0),
         ColumnDef::new(ColumnId("total"), "Day total", |d: &DayRow| {
@@ -202,8 +212,16 @@ fn txn_columns(category_options: Vec<String>) -> Vec<ColumnDef<TxnRow>> {
         // custom cell renderer. For now, the text label + `txn-row--transfer` row
         // class (applied via DayDetail wrapper) conveys the distinction.
         ColumnDef::new(ColumnId("type"), "Type", |t: &TxnRow| {
-            if t.is_transfer {
+            if t.is_held {
+                CellValue::Text("Held".to_owned())
+            } else if t.is_split && t.is_transfer {
+                CellValue::Text("Split".to_owned())
+            } else if t.is_split {
+                CellValue::Text("Split part".to_owned())
+            } else if t.is_transfer {
                 CellValue::Text("Transfer".to_owned())
+            } else if t.status == "expected" || t.status == "pending" {
+                CellValue::Text("Pending".to_owned())
             } else {
                 CellValue::Text(String::new())
             }
@@ -225,22 +243,93 @@ fn txn_columns(category_options: Vec<String>) -> Vec<ColumnDef<TxnRow>> {
         })
         .editor(EditorKind::Text)
         .initial_width(220.0),
-        // READ-ONLY + AGGREGATED: amount. No .editor() => read-only; the
-        // Sum aggregator produces the per-category daily subtotal in each group
-        // header (cheat-sheet §2).
+        // READ-ONLY + AGGREGATED: amount. No .editor() => read-only. The group
+        // header's Σ adds only the rows that count toward the day total (see
+        // `counted_sum`), so the groups add up to the day total.
         ColumnDef::new(ColumnId("amount"), "Amount", |t: &TxnRow| {
             CellValue::Float(t.amount_f64)
         })
         .alignment(Alignment::Right)
         .render_kind(RenderKind::Currency(CurrencyCode::USD))
-        .aggregator(AggregatorKind::Sum)
+        .aggregator(AggregatorKind::Custom(std::sync::Arc::new(counted_sum)))
         .initial_width(140.0),
     ]
+}
+
+/// The group header's Σ: the sum of the rows that add to the day total. A plain
+/// Sum also added excluded rows; a split day showed $3,987.42 (payment, parts,
+/// held deposit and its return) while its day total was $0.00. The f64 sum is a
+/// display value only (`BUDGET-MONEY-1`): the money math is server-side.
+///
+/// Rust's f64 sum of no values is -0.0, which rendered as "$-0.00" on a group
+/// of only transfers; adding 0.0 turns -0.0 into 0.0 and changes nothing else.
+fn counted_sum(rows: &[&TxnRow]) -> CellValue {
+    let total: f64 = rows
+        .iter()
+        .filter(|r| r.counts_in_day_total)
+        .map(|r| r.amount_f64)
+        .sum();
+    CellValue::Float(total + 0.0)
 }
 
 // ---------------------------------------------------------------------------
 // Navigation helpers
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Key columns (phone width): the day grid keeps Description, Category, Amount
+// ---------------------------------------------------------------------------
+
+/// Transaction columns that collapse at phone width while "Key columns" is on.
+/// The day is already the parent row's label, Type is a hint, and Comment is
+/// still editable with the setting off.
+const LEDGER_OPTIONAL_COLUMNS: [&str; 3] = ["date", "type", "comment"];
+
+/// Phone-width widths (px) for the columns that stay, sized so the three fit a
+/// 375 px iPhone inside the day row's frame.
+const LEDGER_KEY_COLUMN_WIDTHS: [(&str, f64); 3] = [
+    ("description", 136.0),
+    ("category", 118.0),
+    ("amount", 88.0),
+];
+
+/// The transaction table's state with the key-columns setting applied
+/// (`active`) or lifted. `None` when nothing would change, so the caller skips
+/// a redundant signal write (and re-render) on every desktop mount.
+fn apply_ledger_key_columns(
+    state: &TableState<TxnRow>,
+    active: bool,
+) -> Option<TableState<TxnRow>> {
+    let already = LEDGER_OPTIONAL_COLUMNS
+        .iter()
+        .all(|id| state.is_column_visible(ColumnId(id)) != active)
+        && LEDGER_KEY_COLUMN_WIDTHS.iter().all(|(id, w)| {
+            let set = state.column_widths.get(&ColumnId(id)).copied();
+            if active {
+                set == Some(*w)
+            } else {
+                set.is_none()
+            }
+        });
+    if already {
+        return None;
+    }
+    let mut next = state.clone();
+    for id in LEDGER_OPTIONAL_COLUMNS {
+        next = chorale_core::set_column_visibility(&next, ColumnId(id), !active);
+    }
+    for (id, width) in LEDGER_KEY_COLUMN_WIDTHS {
+        next = if active {
+            match chorale_core::set_column_width(&next, ColumnId(id), width) {
+                Ok(s) => s,
+                Err(_) => next,
+            }
+        } else {
+            chorale_core::reset_column_width(&next, ColumnId(id))
+        };
+    }
+    Some(next)
+}
 
 fn prev_month(year: i32, month: i32) -> (i32, i32) {
     if month == 1 {
@@ -307,10 +396,15 @@ fn build_day_rows(dto: &MonthLedgerDto) -> Vec<(RowId, DayRow)> {
     dto.days
         .iter()
         .map(|d: &DayLedgerDto| {
+            let date_label = if d.date == "Pending" && !d.transactions.is_empty() {
+                format!("Pending ({})", d.transactions.len())
+            } else {
+                d.date.clone()
+            };
             (
                 RowId::new(),
                 DayRow {
-                    date: parse_iso_date(&d.date),
+                    date_label,
                     transactions: d.transactions.clone(),
                     total_expense_f64: money_to_cell_f64(d.total_expense),
                 },
@@ -340,6 +434,10 @@ fn build_txn_rows(
                 comment: t.comment.clone().unwrap_or_default(),
                 amount_f64: money_to_cell_f64(t.amount),
                 is_transfer: t.is_transfer,
+                is_held: t.held_label.is_some(),
+                is_split: t.is_split,
+                counts_in_day_total: t.counts_in_day_total,
+                status: t.status.clone(),
             },
         ));
     }
@@ -385,6 +483,7 @@ pub fn LedgerView() -> Element {
     let mut nav_year = use_signal(|| init_year);
     let mut nav_month = use_signal(|| init_month);
     let mut summary_open = use_signal(|| true);
+    let mut refresh = use_signal(|| 0_u32);
 
     // Lazy-init the month (idempotent). Re-runs when (year, month) changes so an
     // un-initialised month also triggers a set-up attempt.
@@ -395,13 +494,18 @@ pub fn LedgerView() -> Element {
 
     // Reactive fetches: envelope summary + daily ledger for the selected month.
     let summary = use_resource(move || {
-        let (y, m) = (nav_year(), nav_month());
+        let (y, m, _) = (nav_year(), nav_month(), refresh());
         async move { get_envelope_summary(y, m).await }
     });
     let ledger = use_resource(move || {
-        let (y, m) = (nav_year(), nav_month());
+        let (y, m, _) = (nav_year(), nav_month(), refresh());
         async move { get_month_ledger(y, m).await }
     });
+    // Ledger data source (m0015): manual deletes are a CSV / Local-mode workaround,
+    // hidden while Ledger Plaid mode is ON (PROC-HIDE-DEAD-END-1). Until the modes
+    // load, assume CSV mode (the server still enforces the rule).
+    let modes = use_resource(move || async move { get_data_source_modes().await });
+    let allow_delete = !matches!(&*modes.read(), Some(Ok(m)) if m.ledger_plaid);
 
     let page_nav = use_navigator();
     let on_signout = move |()| {
@@ -415,37 +519,40 @@ pub fn LedgerView() -> Element {
     let (py, pm) = prev_month(year, month);
     let (ny, nm) = next_month(year, month);
     let label = month_label(year, month);
+    let summary_totals = match &*summary.read() {
+        Some(Ok(dto)) if dto.month_exists => Some(dto.clone()),
+        _ => None,
+    };
 
     rsx! {
         div { class: "app-shell",
-            // Shared nav bar (RUST-DIOXUS-14 — NavBar is the canonical primitive)
             NavBar { on_signout }
 
             main { class: "page-content",
                 h1 { class: "page-title", "Ledger" }
 
-                // -- Month navigation --
-                div { class: "month-nav",
-                    button {
-                        class: "month-nav__btn",
-                        onclick: move |_| { nav_year.set(py); nav_month.set(pm); },
-                        "< Prev"
-                    }
-                    span { class: "month-nav__label", "{label}" }
-                    button {
-                        class: "month-nav__btn",
-                        onclick: move |_| { nav_year.set(ny); nav_month.set(nm); },
-                        "Next >"
-                    }
+                MonthNavBar {
+                    label,
+                    on_prev: move |()| { nav_year.set(py); nav_month.set(pm); },
+                    on_next: move |()| { nav_year.set(ny); nav_month.set(nm); },
                 }
 
-                // -- ensure_month error (silent on success) --
+                if let Some(totals_dto) = summary_totals {
+                    LedgerTotalsBar { dto: totals_dto }
+                }
+
+                BudgetAssistantPanel {
+                    on_applied: move |()| {
+                        let next = refresh().wrapping_add(1);
+                        refresh.set(next);
+                    },
+                }
+
                 if let Some(Err(e)) = &*ensure.read() {
                     p { class: "text-error", role: "alert",
                         "Warning: could not initialise month ({e})" }
                 }
 
-                // -- Envelope summary header (collapsible) --
                 {
                     match &*summary.read() {
                         None => rsx! { p { class: "loading-text", "Loading summary…" } },
@@ -461,7 +568,6 @@ pub fn LedgerView() -> Element {
                     }
                 }
 
-                // -- Daily ledger --
                 {
                     match &*ledger.read() {
                         None => rsx! { p { class: "loading-text", "Loading ledger…" } },
@@ -469,9 +575,96 @@ pub fn LedgerView() -> Element {
                             p { class: "text-error", role: "alert", "Error loading ledger: {e}" }
                             Link { to: Route::Login {}, "Return to login" }
                         },
-                        Some(Ok(dto)) => rsx! {
-                            LedgerTable { dto: dto.clone(), summary: summary.read().clone() }
-                        },
+                        Some(Ok(dto)) => {
+                            // Keyed on a deterministic fingerprint of `dto` so `use_table`
+                            // remounts when fresh server data actually arrives (not before
+                            // the async refetch completes) and stays SSR/WASM hydration-safe.
+                            let table_key = ledger_table_key(dto);
+                            rsx! {
+                                LedgerTable {
+                                    key: "{table_key}-{allow_delete}",
+                                    dto: dto.clone(),
+                                    summary: summary.read().clone(),
+                                    allow_delete,
+                                    on_mutated: move |()| refresh.set(refresh().wrapping_add(1)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MonthNavBar(label: String, on_prev: EventHandler<()>, on_next: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "month-nav",
+            button {
+                class: "month-nav__btn",
+                onclick: move |_| on_prev.call(()),
+                "< Prev"
+            }
+            span { class: "month-nav__label", "{label}" }
+            button {
+                class: "month-nav__btn",
+                onclick: move |_| on_next.call(()),
+                "Next >"
+            }
+        }
+    }
+}
+
+/// Top two-row totals card contrasting closed-only actual spend against total
+/// committed spend (closed + assumed fixed bills + pending orders).
+#[component]
+fn LedgerTotalsBar(dto: EnvelopeSummaryDto) -> Element {
+    let actual_spent_cls = if dto.actual_spent.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    let actual_rem_cls = if dto.actual_remaining.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    let committed_spent_cls = if dto.month_expenses.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    let committed_rem_cls = if dto.income_minus_expenses.is_negative() {
+        "month-nav__total-val amount--negative"
+    } else {
+        "month-nav__total-val amount--positive"
+    };
+    rsx! {
+        section { class: "ledger-totals-bar", aria_label: "Monthly spending totals",
+            div { class: "ledger-totals-row",
+                span { class: "ledger-totals-row__heading", "Actual (Closed Only)" }
+                div { class: "ledger-totals-row__metrics",
+                    span { class: "month-nav__total",
+                        span { class: "envelope-rolling-label", "Spent:" }
+                        span { class: "{actual_spent_cls}", "{fmt_currency(dto.actual_spent)}" }
+                    }
+                    span { class: "month-nav__total",
+                        span { class: "envelope-rolling-label", "Remaining:" }
+                        span { class: "{actual_rem_cls}", "{fmt_currency(dto.actual_remaining)}" }
+                    }
+                }
+            }
+            div { class: "ledger-totals-row ledger-totals-row--committed",
+                span { class: "ledger-totals-row__heading", "Committed (Spent + Assumed + Pending)" }
+                div { class: "ledger-totals-row__metrics",
+                    span { class: "month-nav__total",
+                        span { class: "envelope-rolling-label", "Committed:" }
+                        span { class: "{committed_spent_cls}", "{fmt_currency(dto.month_expenses)}" }
+                    }
+                    span { class: "month-nav__total month-nav__total--highlight",
+                        span { class: "envelope-rolling-label", "Total Remainder:" }
+                        span { class: "{committed_rem_cls}", "{fmt_currency(dto.income_minus_expenses)}" }
                     }
                 }
             }
@@ -499,16 +692,24 @@ fn EnvelopeSummary(
     } else {
         "envelope-rolling-value"
     };
+    let cat_count = dto.categories.len();
+    let mut unused_open = use_signal(|| false);
+    let (active_cats, unused_cats) = partition_envelope_categories(&dto.categories);
+    let unused_count = unused_cats.len();
     rsx! {
         div { class: "envelope-header",
-            // -- Collapse toggle bar + rolling Other --
+            // -- Collapse toggle bar (collapses category rows only; header + totals stay visible) --
             div {
                 class: "envelope-toggle",
                 onclick: move |_| on_toggle.call(()),
                 div { class: "envelope-toggle__left",
                     span { class: "envelope-toggle__title", "Envelope summary" }
                     span { class: "envelope-toggle__hint",
-                        if is_open { "(click to collapse)" } else { "(click to expand)" }
+                        if is_open {
+                            "(hide {cat_count} categories)"
+                        } else {
+                            "(show {cat_count} categories)"
+                        }
                     }
                 }
                 div { class: "envelope-toggle__right",
@@ -517,29 +718,109 @@ fn EnvelopeSummary(
                 }
             }
 
-            // -- Per-category rows --
-            if is_open {
-                if !dto.month_exists {
-                    div { class: "banner--warn",
-                        "Month not yet initialised. Navigate to the current month to trigger set-up."
-                    }
-                } else if dto.categories.is_empty() {
-                    div { style: "padding: 0.75rem 1rem;", class: "text-muted",
-                        "No categories for this month."
-                    }
-                } else {
+            if !dto.month_exists {
+                div { class: "banner--warn",
+                    "Month not yet initialised. Navigate to the current month to trigger set-up."
+                }
+            } else if dto.categories.is_empty() {
+                div { style: "padding: 0.75rem 1rem;", class: "text-muted",
+                    "No categories for this month."
+                }
+            } else {
+                // Key columns (phone width): Category, Budgeted and Remaining.
+                // Actual (Closed) and Committed collapse; the totals bar above
+                // the assistant still shows both spends.
+                KeyColumnsToggle {}
+                div { class: "envelope-table-wrap",
                     table { class: "envelope-table",
                         thead {
                             tr {
                                 th { "Category" }
                                 th { "Budgeted" }
-                                th { "Spent" }
+                                th { class: "col-opt", "Actual (Closed)" }
+                                th { class: "col-opt", "Committed" }
                                 th { "Remaining" }
                             }
                         }
-                        tbody {
-                            for cat in dto.categories.iter() {
-                                EnvelopeRow { cat: cat.clone() }
+                        if is_open {
+                            tbody {
+                                for cat in active_cats.iter() {
+                                    EnvelopeRow { cat: (*cat).clone() }
+                                }
+                                if unused_count > 0 {
+                                    tr {
+                                        class: "envelope-unused-toggle",
+                                        onclick: move |_| {
+                                            let cur = unused_open();
+                                            unused_open.set(!cur);
+                                        },
+                                        td { colspan: "5",
+                                            span {
+                                                if unused_open() {
+                                                    "▾ Unused / $0 committed categories ({unused_count}) — click to hide"
+                                                } else {
+                                                    "▸ Unused / $0 committed categories ({unused_count}) — click to show"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if unused_open() {
+                                        for cat in unused_cats.iter() {
+                                            EnvelopeRow { cat: (*cat).clone() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        {
+                            let (tot_budgeted, tot_actual, tot_spent, tot_remaining) =
+                                compute_envelope_totals(&dto.categories);
+                            let rem_class = if tot_remaining.is_negative() {
+                                "amount amount--negative"
+                            } else {
+                                "amount amount--positive"
+                            };
+                            let actual_rem_class = if dto.actual_remaining.is_negative() {
+                                "amount amount--negative"
+                            } else {
+                                "amount amount--positive"
+                            };
+                            let net_class = if dto.income_minus_expenses.is_negative() {
+                                "amount amount--negative"
+                            } else {
+                                "amount amount--positive"
+                            };
+                            let received_total =
+                                dto.budgeted_income_actual + dto.new_income_actual;
+                            rsx! {
+                                tfoot {
+                                    tr { class: "envelope-row--total",
+                                        td { "Category total (excl. Other)" }
+                                        td { class: "amount", "{fmt_currency(tot_budgeted)}" }
+                                        td { class: "amount col-opt", "{fmt_currency(tot_actual)}" }
+                                        td { class: "amount col-opt", "{fmt_currency(tot_spent)}" }
+                                        td { class: "{rem_class}", "{fmt_currency(tot_remaining)}" }
+                                    }
+                                    tr { class: "envelope-row--total",
+                                        td { "Actual (Closed Only)" }
+                                        td { class: "amount", "{fmt_currency(dto.effective_income)}" }
+                                        td { class: "amount col-opt", "{fmt_currency(dto.actual_spent)}" }
+                                        td { class: "amount text-muted col-opt", "—" }
+                                        td { class: "{actual_rem_class}", "{fmt_currency(dto.actual_remaining)}" }
+                                    }
+                                    tr { class: "envelope-row--cashflow",
+                                        td {
+                                            "Committed (Spent + Assumed + Pending) "
+                                            span { class: "envelope-toggle__hint",
+                                                "(received {fmt_currency(received_total)})"
+                                            }
+                                        }
+                                        td { class: "amount", "{fmt_currency(dto.effective_income)}" }
+                                        td { class: "amount text-muted col-opt", "—" }
+                                        td { class: "amount col-opt", "{fmt_currency(dto.month_expenses)}" }
+                                        td { class: "{net_class}", "{fmt_currency(dto.income_minus_expenses)}" }
+                                    }
+                                }
                             }
                         }
                     }
@@ -551,8 +832,6 @@ fn EnvelopeSummary(
 
 #[component]
 fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
-    // Remaining < 0 = over-budget (red); > 0 = under-budget (green).
-    // TODO(visual-polish): add a filled progress bar within each row.
     let remaining_class =
         if cat.remaining.as_decimal().is_sign_negative() && !cat.remaining.as_decimal().is_zero() {
             "amount amount--negative"
@@ -564,12 +843,29 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
     } else {
         ""
     };
+    let show_closed_sub = cat.actual_remaining != cat.remaining;
     rsx! {
         tr { class: "{row_class}",
-            td { "{cat.name}" }
+            td {
+                "{cat.name}"
+                if cat.is_assumed_expense {
+                    span { class: "settings-badge", "Assumed" }
+                }
+                if cat.is_rollover {
+                    span { class: "settings-badge", "Rollover" }
+                }
+            }
             td { class: "amount", "{fmt_currency(cat.budgeted)}" }
-            td { class: "amount", "{fmt_currency(cat.spent)}" }
-            td { class: "{remaining_class}", "{fmt_currency(cat.remaining)}" }
+            td { class: "amount col-opt", "{fmt_currency(cat.actual_spent)}" }
+            td { class: "amount col-opt", "{fmt_currency(cat.spent)}" }
+            td { class: "{remaining_class}",
+                "{fmt_currency(cat.remaining)}"
+                if show_closed_sub {
+                    span { class: "envelope-rem-sub",
+                        " ({fmt_currency(cat.actual_remaining)} closed)"
+                    }
+                }
+            }
         }
     }
 }
@@ -578,19 +874,31 @@ fn EnvelopeRow(cat: EnvelopeCategoryDto) -> Element {
 // Parent ledger table (day rows + detail_renderer mounting the child table)
 // ---------------------------------------------------------------------------
 
+const LEDGER_ACTION_MARK_TRANSFER: &str = "— Transfer / Card Payment (no expense) —";
+const LEDGER_ACTION_DELETE: &str = "— Delete transaction —";
+/// Undo held money, or a split payment (`docs/PLAID_SYNC_DESIGN.md` §2.11): the
+/// row goes back to `/pending`. The server refuses it on any other row.
+const LEDGER_ACTION_UNDO_SPLIT_HOLD: &str = "— Undo split / held money —";
+
 #[component]
 fn LedgerTable(
     dto: MonthLedgerDto,
     /// The summary fetch result, used to derive the category-name options for
     /// the inline Select editor (the child tables share one option list).
     summary: Option<Result<EnvelopeSummaryDto, ServerFnError>>,
+    /// Fired after a category edit, transfer toggle, or delete so the parent
+    /// refreshes both the Envelope Summary and Ledger tables.
+    on_mutated: EventHandler<()>,
+    /// `false` in Ledger Plaid mode: the "Delete transaction" row action is hidden.
+    allow_delete: bool,
 ) -> Element {
     // Category-name options for the inline Select editor (cheat-sheet §3) AND the
     // name -> id resolution the commit handler needs (the Select editor commits a
     // category NAME; the server fn `update_transaction_inline` takes a category
     // id). Both derive from the envelope summary; empty until it loads (the
     // editor then offers no options, harmless).
-    let (category_options, name_to_id): (Vec<String>, HashMap<String, String>) = match &summary {
+    let (mut category_options, name_to_id): (Vec<String>, HashMap<String, String>) = match &summary
+    {
         Some(Ok(s)) => (
             s.categories.iter().map(|c| c.name.clone()).collect(),
             s.categories
@@ -600,6 +908,11 @@ fn LedgerTable(
         ),
         _ => (vec![], HashMap::new()),
     };
+    category_options.push(LEDGER_ACTION_MARK_TRANSFER.to_owned());
+    category_options.push(LEDGER_ACTION_UNDO_SPLIT_HOLD.to_owned());
+    if allow_delete {
+        category_options.push(LEDGER_ACTION_DELETE.to_owned());
+    }
 
     // Stable parent rows + the category options, captured into the table init.
     let day_rows = build_day_rows(&dto);
@@ -622,6 +935,7 @@ fn LedgerTable(
     }
 
     rsx! {
+        KeyColumnsToggle {}
         Table {
             handle: table,
             sort_enabled: true,
@@ -635,6 +949,7 @@ fn LedgerTable(
                         transactions: day.transactions.clone(),
                         category_options: opts,
                         name_to_id,
+                        on_mutated,
                     }
                 }
             }),
@@ -653,7 +968,16 @@ fn DayDetail(
     /// Category NAME -> id map, resolving the `Select` editor's committed name
     /// to the category id the inline-edit server function expects.
     name_to_id: HashMap<String, String>,
+    on_mutated: EventHandler<()>,
 ) -> Element {
+    if transactions.is_empty() {
+        return rsx! {
+            p { class: "text-muted", style: "margin: 0.5rem 0.75rem; font-size: 0.875rem;",
+                "No pending orders yet — use Paste Pending on /pending or paste an order email into the Budget Assistant above."
+            }
+        };
+    }
+
     let (txn_rows, id_map) = build_txn_rows(&transactions);
     let n = txn_rows.len();
     let opts = category_options.clone();
@@ -667,15 +991,33 @@ fn DayDetail(
         s
     });
 
+    // Phone width + "Key columns" on: show only Description, Category, Amount.
+    // Reads only the key-columns signals; the table signal is peeked, so the
+    // write below never re-triggers this effect.
+    let key_cols = use_key_columns();
+    use_effect(move || {
+        let active = key_cols.active();
+        let mut sig = table.signal();
+        let next = apply_ledger_key_columns(&sig.peek(), active);
+        if let Some(next) = next {
+            sig.set(next);
+        }
+    });
+
     // RowId -> txn_id resolution for the commit handler (chorale RowId has no
     // from-UUID constructor, so we keep the side-map built alongside the rows).
     let id_map = use_signal(|| id_map);
     // Category NAME -> id, for resolving the Select editor's committed name.
     let name_to_id = use_signal(|| name_to_id);
+    // Surfaced inline when a server edit fails and the optimistic update reverts
+    // (DRIFT_REPORT SHOULD-FIX #3, ARCH-STRUCTURED-ERRORS-1).
+    let mut edit_error: Signal<Option<String>> = use_signal(|| None);
 
     let on_commit: EventHandler<CommittedEdit<TxnRow>> =
         EventHandler::new(move |edit: CommittedEdit<TxnRow>| {
-            // Resolve the current row + the server id.
+            // Resolve the current row + the server id. Missing row or missing
+            // id_map entry returns early instead of sending an empty UUID
+            // (DRIFT_REPORT SHOULD-FIX #4).
             let current = table
                 .signal()
                 .read()
@@ -683,50 +1025,443 @@ fn DayDetail(
                 .iter()
                 .find(|(id, _)| *id == edit.row_id)
                 .map(|(_, r)| r.clone());
-            let Some(mut row) = current else {
+            let Some(prev_row) = current else {
                 return;
             };
-            let txn_id = id_map.read().get(&edit.row_id).cloned().unwrap_or_default();
-
-            // Apply the edit locally (optimistic) per column, then persist.
-            // (cheat-sheet §3: match edit.column_id, mutate, update_row.)
-            let mut req = InlineEditRequest {
-                transaction_id: txn_id,
-                category_id: None,
-                comment: None,
+            let Some(txn_id) = id_map.read().get(&edit.row_id).cloned() else {
+                return;
             };
-            match edit.column_id {
-                ColumnId("category") => {
-                    // The Select editor commits a category NAME; resolve it to the
-                    // category id the server fn expects. An unknown name (should
-                    // not happen — options come from the same summary) is dropped
-                    // rather than sent as a non-id.
-                    let Some(cat_id) = name_to_id.read().get(&edit.value).cloned() else {
-                        return;
-                    };
-                    row.category.clone_from(&edit.value);
-                    req.category_id = Some(cat_id);
-                }
-                ColumnId("comment") => {
-                    row.comment.clone_from(&edit.value);
-                    req.comment = Some(edit.value.clone());
-                }
-                _ => return,
-            }
-            table.update_row(edit.row_id, row);
 
+            // Special inline row actions from the Category selector:
+            // Mark as Transfer (cash-flow tracked, $0 expense impact) or Delete.
+            if edit.column_id.0 == "category" && edit.value == LEDGER_ACTION_MARK_TRANSFER {
+                edit_error.set(None);
+                spawn(async move {
+                    match set_transaction_transfer(txn_id, true).await {
+                        Ok(()) => on_mutated.call(()),
+                        Err(err) => {
+                            edit_error.set(Some(format!("Could not mark as transfer: {err}")));
+                        }
+                    }
+                });
+                return;
+            }
+            if edit.column_id.0 == "category" && edit.value == LEDGER_ACTION_UNDO_SPLIT_HOLD {
+                edit_error.set(None);
+                spawn(async move {
+                    match undo_split_or_hold(txn_id).await {
+                        Ok(()) => on_mutated.call(()),
+                        Err(err) => edit_error.set(Some(format!("Could not undo: {err}"))),
+                    }
+                });
+                return;
+            }
+            if edit.column_id.0 == "category" && edit.value == LEDGER_ACTION_DELETE {
+                edit_error.set(None);
+                spawn(async move {
+                    match delete_ledger_transaction(txn_id).await {
+                        Ok(()) => on_mutated.call(()),
+                        Err(err) => {
+                            edit_error.set(Some(format!("Could not delete transaction: {err}")));
+                        }
+                    }
+                });
+                return;
+            }
+
+            let Some((next_row, req)) = plan_inline_edit(
+                &prev_row,
+                &txn_id,
+                edit.column_id.0,
+                &edit.value,
+                &name_to_id.read(),
+            ) else {
+                return;
+            };
+
+            edit_error.set(None);
+            table.update_row(edit.row_id, next_row);
+
+            let row_id = edit.row_id;
+            let edited_col = edit.column_id.0;
             spawn(async move {
-                let _ = update_transaction_inline(req).await;
+                match update_transaction_inline(req).await {
+                    Ok(_) => {
+                        if edited_col == "category" {
+                            on_mutated.call(());
+                        }
+                    }
+                    Err(err) => {
+                        // Revert ONLY the column that failed on the current row so
+                        // an in-flight edit to another column is not clobbered.
+                        let latest = table
+                            .signal()
+                            .read()
+                            .rows
+                            .iter()
+                            .find(|(id, _)| *id == row_id)
+                            .map(|(_, r)| r.clone());
+                        if let Some(mut reverted) = latest {
+                            match edited_col {
+                                "category" => reverted.category = prev_row.category,
+                                "comment" => reverted.comment = prev_row.comment,
+                                _ => {}
+                            }
+                            table.update_row(row_id, reverted);
+                        }
+                        edit_error.set(Some(format!("Could not save edit: {err}")));
+                    }
+                }
             });
         });
 
     rsx! {
         div { class: "day-detail",
+            if let Some(msg) = edit_error.read().clone() {
+                div { class: "banner--warn inline-error", role: "alert",
+                    span { "{msg}" }
+                    button {
+                        class: "btn--ghost",
+                        onclick: move |_| edit_error.set(None),
+                        "Dismiss"
+                    }
+                }
+            }
             Table {
                 handle: table,
                 inline: true,
                 on_commit_edit: on_commit,
             }
         }
+    }
+}
+
+/// Pure inline-edit planner extracted for regression testing
+/// (`DRIFT_REPORT` SHOULD-FIX #3/#4, `PROC-REGRESSION-TEST-1`).
+///
+/// Rejects an empty `txn_id`, an unknown column, or an unknown category name
+/// so malformed requests never leave the client.
+fn plan_inline_edit(
+    prev_row: &TxnRow,
+    txn_id: &str,
+    column_id: &str,
+    new_value: &str,
+    name_to_id: &HashMap<String, String>,
+) -> Option<(TxnRow, InlineEditRequest)> {
+    if txn_id.trim().is_empty() {
+        return None;
+    }
+    let mut next_row = prev_row.clone();
+    let mut req = InlineEditRequest {
+        transaction_id: txn_id.to_owned(),
+        category_id: None,
+        comment: None,
+    };
+    match column_id {
+        "category" => {
+            let cat_id = name_to_id.get(new_value)?.clone();
+            new_value.clone_into(&mut next_row.category);
+            req.category_id = Some(cat_id);
+        }
+        "comment" => {
+            new_value.clone_into(&mut next_row.comment);
+            req.comment = Some(new_value.to_owned());
+        }
+        _ => return None,
+    }
+    Some((next_row, req))
+}
+
+/// Partition envelope categories into active/committed rows (budgeted, spent,
+/// or rollover bucket) vs. unused `$0.00` rows (e.g. travel sub-categories in
+/// non-travel months) so unused rows can collapse separately at the bottom.
+fn partition_envelope_categories(
+    categories: &[EnvelopeCategoryDto],
+) -> (Vec<&EnvelopeCategoryDto>, Vec<&EnvelopeCategoryDto>) {
+    let mut active = Vec::new();
+    let mut unused = Vec::new();
+    for cat in categories {
+        if cat.is_rollover
+            || !cat.budgeted.is_zero()
+            || !cat.actual_spent.is_zero()
+            || !cat.spent.is_zero()
+        {
+            active.push(cat);
+        } else {
+            unused.push(cat);
+        }
+    }
+    (active, unused)
+}
+
+/// Sum exact `Decimal` budgeted / spent / remaining totals across the month's
+/// non-rollover categories (`BUDGET-MONEY-1`, `BUDGET-ROLLOVER-INTEGRITY-1`).
+///
+/// The rollover ("Other") bucket's `spent` carries cumulative prior-month
+/// carryover and is already displayed separately as "Rolling Other", so it is
+/// excluded here to avoid distorting single-month totals.
+fn compute_envelope_totals(
+    categories: &[EnvelopeCategoryDto],
+) -> (
+    budget_domain::Money,
+    budget_domain::Money,
+    budget_domain::Money,
+    budget_domain::Money,
+) {
+    let mut budgeted = budget_domain::Money::ZERO;
+    let mut actual_spent = budget_domain::Money::ZERO;
+    let mut spent = budget_domain::Money::ZERO;
+    let mut remaining = budget_domain::Money::ZERO;
+    for cat in categories {
+        if cat.is_rollover {
+            continue;
+        }
+        budgeted += cat.budgeted;
+        actual_spent += cat.actual_spent;
+        spent += cat.spent;
+        remaining += cat.remaining;
+    }
+    (budgeted, actual_spent, spent, remaining)
+}
+
+/// Deterministic FNV-1a fingerprint for `LedgerTable`'s Dioxus `key`.
+///
+/// Keying `LedgerTable` on the actual data in `MonthLedgerDto` guarantees that
+/// `chorale_dioxus::use_table` remounts once the updated server response arrives
+/// (e.g. after confirming a Budget Assistant placeholder) rather than remounting
+/// prematurely on a signal bump while the old DTO is still displayed.
+fn ledger_table_key(dto: &MonthLedgerDto) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    };
+
+    feed(&dto.year.to_le_bytes());
+    feed(&dto.month.to_le_bytes());
+    feed(&[u8::from(dto.month_exists)]);
+    feed(dto.month_total_expense.as_decimal().to_string().as_bytes());
+    feed(&(dto.days.len() as u64).to_le_bytes());
+    for day in &dto.days {
+        feed(day.date.as_bytes());
+        feed(day.total_expense.as_decimal().to_string().as_bytes());
+        feed(&(day.transactions.len() as u64).to_le_bytes());
+        for txn in &day.transactions {
+            feed(txn.id.as_bytes());
+            feed(txn.status.as_bytes());
+            feed(txn.amount.as_decimal().to_string().as_bytes());
+            feed(txn.category_name.as_deref().unwrap_or("").as_bytes());
+            feed(txn.comment.as_deref().unwrap_or("").as_bytes());
+        }
+    }
+    format!("{}-{}-{hash:016x}", dto.year, dto.month)
+}
+
+#[cfg(test)]
+mod inline_edit_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn sample_row() -> TxnRow {
+        TxnRow {
+            txn_id: "txn-1".to_owned(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+            description: "Trader Joe's".to_owned(),
+            category: "Groceries".to_owned(),
+            comment: "weekly run".to_owned(),
+            amount_f64: -45.50,
+            is_transfer: false,
+            is_held: false,
+            is_split: false,
+            counts_in_day_total: true,
+            status: "settled".to_owned(),
+        }
+    }
+
+    #[test]
+    fn key_columns_hide_date_type_comment_and_restore_them() {
+        let rows = vec![(RowId::new(), sample_row())];
+        let base = TableState::new(rows, txn_columns(vec!["Groceries".to_owned()]));
+
+        // Desktop mount: nothing to change, so no redundant write.
+        assert!(apply_ledger_key_columns(&base, false).is_none());
+
+        let compact = apply_ledger_key_columns(&base, true).expect("compact changes state");
+        for id in LEDGER_OPTIONAL_COLUMNS {
+            assert!(!compact.is_column_visible(ColumnId(id)), "{id} hidden");
+        }
+        for (id, w) in LEDGER_KEY_COLUMN_WIDTHS {
+            assert!(compact.is_column_visible(ColumnId(id)), "{id} kept");
+            assert_eq!(compact.column_widths.get(&ColumnId(id)).copied(), Some(w));
+        }
+        // Applying the same setting again is a no-op.
+        assert!(apply_ledger_key_columns(&compact, true).is_none());
+
+        let full = apply_ledger_key_columns(&compact, false).expect("lifting changes state");
+        for id in LEDGER_OPTIONAL_COLUMNS {
+            assert!(full.is_column_visible(ColumnId(id)), "{id} back");
+        }
+        assert!(
+            full.column_widths.is_empty(),
+            "widths back to initial_width"
+        );
+        assert!(apply_ledger_key_columns(&full, false).is_none());
+    }
+
+    #[test]
+    fn group_sum_adds_only_rows_in_the_day_total() {
+        // The split sublet day: payment (excluded), rent part (income, not in
+        // the day total), held deposit and its held return (excluded), plus one
+        // ordinary expense that counts.
+        let row = |amount: f64, counts: bool| TxnRow {
+            amount_f64: amount,
+            counts_in_day_total: counts,
+            ..sample_row()
+        };
+        let rows = [
+            row(3308.71, false),
+            row(678.71, false),
+            row(2630.0, false),
+            row(-2630.0, false),
+            row(-45.5, true),
+        ];
+        let refs: Vec<&TxnRow> = rows.iter().collect();
+        match counted_sum(&refs) {
+            CellValue::Float(v) => assert!((v - -45.5).abs() < 1e-9, "{v}"),
+            other => panic!("expected a float, got {other:?}"),
+        }
+
+        // A group of only excluded rows (e.g. one transfer) sums to +0.0, not
+        // -0.0, so its header reads "$0.00" rather than "$-0.00".
+        let excluded = [row(-2.78, false)];
+        let refs: Vec<&TxnRow> = excluded.iter().collect();
+        match counted_sum(&refs) {
+            CellValue::Float(v) => assert!(v == 0.0 && v.is_sign_positive(), "{v}"),
+            other => panic!("expected a float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_empty_transaction_id() {
+        let mut cats = HashMap::new();
+        cats.insert("Dining".to_owned(), "cat-2".to_owned());
+        assert!(plan_inline_edit(&sample_row(), "", "category", "Dining", &cats).is_none());
+        assert!(plan_inline_edit(&sample_row(), "   ", "comment", "updated", &cats).is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_category_and_unknown_column() {
+        let mut cats = HashMap::new();
+        cats.insert("Dining".to_owned(), "cat-2".to_owned());
+        assert!(
+            plan_inline_edit(&sample_row(), "txn-1", "category", "Nonexistent", &cats).is_none()
+        );
+        assert!(plan_inline_edit(&sample_row(), "txn-1", "amount", "0", &cats).is_none());
+    }
+
+    #[test]
+    fn plans_valid_category_and_comment_edits_preserving_prev_for_rollback() {
+        let mut cats = HashMap::new();
+        cats.insert("Dining".to_owned(), "cat-2".to_owned());
+        let prev = sample_row();
+
+        let (next, req) = plan_inline_edit(&prev, "txn-1", "category", "Dining", &cats).unwrap();
+        assert_eq!(prev.category, "Groceries");
+        assert_eq!(next.category, "Dining");
+        assert_eq!(req.transaction_id, "txn-1");
+        assert_eq!(req.category_id.as_deref(), Some("cat-2"));
+        assert!(req.comment.is_none());
+
+        let (next_c, req_c) = plan_inline_edit(&prev, "txn-1", "comment", "lunch", &cats).unwrap();
+        assert_eq!(next_c.comment, "lunch");
+        assert_eq!(req_c.comment.as_deref(), Some("lunch"));
+        assert!(req_c.category_id.is_none());
+    }
+
+    #[test]
+    fn compute_envelope_totals_sums_exact_decimals() {
+        use budget_domain::Money;
+        use rust_decimal::Decimal;
+
+        let m = |s: &str| Money::from_decimal(s.parse::<Decimal>().unwrap());
+        let rows = vec![
+            EnvelopeCategoryDto {
+                id: "1".to_owned(),
+                name: "Rent".to_owned(),
+                budgeted: m("3000.00"),
+                actual_spent: m("0.00"),
+                actual_remaining: m("3000.00"),
+                spent: m("-3000.00"),
+                remaining: m("0.00"),
+                is_rollover: false,
+                is_assumed_expense: true,
+            },
+            EnvelopeCategoryDto {
+                id: "2".to_owned(),
+                name: "Groceries".to_owned(),
+                budgeted: m("500.00"),
+                actual_spent: m("-362.35"),
+                actual_remaining: m("137.65"),
+                spent: m("-412.35"),
+                remaining: m("87.65"),
+                is_rollover: false,
+                is_assumed_expense: false,
+            },
+            // Rollover bucket carries cumulative prior-month carryover (+$500)
+            // and must be excluded from single-month totals.
+            EnvelopeCategoryDto {
+                id: "3".to_owned(),
+                name: "Other".to_owned(),
+                budgeted: m("400.00"),
+                actual_spent: m("500.00"),
+                actual_remaining: m("900.00"),
+                spent: m("500.00"),
+                remaining: m("900.00"),
+                is_rollover: true,
+                is_assumed_expense: false,
+            },
+        ];
+        let (budgeted, actual, spent, remaining) = compute_envelope_totals(&rows);
+        assert_eq!(budgeted, m("3500.00"));
+        assert_eq!(actual, m("-362.35"));
+        assert_eq!(spent, m("-3412.35"));
+        assert_eq!(remaining, m("87.65"));
+    }
+
+    #[test]
+    fn ledger_table_key_changes_when_new_day_or_placeholder_arrives() {
+        use budget_domain::Money;
+        use rust_decimal::Decimal;
+
+        let m = |s: &str| Money::from_decimal(s.parse::<Decimal>().unwrap());
+        let base = MonthLedgerDto {
+            year: 2026,
+            month: 12,
+            month_exists: true,
+            days: vec![DayLedgerDto {
+                date: "2026-12-01".to_owned(),
+                total_expense: m("-2584.30"),
+                transactions: vec![],
+            }],
+            month_total_expense: m("-2584.30"),
+        };
+
+        let mut updated = base.clone();
+        updated.days.push(DayLedgerDto {
+            date: "2026-12-15".to_owned(),
+            total_expense: m("-450.00"),
+            transactions: vec![],
+        });
+        updated.month_total_expense = m("-3034.30");
+
+        assert_eq!(ledger_table_key(&base), ledger_table_key(&base));
+        assert_ne!(ledger_table_key(&base), ledger_table_key(&updated));
     }
 }

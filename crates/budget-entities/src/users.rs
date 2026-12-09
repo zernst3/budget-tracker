@@ -51,6 +51,8 @@ pub enum Relation {
     PaycheckConfig,
     #[sea_orm(has_many = "super::webauthn_credentials::Entity")]
     WebauthnCredentials,
+    #[sea_orm(has_many = "super::external_sync_connections::Entity")]
+    ExternalSyncConnections,
 }
 
 impl Related<super::budgets::Entity> for Entity {
@@ -104,6 +106,12 @@ impl Related<super::paycheck_config::Entity> for Entity {
 impl Related<super::webauthn_credentials::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::WebauthnCredentials.def()
+    }
+}
+
+impl Related<super::external_sync_connections::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ExternalSyncConnections.def()
     }
 }
 

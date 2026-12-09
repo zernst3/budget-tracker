@@ -79,6 +79,8 @@ pub enum IncomeKind {
     New,
 }
 
+// One column per bool: the flags are independent table columns, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "transactions")]
 pub struct Model {
@@ -112,6 +114,11 @@ pub struct Model {
     /// A). The money was already expensed at contribution time; the draw is excluded
     /// from the month expense-remaining sum.
     pub is_fund_draw: bool,
+    /// True for a system carryover correction (migration m0016,
+    /// `BUDGET-ROLLOVER-INTEGRITY-1`): posted in the current month when a change
+    /// lands in a month whose net was already carried forward, so a charge counts
+    /// exactly once. Never user-editable.
+    pub is_carryover_correction: bool,
     /// The real transaction that settled this `expected` placeholder
     /// (`SPEC §4.10` / `§12`, `BUDGET-SETTLE-ON-MATCH-1`). Set ONLY on an
     /// `expected` placeholder row; NULL on every other row. Self-referential FK
@@ -137,6 +144,13 @@ pub struct Model {
     /// Drives the triage Transfer AUTO-SUGGEST only; `NULL` for non-Plaid rows
     /// and rows where Plaid did not supply a category.
     pub plaid_category: Option<String>,
+    /// For one part of a split payment: the bank row it was split from (migration
+    /// m0018). Self-referential FK with `ON DELETE CASCADE`. NULL otherwise.
+    pub split_parent_id: Option<Uuid>,
+    /// For held money (not the user's to spend; migration m0018): the name of the
+    /// balance this row belongs to, e.g. "Sublet security deposit". The row is a
+    /// transfer, excluded from budget math. NULL otherwise.
+    pub held_label: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

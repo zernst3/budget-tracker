@@ -1,10 +1,10 @@
 ###############################################################################
 # Terraform + provider version constraints, and the remote-state backend stub.
 #
-# This is the single source of truth for BOTH Azure and Neon (SPEC.md §8): the
-# Container Apps environment + app, Key Vault, Log Analytics, the managed
-# identity, the Neon project/branch/database/role, and the wiring of the Neon
-# connection string -> Key Vault secret -> Container App secret reference.
+# The Azure side of the stack (SPEC.md §8): the Container Apps environment +
+# app, Key Vault, Log Analytics and the managed identity. The database is Neon
+# Postgres on Neon's Free plan (AWS us-east-1), created with the Neon CLI; its
+# URIs live in Key Vault (docs/DEPLOYMENT.md).
 #
 # No secret VALUES live in this config. Every secret is a variable
 # (see variables.tf) sourced at apply time from a .tfvars file or TF_VAR_*
@@ -19,16 +19,6 @@ terraform {
     azurerm = {
       source  = "hashicorp/azurerm"
       version = "~> 4.0"
-    }
-    # Community provider for Neon serverless Postgres.
-    # https://registry.terraform.io/providers/kislerdm/neon/latest
-    neon = {
-      source  = "kislerdm/neon"
-      version = "~> 0.13"
-    }
-    github = {
-      source  = "integrations/github"
-      version = "~> 6.0"
     }
   }
 
@@ -52,15 +42,4 @@ provider "azurerm" {
 
   subscription_id = var.azure_subscription_id
   tenant_id       = var.azure_tenant_id
-}
-
-provider "neon" {
-  # NEON_API_KEY env var or api_key = var.neon_api_key.
-  api_key = var.neon_api_key
-}
-
-provider "github" {
-  # GITHUB_TOKEN env var or token = var.github_token.
-  token = var.github_token
-  owner = var.github_owner
 }

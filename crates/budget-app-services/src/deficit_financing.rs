@@ -194,6 +194,22 @@ impl DeficitFinancingService {
                 "deficit-financing repayment must span at least one month".to_owned(),
             ));
         }
+        // Guard against a retry / UI double-click re-financing the same closed
+        // month: `month_net_for` re-derives the same deficit regardless of prior
+        // financing (installment 1 lands in NEXT month, not this one), so without
+        // this check a second call would mint a second, independent obligation and
+        // post a second installment — double-charging next month's Other for a
+        // single deficit (violates the D9 count-once invariant).
+        if self
+            .funds
+            .find_deficit_obligation_for_month(closed_month.id)
+            .await?
+            .is_some()
+        {
+            return Err(DomainError::Invariant(
+                "closed month already has a deficit-financing obligation".to_owned(),
+            ));
+        }
         let net = self.lifecycle.month_net_for(closed_month).await?;
         if !net.is_negative() {
             return Err(DomainError::Invariant(
@@ -205,6 +221,22 @@ impl DeficitFinancingService {
         // The next month's Other bucket carries installment 1 (and is the category
         // the suppressed deficit would otherwise have rolled into).
         let bucket = self.next_month_rollover_bucket(closed_month).await?;
+
+        // Guard against a deficit that has ALREADY rolled forward: if next month
+        // was accessed (ensure_current_month) before financing was elected,
+        // `post_rollover_if_absent` already committed an immutable `is_rollover =
+        // true` row carrying the full deficit into `bucket`. Financing must
+        // SUPERSEDE that stale row, not sit alongside it — otherwise the deficit
+        // is counted twice (once via the rollover row, once via the installment),
+        // and `month_net_for(next_month)` is understated by the full principal.
+        // Retire it atomically with the obligation + installment 1 below so the
+        // count-once invariant (`BUDGET-DEFICIT-FINANCING-1`) holds regardless of
+        // access order.
+        let stale_rollover_id = self
+            .transactions
+            .find_rollover_for_month(next_month.id)
+            .await?
+            .map(|t| t.id);
 
         // installment = principal / months, rounded to cents; the final installment
         // absorbs any rounding remainder so the installments sum to the principal
@@ -250,6 +282,9 @@ impl DeficitFinancingService {
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,
@@ -277,8 +312,13 @@ impl DeficitFinancingService {
             .run(move |uow: &dyn UnitOfWork| {
                 Box::pin(async move {
                     // Obligation first so the lifecycle suppression sees it on any
-                    // concurrent rollover read; then installment 1 — one atomic unit.
+                    // concurrent rollover read; then retire any stale rollover
+                    // already sitting in next month's bucket; then installment 1 —
+                    // one atomic unit.
                     funds.save_obligation(&to_save, Some(uow)).await?;
+                    if let Some(id) = stale_rollover_id {
+                        transactions.delete(id, Some(uow)).await?;
+                    }
                     transactions.save(&installment_txn, Some(uow)).await?;
                     Ok(())
                 })

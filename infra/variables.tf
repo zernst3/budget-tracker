@@ -20,7 +20,7 @@ variable "environment" {
 }
 
 variable "location" {
-  description = "Azure region. Pick one with a nearby Neon region (SPEC.md §8)."
+  description = "Azure region for the Azure-managed resources (RG, Key Vault, Container App, Log Analytics)."
   type        = string
   default     = "eastus"
 }
@@ -35,47 +35,6 @@ variable "azure_subscription_id" {
 variable "azure_tenant_id" {
   description = "Azure AD tenant ID."
   type        = string
-}
-
-# ---- Neon (secrets: no defaults) --------------------------------------------
-
-variable "neon_api_key" {
-  description = "Neon API key for the kislerdm/neon provider."
-  type        = string
-  sensitive   = true
-}
-
-variable "neon_region_id" {
-  description = "Neon region ID (e.g. azure-eastus2 to colocate with Azure, SPEC.md §8)."
-  type        = string
-  default     = "azure-eastus2"
-}
-
-variable "neon_role_password" {
-  description = "Password for the Neon database role. If left empty Neon may auto-generate; supply explicitly for reproducible connection-string assembly."
-  type        = string
-  sensitive   = true
-  default     = ""
-}
-
-# ---- GitHub (secrets: no defaults) ------------------------------------------
-
-variable "github_token" {
-  description = "GitHub PAT for the integrations/github provider (used for Actions secrets/variables wiring and GHCR)."
-  type        = string
-  sensitive   = true
-}
-
-variable "github_owner" {
-  description = "GitHub owner/org that holds the repo and the GHCR image."
-  type        = string
-  default     = "zernst3"
-}
-
-variable "github_repository" {
-  description = "GitHub repository name."
-  type        = string
-  default     = "budget-tracker"
 }
 
 # ---- Application image / container -------------------------------------------
@@ -122,31 +81,10 @@ variable "container_target_port" {
 # Plaid access token itself is NOT here — it is exchanged at runtime and stored
 # as a Key Vault secret reference by the app (BUDGET-PLAID-TOKEN-VAULT-1).
 
-variable "plaid_client_id" {
-  description = "Plaid client_id (Transactions product only, SPEC.md §6)."
-  type        = string
-  sensitive   = true
-  default     = ""
-}
-
-variable "plaid_secret" {
-  description = "Plaid secret for the configured environment."
-  type        = string
-  sensitive   = true
-  default     = ""
-}
-
 variable "plaid_environment" {
   description = "Plaid environment (sandbox | development | production)."
   type        = string
   default     = "sandbox"
-}
-
-variable "app_auth_secret" {
-  description = "Server-side session/JWT signing secret for single-user auth (SPEC.md §9)."
-  type        = string
-  sensitive   = true
-  default     = ""
 }
 
 # ---- Log Analytics ----------------------------------------------------------
@@ -155,4 +93,78 @@ variable "log_retention_days" {
   description = "Log Analytics retention. Keep low; stay under the 5 GB/mo free tier (SPEC.md §8)."
   type        = number
   default     = 30
+}
+
+# ---- App identity and domain ------------------------------------------------
+
+variable "budget_user_email" {
+  description = "The single user's email (BUDGET_USER_EMAIL); must match the account in the database. Set in terraform.tfvars (gitignored)."
+  type        = string
+}
+
+variable "login_code_emails" {
+  description = "Mailboxes a sign-in code may go to (LOGIN_CODE_EMAILS); you pick one at each sign-in. Set in terraform.tfvars (gitignored). Required: the emailed code is the only second sign-in step, and the app refuses to start without it."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.login_code_emails) > 0
+    error_message = "Set at least one address in login_code_emails."
+  }
+}
+
+variable "mailgun_domain" {
+  description = "Mailgun sending domain for sign-in codes (MAILGUN_DOMAIN); they come from budget@<domain>. Its API key is the Key Vault secret mailgun-api-key."
+  type        = string
+  default     = "mg.zachary-ernst.dev"
+}
+
+variable "mailgun_key_vault_url" {
+  description = "Vault holding the mailgun-api-key secret (MAILGUN_KEY_VAULT_URL): the shared vault from the shared-infra repo (its vault_uri output), which grants this app's identity Key Vault Secrets User. Rotating the key there covers every app."
+  type        = string
+  default     = "https://kvsharedupp3t9.vault.azure.net/"
+}
+
+variable "custom_domain" {
+  description = "Public host name. Passkeys (WebAuthn RP ID) and cookies are bound to it, so it must not change once passkeys exist."
+  type        = string
+  default     = "budget.zachary-ernst.dev"
+}
+
+variable "custom_domain_dns_ready" {
+  description = <<-EOT
+    Set to true only after both DNS records exist (outputs dns_records):
+    the CNAME to the app's FQDN and the asuid TXT verification record. Azure
+    refuses to add the host name, and the free managed certificate cannot be
+    issued, before they resolve.
+  EOT
+  type        = bool
+  default     = false
+}
+
+# ---- Plaid -------------------------------------------------------------------
+# Plaid's client id and secret live in Key Vault as plaid-client-id and
+# plaid-secret, written there out of band (docs/DEPLOYMENT.md), never through
+# Terraform, so they never enter state. The access tokens are separate vault
+# secrets named by plaid_token_refs (docs/PLAID_TOKEN_RUNBOOK.md).
+
+variable "plaid_enabled" {
+  description = "Wire PLAID_CLIENT_ID / PLAID_SECRET from Key Vault. Turn on only after both secrets exist in the vault; a reference to a missing secret fails the revision."
+  type        = bool
+  default     = false
+}
+
+variable "plaid_token_refs" {
+  description = "PLAID_TOKEN_REFS: comma-separated slug:product:vault-secret-name entries (names only, no tokens). Empty until Items are linked."
+  type        = string
+  default     = ""
+}
+
+# ---- AI ------------------------------------------------------------------------
+# AI_MODE is left unset: the production path reads gemini-api-key and
+# finnhub-api-key from Key Vault when a feature needs them.
+
+variable "gemini_model_ids" {
+  description = "Optional GEMINI_MODEL_IDS override; empty uses the app's built-in allow-list."
+  type        = string
+  default     = ""
 }

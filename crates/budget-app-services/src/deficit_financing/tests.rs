@@ -730,6 +730,7 @@ fn category(
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     }
 }
 
@@ -755,6 +756,9 @@ fn expense(
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -1149,6 +1153,183 @@ async fn single_month_financing_posts_the_whole_principal_and_settles() {
     assert_eq!(ob.status, ObligationStatus::Paid);
     // Next month's Other absorbed the whole $800 as installment 1.
     assert_eq!(oracle_next_month_other_installments(&h), Decimal::from(800));
+}
+
+#[tokio::test]
+async fn finance_deficit_twice_for_the_same_month_does_not_double_charge() {
+    // Regression: a retry / UI double-click calling `finance_deficit` a second
+    // time for the SAME closed month must NOT create a second, independent
+    // obligation. `month_net_for(closed_month)` is still -$300 after the first
+    // call because installment 1 landed in NEXT month, not the closed month, so
+    // without a guard the second call re-derives the same $300 principal and
+    // posts a second $100 installment into next month's Other — a 2x
+    // double-charge that violates the D9 count-once invariant.
+    let h = harness(
+        Money::from_major(300),
+        Money::from_major(1_000),
+        Decimal::new(75, 2),
+    );
+
+    // First call (fresh submit): succeeds. Obligation A: principal $300,
+    // installment = $100, remaining $200 after installment 1 posts into next
+    // month's Other.
+    let first = h
+        .deficit
+        .finance_deficit(
+            &h.closed_month,
+            &h.next_month,
+            h.fund_id,
+            3,
+            ymd(2026, 8, 1),
+            Utc::now(),
+        )
+        .await
+        .expect("first finance_deficit call must succeed");
+    assert_eq!(first.remaining_amount, Money::from_major(200));
+    assert_eq!(first.source, ObligationSource::Deficit);
+    assert_eq!(first.origin_month_id, Some(h.closed_month.id));
+
+    // Second call for the SAME closed month (retry / double-click). A correctly
+    // guarded implementation must reject it rather than mint a second obligation.
+    let second = h
+        .deficit
+        .finance_deficit(
+            &h.closed_month,
+            &h.next_month,
+            h.fund_id,
+            3,
+            ymd(2026, 8, 1),
+            Utc::now(),
+        )
+        .await;
+    assert!(
+        second.is_err(),
+        "financing the same closed month twice must be rejected, not create a second obligation"
+    );
+
+    // Oracle: next month's Other must carry exactly ONE $100 installment, never
+    // two — the double-submit must not double-charge the bucket.
+    assert_eq!(
+        oracle_next_month_other_installments(&h),
+        Decimal::from(100),
+        "a double-submit must not double-charge next month's Other bucket"
+    );
+
+    // Only one deficit obligation exists for the closed month — not two
+    // independent obligations each carrying $300 of principal (which together
+    // would repay $600 for a single $300 deficit).
+    let obligation_count = h
+        .funds
+        .store
+        .lock()
+        .unwrap()
+        .obligations
+        .iter()
+        .filter(|o| {
+            o.origin_month_id == Some(h.closed_month.id) && o.source == ObligationSource::Deficit
+        })
+        .count();
+    assert_eq!(
+        obligation_count, 1,
+        "a retry must not insert a second independent deficit obligation for the same closed month"
+    );
+}
+
+#[tokio::test]
+async fn finance_deficit_after_rollover_already_posted_does_not_double_count() {
+    // Reproduces the exact buggy sequence (BUDGET-DEFICIT-FINANCING-1):
+    //   1. July closes at net = -$900 (no obligation yet).
+    //   2. The app accesses August BEFORE financing is elected:
+    //      ensure_current_month -> ensure_month(Aug) -> prior_month_net(Aug)
+    //      finds no deficit obligation for July, so post_rollover_if_absent
+    //      commits an immutable is_rollover=true row of -$900 into August's
+    //      Other bucket. Modeled here directly as the exact shape
+    //      month_lifecycle::post_rollover_if_absent produces, so this test does
+    //      not depend on ensure_current_month's home-timezone plumbing.
+    //   3. The user THEN calls finance_deficit(July, August, buffer, 3, ...):
+    //      this must NOT ALSO post a $300 installment 1 on top of the
+    //      already-posted -$900 rollover in the SAME bucket -- August's net
+    //      must reflect ONLY the installment, not both.
+    let h = harness(
+        Money::from_major(900),
+        Money::from_major(1_000),
+        Decimal::new(75, 2),
+    );
+
+    // Step 2: the immutable system rollover row, posted before financing.
+    let rollover_id = TransactionId::generate();
+    {
+        let mut s = h.transactions.store.lock().unwrap();
+        s.txns.push(Transaction {
+            id: rollover_id,
+            user_id: h.user_id,
+            month_id: h.next_month.id,
+            category_id: Some(h.rollover_bucket_id),
+            account_id: None,
+            date: ymd(2026, 8, 1),
+            amount: Money::from_major(-900),
+            description: "Rollover from prior month".to_owned(),
+            source: TransactionSource::Manual,
+            plaid_transaction_id: None,
+            status: TransactionStatus::Settled,
+            income_kind: None,
+            is_rollover: true,
+            is_fund_draw: false,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
+            matched_transaction_id: None,
+            comment: None,
+            is_transfer: false,
+            plaid_category: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+    }
+
+    // Step 3: the user finances July's deficit over 3 months ($300/mo).
+    let obligation = h
+        .deficit
+        .finance_deficit(
+            &h.closed_month,
+            &h.next_month,
+            h.fund_id,
+            3,
+            ymd(2026, 8, 1),
+            Utc::now(),
+        )
+        .await
+        .expect("finance_deficit must succeed even when the rollover already posted");
+    assert_eq!(obligation.installment_amount, Money::from_major(300));
+
+    // The bug: without a guard, August's Other bucket holds BOTH the -$900
+    // rollover AND the -$300 installment, so month_net_for(August) comes out to
+    // -$1200 instead of -$300 -- understated by exactly the financed principal.
+    let august_net = h
+        .lifecycle
+        .month_net_for(&h.next_month)
+        .await
+        .expect("month_net_for(August)");
+    assert_eq!(
+        august_net,
+        Money::from_major(-300),
+        "financing after the rollover already posted must not double-count the \
+         deficit: August's net must reflect ONLY installment 1 (-$300), not the \
+         stale -$900 rollover PLUS the -$300 installment (-$1200)"
+    );
+
+    // The stale rollover row itself must be retired, not merely outweighed by
+    // other arithmetic -- it must not linger to double-count on any later read.
+    let rollover_still_present = h
+        .transactions
+        .find_rollover_for_month(h.next_month.id)
+        .await
+        .expect("lookup")
+        .is_some();
+    assert!(
+        !rollover_still_present,
+        "the stale pre-financing rollover row must be retired by finance_deficit"
+    );
 }
 
 #[tokio::test]

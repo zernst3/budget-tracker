@@ -34,7 +34,7 @@ use crate::MapperError;
 ///
 /// # Errors
 /// [`MapperError::InvalidStoredValue`] if the stored `ticker` fails validation.
-pub fn model_to_domain(m: drip_applications::Model) -> Result<DripApplication, MapperError> {
+pub fn model_to_domain(m: &drip_applications::Model) -> Result<DripApplication, MapperError> {
     let ticker = Ticker::try_new(&m.ticker).map_err(|e| MapperError::InvalidStoredValue {
         field: "ticker",
         reason: e.to_string(),
@@ -100,7 +100,7 @@ mod tests {
     }
 
     /// Build a stored `Model` from a domain value WITHOUT round-tripping through
-    /// the ActiveModel (so a per-field generic-closure type lock is avoided); the
+    /// the `ActiveModel` (so a per-field generic-closure type lock is avoided); the
     /// field values mirror `domain_to_active_model` exactly.
     fn model_from(v: &DripApplication) -> drip_applications::Model {
         drip_applications::Model {
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(am.shares_added, Set(Decimal::new(125, 3)));
         assert_eq!(am.drip_on_at_apply, Set(true));
         // The Model round-trips back to the domain value.
-        let back = model_to_domain(model_from(&original)).unwrap_or_else(|_| unreachable!());
+        let back = model_to_domain(&model_from(&original)).unwrap_or_else(|_| unreachable!());
         assert_eq!(back, original);
     }
 
@@ -136,7 +136,7 @@ mod tests {
         let mut model = model_from(&sample_domain());
         model.ticker = "AA1".to_owned();
         assert!(matches!(
-            model_to_domain(model),
+            model_to_domain(&model),
             Err(MapperError::InvalidStoredValue {
                 field: "ticker",
                 ..

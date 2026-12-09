@@ -63,6 +63,8 @@ pub fn model_to_domain(m: accounts::Model) -> Result<Account, MapperError> {
         account_type: account_type_to_domain(m.r#type),
         plaid_account_id: m.plaid_account_id,
         plaid_item_id: m.plaid_item_id.map(PlaidItemId::new),
+        institution_name: m.institution_name,
+        account_mask: m.account_mask,
     })
 }
 
@@ -76,6 +78,8 @@ pub fn domain_to_active_model(v: &Account) -> accounts::ActiveModel {
         r#type: Set(account_type_to_entity(v.account_type)),
         plaid_account_id: Set(v.plaid_account_id.clone()),
         plaid_item_id: Set(v.plaid_item_id.map(|id| id.value())),
+        institution_name: Set(v.institution_name.clone()),
+        account_mask: Set(v.account_mask.clone()),
     }
 }
 
@@ -92,6 +96,8 @@ mod tests {
             r#type: account_type,
             plaid_account_id: Some("plaid-acct-123".to_owned()),
             plaid_item_id: Some(Uuid::new_v4()),
+            institution_name: Some("Bank of America".to_owned()),
+            account_mask: Some("4821".to_owned()),
         }
     }
 

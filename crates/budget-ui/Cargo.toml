@@ -88,12 +88,33 @@ name = "seed-local-demo"
 path = "src/bin/seed_local_demo.rs"
 required-features = ["server"]
 
+# Idempotent closed historical spreadsheet backfill CLI
+# (`BUDGET-CUTOVER-1` historical backfill carve-out, `ORCH-CONTEXT-OVERRIDE-1`).
+[[bin]]
+name = "backfill-historical"
+path = "src/bin/backfill_historical.rs"
+required-features = ["server"]
+
 # The AuthedUser-gate integration test (server-side code). It runs on native
 # (not wasm32), so the server deps in the not-wasm32 target block are available
 # automatically — no required-features needed.
 [[test]]
 name = "auth_gate"
 path = "tests/auth_gate.rs"
+
+# Regression test for the `triage_transaction` fund-ownership gap
+# (BUDGET-AUTH-GATE-1, SPEC §9.1): a wire-supplied `fund_id` must belong to the
+# authenticated caller, not just the transaction being triaged. Same
+# FullstackContext + in-memory-fakes plumbing as `auth_gate`.
+[[test]]
+name = "triage_fund_ownership"
+path = "tests/triage_fund_ownership.rs"
+
+# Integration test for `upload_bank_csv` (BUDGET-AUTH-GATE-1,
+# ARCH-BOUNDARY-VALIDATION-1, BUDGET-CUTOVER-1, ORCH-NEW-PATH-TESTS-1).
+[[test]]
+name = "csv_upload"
+path = "tests/csv_upload.rs"
 
 [dependencies]
 # Dioxus fullstack: the `macro`/`html`/`hooks`/`signals`/`router`/`fullstack`
@@ -175,8 +196,11 @@ dioxus-cli-config = "0.7"
 
 # The Axum host. Pinned to 0.8 to match the version dioxus-server + the AuthedUser
 # extractor (budget-infrastructure) resolve against.
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio = { workspace = true }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+futures = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -203,12 +227,10 @@ chrono-tz = { version = "0.10" }
 # CLI edges (RUST-DOMAIN-4 reserves anyhow for application edges / binaries):
 # the native entry binary + the admin CLIs.
 anyhow = { workspace = true }
+# Local `.env` auto-loading for zero-cloud-cost local development (no-op when no
+# `.env` file is present, so production container env vars are unaffected).
+dotenvy = "0.15"
 
-# QR rendering for the TOTP-enrollment screen: the `otpauth://` provisioning URI
-# is rendered to an inline SVG server-side (the `svg` feature only — NOT the
-# default `image` feature, which would pull the heavy `image` crate). Server-only
-# (not-wasm32), used inside a `#[server]` body.
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # Dev-deps for the server-side `AuthedUser`-gate integration test
 # (tests/auth_gate.rs). These drive the REAL gate through a `FullstackContext`

@@ -89,6 +89,11 @@ pub struct Model {
     pub next_due_date: Option<Date>,
     /// Display ordering within the budget version.
     pub sort_order: i32,
+    /// Optional soft-delete boundary date (inclusive). When set (e.g. end of
+    /// current month), the category remains active through that date so all
+    /// current/prior month expenses stay intact, and is excluded from future
+    /// months (`m0009_category_effective_until`).
+    pub effective_until: Option<Date>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

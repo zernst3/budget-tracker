@@ -80,7 +80,7 @@ mod tests {
             id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
             account_label: "Emergency Fund".to_owned(),
-            balance: Decimal::new(500000, 2),
+            balance: Decimal::new(500_000, 2),
             reserved,
             created_at: ts.into(),
             updated_at: ts.into(),
@@ -102,7 +102,7 @@ mod tests {
         let id = Uuid::new_v4();
         let user_id = UserId::generate();
         let am = to_active_model(id, user_id, &domain, now);
-        assert_eq!(am.balance, Set(Decimal::new(500000, 2)));
+        assert_eq!(am.balance, Set(Decimal::new(500_000, 2)));
         assert_eq!(am.reserved, Set(true));
         assert_eq!(am.id, Set(id));
         assert_eq!(am.user_id, Set(user_id.value()));

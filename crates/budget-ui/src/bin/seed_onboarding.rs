@@ -112,6 +112,7 @@ fn parse_money(raw: &str, field: &str) -> Result<Money> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
     let database_url = env::var("DATABASE_URL")
         .context("DATABASE_URL must be set (the Neon connection string)")?;
     let email = env::var("SEED_EMAIL").context("SEED_EMAIL must be set (the provisioned user)")?;

@@ -26,19 +26,29 @@ pub mod auth;
 pub mod conn;
 pub mod dividend_sources;
 pub mod error;
+pub mod lunch_money;
 pub mod market_data;
 pub mod plaid;
 pub mod portfolio_sources;
 pub mod repositories;
+pub mod snaptrade;
 pub mod uow;
 pub mod upsert;
 
 // Re-export the concrete repository impls + the unit-of-work primitive at the
 // crate root so the application edge wires them without deep paths.
+pub use lunch_money::{
+    LUNCH_MONEY_API_BASE, LunchMoneyAccountHealth, LunchMoneyClient, LunchMoneySyncPayload,
+    LunchMoneyTransaction, parse_lunch_money_plaid_accounts_json,
+    parse_lunch_money_transactions_json,
+};
 pub use repositories::budgets::PostgresBudgetRepository;
+pub use repositories::data_source_modes::PostgresDataSourceModeRepository;
 pub use repositories::dividend_events::PostgresDividendEventCache;
 pub use repositories::drip_applications::PostgresDripApplicationRepository;
+pub use repositories::external_sync_connections::PostgresExternalSyncConnectionRepository;
 pub use repositories::funds::PostgresFundRepository;
+pub use repositories::login_challenges::PostgresLoginChallengeRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;
 pub use repositories::plaid_items::PostgresPlaidItemRepository;
@@ -46,6 +56,10 @@ pub use repositories::review_runs::PostgresReviewRunRepository;
 pub use repositories::transactions::PostgresTransactionRepository;
 pub use repositories::users::PostgresUserRepository;
 pub use repositories::webauthn_credentials::PostgresWebauthnCredentialRepository;
+pub use snaptrade::{
+    SNAPTRADE_API_BASE, SnapTradeAccountSnapshot, SnapTradeClient, SnapTradeHolding,
+    SnapTradeSyncPayload, parse_snaptrade_positions_json,
+};
 pub use uow::{SeaOrmUow, SeaOrmUowProvider};
 
 // Manual (user-entered) portfolio sources for AI Portfolio Insights
@@ -81,7 +95,14 @@ pub use dividend_sources::{
 // the vault secret name the real adapter reads the API key under
 // (`BUDGET-PLAID-TOKEN-VAULT-1`).
 pub use advisor::{
-    GEMINI_API_KEY_SECRET, GeminiAdvisor, MOCK_MODEL_ID, MockInvestmentAdvisor, MockMode,
+    AssistantAction, AssistantContext, AssistantProposal, AssistantTxnRef, GEMINI_API_KEY_SECRET,
+    GeminiAdvisor, GeminiBudgetAssistant, GeminiTradeIntake, GeminiTriageSuggester, MOCK_MODEL_ID,
+    MockInvestmentAdvisor, MockMode, ParsedTradeAction, PendingPlaceholderItem, SuggestedTreatment,
+    TradeConfirmationProposal, TradeEventKind, TriageLearnedExample, TriagePendingMatch,
+    TriagePromptCategory, TriagePromptFund, TriagePromptOpenPending, TriagePromptRow,
+    TriageSuggestion, TriageSuggestionBatch, generate_gemini_json, normalize_merchant_key,
+    parse_trade_confirmation_heuristic, propose_budget_action_heuristic, suggest_triage_heuristic,
+    suggest_triage_heuristic_with_history, validate_pending_matches,
 };
 
 // Plaid integration (build step 8, SPEC §6): the reqwest HTTP client + the
@@ -99,8 +120,9 @@ pub use plaid::{InMemorySecretVault, MOCK_ACCESS_TOKEN, MockPlaidApi};
 // gate. The HTTP host that mounts the gate is the frontend phase.
 pub use auth::webauthn::{AuthenticationOutcome, RegisteredPasskey};
 pub use auth::{
-    Argon2idHasher, AuthState, AuthedUser, AzureKeyVault, Rfc6238TotpService, SessionLayerConfig,
-    WebauthnService, build_session_layer,
+    Argon2idHasher, AuthState, AuthedUser, AzureKeyVault, EnvSecretVault, FileLoginCodeMailer,
+    MAILGUN_DEFAULT_BASE_URL, MailgunLoginCodeMailer, OsRngLoginCodeGenerator, Rfc6238TotpService,
+    SessionLayerConfig, WebauthnService, build_session_layer, mark_signed_in, signed_in_user,
 };
 
 use sea_orm_migration::MigratorTrait;

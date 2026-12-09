@@ -20,10 +20,13 @@ use dioxus::prelude::*;
 pub async fn ensure_month() -> Result<(), dioxus::prelude::ServerFnError> {
     use chrono::Utc;
 
-    use crate::server_state::MonthViewState;
+    use crate::server_state::{MonthViewState, SettingsState};
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
+    if let Some(settings) = SettingsState::try_extract().await {
+        settings.ensure_loaded(user.id()).await;
+    }
     let state = MonthViewState::extract().await?;
     state
         .lifecycle

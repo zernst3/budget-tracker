@@ -74,11 +74,7 @@ impl TotpService for Rfc6238TotpService {
             .map_err(|e| AuthError::Totp(e.to_string()))
     }
 
-    fn provisioning_uri(
-        &self,
-        secret: &str,
-        account_label: &str,
-    ) -> Result<String, AuthError> {
+    fn provisioning_uri(&self, secret: &str, account_label: &str) -> Result<String, AuthError> {
         // Rebuild the same TOTP the secret already represents (issuer + the
         // standard parameters) and emit its otpauth:// URI. No new secret is
         // minted, so adding another authenticator device does not invalidate the
@@ -126,11 +122,7 @@ impl TotpService for BypassTotpService {
         Ok(true)
     }
 
-    fn provisioning_uri(
-        &self,
-        secret: &str,
-        account_label: &str,
-    ) -> Result<String, AuthError> {
+    fn provisioning_uri(&self, secret: &str, account_label: &str) -> Result<String, AuthError> {
         self.inner.provisioning_uri(secret, account_label)
     }
 }
@@ -223,7 +215,9 @@ mod tests {
         let enrollment = bypass.enroll("dev@example.com").expect("enroll");
         assert!(enrollment.provisioning_uri.starts_with("otpauth://totp/"));
         assert!(
-            Secret::Encoded(enrollment.secret.clone()).to_bytes().is_ok(),
+            Secret::Encoded(enrollment.secret.clone())
+                .to_bytes()
+                .is_ok(),
             "the bypass still mints a valid base32 secret",
         );
         assert_eq!(bypass.verify(&enrollment.secret, "000000"), Ok(true));

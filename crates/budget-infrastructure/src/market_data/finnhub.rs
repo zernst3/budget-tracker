@@ -49,6 +49,12 @@ struct FinnhubQuote {
     /// Current price (`c`). Finnhub returns `0` for an unknown symbol.
     #[serde(default)]
     c: f64,
+    /// Daily dollar change (`d`).
+    #[serde(default)]
+    d: Option<f64>,
+    /// Daily percent change (`dp`).
+    #[serde(default)]
+    dp: Option<f64>,
     /// Quote timestamp, epoch seconds (`t`). `0`/absent => use fetch time.
     #[serde(default)]
     t: i64,
@@ -149,12 +155,23 @@ fn parse_finnhub_quote(body: &str) -> Result<Option<PriceQuote>, MarketDataError
     } else {
         Utc::now()
     };
+    let daily_change = quote
+        .d
+        .filter(|v| v.is_finite())
+        .and_then(|v| Money::try_parse("finnhub_daily_change", &v.to_string()).ok());
+    let daily_change_pct = quote
+        .dp
+        .filter(|v| v.is_finite())
+        .and_then(|v| rust_decimal::Decimal::from_str_exact(&v.to_string()).ok())
+        .map(|d| d.round_dp(2));
     Ok(Some(PriceQuote {
         price,
         provenance: PriceProvenance::Market {
             source: FINNHUB_SOURCE.to_owned(),
         },
         as_of,
+        daily_change,
+        daily_change_pct,
     }))
 }
 

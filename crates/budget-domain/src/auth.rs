@@ -110,6 +110,11 @@ pub enum AuthError {
     #[error("secret vault failure: {0}")]
     SecretVault(String),
 
+    /// Sending the emailed sign-in code failed (mail provider unreachable or
+    /// refused the message). Never carries the code or the API key.
+    #[error("login code delivery failure: {0}")]
+    LoginCodeDelivery(String),
+
     /// A persistence failure underneath an auth operation (wraps the shared
     /// [`RepositoryError`](crate::error::RepositoryError)).
     #[error(transparent)]
@@ -187,8 +192,7 @@ pub trait TotpService: Send + Sync {
     ///
     /// # Errors
     /// [`AuthError::Totp`] if `secret` cannot be decoded into a TOTP instance.
-    fn provisioning_uri(&self, secret: &str, account_label: &str)
-    -> Result<String, AuthError>;
+    fn provisioning_uri(&self, secret: &str, account_label: &str) -> Result<String, AuthError>;
 }
 
 /// Port: a secret vault (Azure Key Vault, `BUDGET-PLAID-TOKEN-VAULT-1`).

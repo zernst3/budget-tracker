@@ -51,6 +51,8 @@ fn ground_truth_snapshot() -> PortfolioSnapshot {
                 source: "test".to_owned(),
             },
             as_of: now,
+            daily_change: None,
+            daily_change_pct: None,
         }),
         market_value: Some(Money::from_minor(180_000)), // $1800
         share_provenance: budget_domain::portfolio::ShareProvenance::Uploaded,

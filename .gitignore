@@ -9,12 +9,19 @@
 *.tfvars
 crash.log
 
-# Env / secrets
+# Env / secrets / local backups
 .env
 .env.*
+!.env.example
+/backups/
+/imports/
+*.dump
 
 # OS
 .DS_Store
 
 # Local-only cargo dev overrides (chorale Select worktree) — never commit
 .cargo/
+
+# Local sign-in codes (LOGIN_CODE_DEV_FILE)
+.login-code

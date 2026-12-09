@@ -306,19 +306,36 @@ fn map_tx_err(e: sea_orm::TransactionError<sea_orm::DbErr>) -> sea_orm::DbErr {
 // ===========================================================================
 
 /// `SeaORM`-backed manual [`CashBalanceRepository`] (and thus
-/// [`CashBalanceSource`]), bound to the owning [`UserId`].
+/// [`CashBalanceSource`]).
 ///
-/// Bound to a `UserId` because the locked `upsert(&CashBalance)` surface carries
-/// no user scope and the domain [`CashBalance`] is `user_id`-free
-/// (`BUDGET-CASH-1`); in single-user V1 (`SPEC §9`) the owner is a wiring-time
-/// constant. A balance is keyed by `(user_id, account_label)`.
+/// The domain [`CashBalance`] itself is `user_id`-free (`BUDGET-CASH-1`), so
+/// every read ([`CashBalanceSource::balances_for_user`]) and write
+/// ([`CashBalanceRepository::upsert`]) takes the owning `user_id` explicitly,
+/// PER CALL, from the caller's authenticated identity — never from a value
+/// fixed at construction time. (An earlier revision bound this adapter to a
+/// single `UserId` resolved once at server startup and had `upsert` write to
+/// that pinned id regardless of caller; a second authenticated user's upsert
+/// then silently landed on — and could overwrite — the pinned owner's row.
+/// Fixed: `upsert` now threads the caller's `user_id` through like
+/// `balances_for_user` always did.) A balance is keyed by
+/// `(user_id, account_label)`.
 pub struct ManualCashBalanceSource {
     db: DatabaseConnection,
+    // No longer read: every read/write is scoped to the `user_id` the CALLER
+    // supplies per-call (`balances_for_user`'s `user_id` param;
+    // `CashBalanceRepository::upsert`'s `user_id` param, fixed to stop
+    // pinning writes to this construction-time id). Kept only because the
+    // public constructor signature is part of the `server_state.rs` wiring
+    // surface (`BUDGET_USER_EMAIL` startup-gating resolves a `UserId` there
+    // for an unrelated reason: deciding whether to wire AI Portfolio
+    // Insights at all); dropping the field would ripple into that gating
+    // logic, out of scope for this fix.
+    #[allow(dead_code)]
     user_id: UserId,
 }
 
 impl ManualCashBalanceSource {
-    /// Build the source over a connection pool, bound to the owning user.
+    /// Build the source over a connection pool.
     #[must_use]
     pub fn new(db: DatabaseConnection, user_id: UserId) -> Self {
         Self { db, user_id }
@@ -345,12 +362,17 @@ impl CashBalanceSource for ManualCashBalanceSource {
 
 #[async_trait]
 impl CashBalanceRepository for ManualCashBalanceSource {
-    async fn upsert(&self, balance: &CashBalance) -> Result<(), RepositoryError> {
+    async fn upsert(&self, user_id: UserId, balance: &CashBalance) -> Result<(), RepositoryError> {
         // Resolve the natural-key row id: a balance is keyed by
-        // `(user_id, account_label)`. Reuse an existing row's id so the upsert
-        // updates in place; otherwise mint a fresh id for the insert.
+        // `(user_id, account_label)`. Scoped to the CALLER'S `user_id`
+        // (never `self.user_id` — this adapter is a shared, long-lived
+        // instance wired once at server startup, not a per-caller value, so
+        // trusting a construction-time id here would silently pin every
+        // write to whichever user happened to be resolved at boot). Reuse an
+        // existing row's id so the upsert updates in place; otherwise mint a
+        // fresh id for the insert.
         let existing = cash_balances::Entity::find()
-            .filter(cash_balances::Column::UserId.eq(self.user_id.value()))
+            .filter(cash_balances::Column::UserId.eq(user_id.value()))
             .filter(cash_balances::Column::AccountLabel.eq(balance.account_label.clone()))
             .one(&self.db)
             .await
@@ -358,7 +380,7 @@ impl CashBalanceRepository for ManualCashBalanceSource {
         let id = existing.map_or_else(uuid::Uuid::new_v4, |m| m.id);
 
         let active =
-            cash_balances_mapper::to_active_model(id, self.user_id, balance, chrono::Utc::now());
+            cash_balances_mapper::to_active_model(id, user_id, balance, chrono::Utc::now());
         crate::upsert::upsert::<cash_balances::Entity, _, _>(&self.db, active).await
     }
 }
@@ -367,10 +389,12 @@ impl CashBalanceRepository for ManualCashBalanceSource {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::sync::Arc;
+
     use super::*;
     use chrono::{TimeZone, Utc};
     use rust_decimal::Decimal;
-    use sea_orm::{DbBackend, MockDatabase, MockExecResult};
+    use sea_orm::{DatabaseConnection, DbBackend, MockDatabase, MockExecResult, Value};
     use uuid::Uuid;
 
     use budget_domain::enums::AccountType;
@@ -534,7 +558,7 @@ mod tests {
             balance: Money::from_minor(123_456),
             reserved: false,
         };
-        assert!(repo.upsert(&balance).await.is_ok());
+        assert!(repo.upsert(user_id, &balance).await.is_ok());
     }
 
     #[tokio::test]
@@ -556,7 +580,81 @@ mod tests {
             balance: Money::from_minor(7_500),
             reserved: false,
         };
-        assert!(repo.upsert(&balance).await.is_ok());
+        assert!(repo.upsert(user_id, &balance).await.is_ok());
+    }
+
+    /// Regression test (`BUDGET-CASH-SCOPE-1`): `upsert` MUST scope its write
+    /// to the CALLER's authenticated `user_id`, never the id
+    /// `ManualCashBalanceSource` happened to be constructed with (the
+    /// `BUDGET_USER_EMAIL` server-startup pin,
+    /// `budget-ui/src/services/portfolio_review.rs::upsert_cash_balance`).
+    ///
+    /// Before the fix, `CashBalanceRepository::upsert` took only
+    /// `&CashBalance` and every write always used `self.user_id` — the id
+    /// baked in at construction — so a second authenticated user's upsert
+    /// silently landed on (and could overwrite) the pinned owner's row. This
+    /// test passes a DIFFERENT `user_id` (`caller_b`) than the source is
+    /// constructed with (`owner_a`) and asserts every UUID actually bound
+    /// into the executed SQL is `caller_b`'s, never `owner_a`'s.
+    #[tokio::test]
+    async fn upsert_scopes_write_to_caller_not_the_pinned_construction_user() {
+        let owner_a = UserId::generate();
+        let caller_b = UserId::generate();
+
+        // B has no existing "Ally Savings" row — a correctly-scoped
+        // natural-key SELECT (filtered by B, not the pinned A) finds
+        // nothing, so the upsert mints a fresh id and inserts.
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([Vec::<cash_balances::Model>::new()])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+
+        // Keep a handle onto the same mock backend (sharing the inner Arc)
+        // so the executed SQL can be inspected after `db` is moved into the
+        // repo below.
+        let log_handle = match &db {
+            DatabaseConnection::MockDatabaseConnection(inner) => {
+                DatabaseConnection::MockDatabaseConnection(Arc::clone(inner))
+            }
+            other => panic!("expected a mock connection, got {other:?}"),
+        };
+
+        // The source is bound at construction to owner A (the server-startup
+        // BUDGET_USER_EMAIL pin), but the call is made on behalf of a
+        // DIFFERENT authenticated caller, B — exactly what happens when a
+        // second provisioned user logs in against the single shared
+        // `PortfolioState`.
+        let repo = ManualCashBalanceSource::new(db, owner_a);
+        let balance = CashBalance {
+            account_label: "Ally Savings".to_owned(),
+            balance: Money::from_minor(99_999_900),
+            reserved: false,
+        };
+        repo.upsert(caller_b, &balance).await.unwrap();
+
+        let bound_uuids: Vec<Uuid> = log_handle
+            .into_transaction_log()
+            .iter()
+            .flat_map(sea_orm::Transaction::statements)
+            .filter_map(|s| s.values.as_ref())
+            .flat_map(|values| values.0.iter())
+            .filter_map(|v| match v {
+                Value::Uuid(Some(u)) => Some(**u),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            bound_uuids.contains(&caller_b.value()),
+            "the write must be scoped to the authenticated caller's user_id"
+        );
+        assert!(
+            !bound_uuids.contains(&owner_a.value()),
+            "the write must NEVER fall back to the server-startup-pinned owner's user_id"
+        );
     }
 
     // -- Per-account upsert planner (§2.7/§6, ORCH-NEW-PATH-TESTS-1) ----------

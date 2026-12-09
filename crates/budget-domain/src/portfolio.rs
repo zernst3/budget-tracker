@@ -130,6 +130,14 @@ pub struct PriceQuote {
     pub provenance: PriceProvenance,
     /// When the price was observed, UTC-anchored (`ARCH-UTC-TIMESTAMPS-1`).
     pub as_of: DateTime<Utc>,
+    /// Per-share daily dollar change (e.g. Finnhub `d`), when provided by the
+    /// quote source.
+    #[serde(default)]
+    pub daily_change: Option<Money>,
+    /// Daily percentage change (e.g. Finnhub `dp`, e.g. `1.25` for `+1.25%`),
+    /// when provided by the quote source.
+    #[serde(default)]
+    pub daily_change_pct: Option<Decimal>,
 }
 
 // ===========================================================================
@@ -871,7 +879,7 @@ mod tests {
             let encoded = serde_json::to_string(&variant);
             let decoded = encoded
                 .as_deref()
-                .map_err(|e| e.to_string())
+                .map_err(std::string::ToString::to_string)
                 .and_then(|s| serde_json::from_str::<Confidence>(s).map_err(|e| e.to_string()));
             assert_eq!(decoded, Ok(variant));
         }

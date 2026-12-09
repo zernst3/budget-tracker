@@ -83,6 +83,10 @@ pub struct Model {
     /// Income smoothing buffer for `smoothed` mode. Dormant for Zach (semimonthly → always 2/mo).
     /// NUMERIC — never f64 (`BUDGET-MONEY-1`).
     pub smoothing_buffer: Decimal,
+    /// Optional exact monthly net pay override (e.g. `$5,836.03` when two
+    /// semimonthly paychecks are unequal due to commuter benefit deductions).
+    /// NUMERIC — never f64 (`BUDGET-MONEY-1`, m0011).
+    pub monthly_amount_override: Option<Decimal>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -124,6 +124,29 @@ impl AuthService {
         Ok(user.id)
     }
 
+    /// Verify the password alone: the first sign-in step
+    /// ([`budget_domain::login_code`]). The second step (an emailed code, or
+    /// the authenticator code) is [`LoginCodeService::verify`]; only after
+    /// both does the caller write a signed-in session.
+    ///
+    /// Same anti-enumeration and equal-timing behavior as
+    /// [`AuthService::verify_login`].
+    ///
+    /// # Errors
+    /// - [`AuthError::InvalidCredentials`] on an unknown email or wrong password.
+    /// - [`AuthError::PasswordHashing`] on an engine fault (corrupt stored hash).
+    /// - [`AuthError::Repository`] on a persistence failure.
+    pub async fn verify_password(&self, email: &str, password: &str) -> Result<UserId, AuthError> {
+        let Some(user) = self.users.find_by_email(email).await? else {
+            let _ = self.passwords.verify(password, DUMMY_ARGON2_HASH);
+            return Err(AuthError::InvalidCredentials);
+        };
+        if !self.passwords.verify(password, &user.password_hash)? {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok(user.id)
+    }
+
     /// Enroll (or re-enroll) the user's mandatory TOTP second factor.
     ///
     /// Generates a fresh secret + `otpauth://` provisioning URI, persists the
@@ -274,6 +297,10 @@ fn now() -> chrono::DateTime<chrono::Utc> {
 /// It is a hash of a random throwaway value; nothing authenticates against it.
 const DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$\
 c29tZXNhbHRzb21lc2FsdA$cGxhY2Vob2xkZXJoYXNocGxhY2Vob2xkZXJoYXNo";
+
+pub mod login_code;
+
+pub use login_code::{CodeDelivery, LoginCodeService};
 
 #[cfg(test)]
 mod tests;

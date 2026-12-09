@@ -19,6 +19,7 @@ use chrono::NaiveDate;
 use crate::account::Account;
 use crate::budget::Budget;
 use crate::category::Category;
+use crate::data_source::DataSourceModes;
 use crate::error::RepositoryError;
 use crate::fund::Fund;
 use crate::ids::PositionId;
@@ -57,6 +58,40 @@ pub trait UserRepository: Send + Sync {
     /// # Errors
     /// [`RepositoryError`] on any persistence failure.
     async fn save(&self, user: &User, uow: Option<&dyn UnitOfWork>) -> Result<(), RepositoryError>;
+}
+
+/// Persistence for the per-user [`DataSourceModes`] switches (stored on the
+/// `users` row, migration m0015). Kept separate from [`UserRepository`] so the
+/// auth-path `User` aggregate does not grow preference fields every login reads.
+#[async_trait]
+pub trait DataSourceModeRepository: Send + Sync {
+    /// The user's current modes. An unknown user yields
+    /// [`RepositoryError::NotFound`] (never a silent CSV default).
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure or unknown user.
+    async fn get(&self, user_id: UserId) -> Result<DataSourceModes, RepositoryError>;
+
+    /// Persist both switches for `user_id`. Switching the Ledger from CSV to
+    /// Plaid also stamps today's `America/New_York` date as the Ledger cutover
+    /// ([`Self::ledger_plaid_since`], migration m0017); switching back keeps it.
+    ///
+    /// # Errors
+    /// [`RepositoryError::NotFound`] when no such user exists; any other
+    /// [`RepositoryError`] on persistence failure.
+    async fn set(&self, user_id: UserId, modes: DataSourceModes) -> Result<(), RepositoryError>;
+
+    /// The date the Ledger was last switched to Plaid (`None` before the first
+    /// switch). Plaid transactions dated before it are skipped so CSV-imported
+    /// rows are never imported twice (`docs/PLAID_SYNC_DESIGN.md` §2.7).
+    ///
+    /// # Errors
+    /// [`RepositoryError::NotFound`] for an unknown user; any other
+    /// [`RepositoryError`] on persistence failure.
+    async fn ledger_plaid_since(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<chrono::NaiveDate>, RepositoryError>;
 }
 
 /// Persistence for the [`Budget`] aggregate and its [`Category`] children
@@ -235,6 +270,45 @@ pub trait TransactionRepository: Send + Sync {
         &self,
         user_id: UserId,
     ) -> Result<Vec<Transaction>, RepositoryError>;
+
+    /// Every OPEN pending charge for a user, the candidates a closed (`Settled`)
+    /// CSV/bank row may settle in `/pending` triage (`BUDGET-NO-DOUBLE-CHARGE-1`):
+    /// rows with `status = 'pending'` (categorized or not, never a rollover or
+    /// transfer) plus unmatched `status = 'expected'` placeholders. Ordered by date
+    /// ascending and scoped to `user_id`.
+    ///
+    /// The default implementation fails loudly so an in-memory test fake that has
+    /// not opted in can never silently report "no pending charges".
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure (or, for the default
+    /// implementation, always).
+    async fn list_open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        let _ = user_id;
+        Err(RepositoryError::Database(
+            "list_open_pending_charges is not supported by this repository".to_owned(),
+        ))
+    }
+
+    /// Every held-money row for a user (`held_label IS NOT NULL`, migration m0018,
+    /// `docs/PLAID_SYNC_DESIGN.md` §2.11), ordered by date ascending. Grouped by
+    /// label, their sums are the balances still held.
+    ///
+    /// The default implementation fails loudly, like
+    /// [`Self::list_open_pending_charges`].
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure (or, for the default
+    /// implementation, always).
+    async fn list_held(&self, user_id: UserId) -> Result<Vec<Transaction>, RepositoryError> {
+        let _ = user_id;
+        Err(RepositoryError::Database(
+            "list_held is not supported by this repository".to_owned(),
+        ))
+    }
 
     /// All transactions assigned to a category within a month — the input to the
     /// fixed-category spent predicate (`BUDGET-NO-DOUBLE-CHARGE-1`).
@@ -656,11 +730,21 @@ pub trait PositionRepository: PositionSource {
 /// single write is an upsert.
 #[async_trait]
 pub trait CashBalanceRepository: CashBalanceSource {
-    /// Insert or update a cash balance for the user, keyed by account label.
+    /// Insert or update a cash balance for `user_id`, keyed by account label
+    /// (`user_id`-scoped, `SPEC §9.1` defense in depth — mirrors
+    /// [`PositionRepository::delete`]/[`PositionRepository::set_drip_enabled`]).
+    /// The domain [`CashBalance`](crate::portfolio::CashBalance) itself carries
+    /// no `user_id` (`BUDGET-CASH-1`), so the CALLER'S authenticated identity
+    /// must be threaded through explicitly on every write — an implementation
+    /// must never substitute a `user_id` fixed at construction time.
     ///
     /// # Errors
     /// [`RepositoryError`] on any persistence failure.
-    async fn upsert(&self, balance: &crate::portfolio::CashBalance) -> Result<(), RepositoryError>;
+    async fn upsert(
+        &self,
+        user_id: UserId,
+        balance: &crate::portfolio::CashBalance,
+    ) -> Result<(), RepositoryError>;
 }
 
 /// The `dividend_events` ticker-keyed cache (`REPO-1`, Phase 7 `m0008`).

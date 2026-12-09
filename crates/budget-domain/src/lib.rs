@@ -22,14 +22,19 @@
 pub mod account;
 pub mod auth;
 pub mod budget;
+pub mod carryover;
 pub mod category;
+pub mod data_source;
 pub mod enums;
 pub mod error;
+pub mod external_sync;
 pub mod fund;
 pub mod ids;
+pub mod login_code;
 pub mod money;
 pub mod month;
 pub mod paycheck_config;
+pub mod pending_match;
 pub mod plaid_api;
 pub mod plaid_item;
 pub mod portfolio;
@@ -51,13 +56,20 @@ pub use auth::{
     WebauthnCredentialRepository,
 };
 pub use budget::Budget;
+pub use carryover::{CarryoverCorrector, RowChange};
 pub use category::Category;
+pub use data_source::DataSourceModes;
 pub use enums::{
     AccountType, Cadence, CategoryGrp, FundKind, IncomeKind, IncomeMode, MonthStatus,
     ObligationSource, ObligationStatus, PaycheckType, SettleType, SurplusRouting,
     TransactionSource, TransactionStatus,
 };
 pub use error::{DomainError, RepositoryError, ValidationError};
+pub use external_sync::{
+    BalanceDriftAssessment, DRIFT_PCT_THRESHOLD, DRIFT_USD_THRESHOLD, ExternalConnectionStatus,
+    ExternalSyncConnection, ExternalSyncConnectionId, ExternalSyncConnectionRepository,
+    ExternalSyncProvider, STALE_SYNC_DAYS, evaluate_balance_drift,
+};
 pub use fund::Fund;
 pub use ids::{
     AccountId, BudgetId, CategoryId, CategoryKey, DividendEventId, DripApplicationId, FundId,
@@ -80,15 +92,17 @@ pub use portfolio::{
     ReviewTerminalState, ShareProvenance, Ticker, UnverifiedReason, ValidationOutcome,
 };
 pub use predicates::{
-    FixedSettlement, counts_in_budget, counts_in_month_expense_remaining, envelope_category_spent,
-    fixed_category_spent, plaid_category_suggests_transfer,
+    FixedSettlement, counts_in_actual, counts_in_budget, counts_in_month_expense_remaining,
+    effective_pending_month_date, envelope_category_spent, fixed_category_spent,
+    last_business_day_of_month, plaid_category_suggests_income, plaid_category_suggests_transfer,
 };
 pub use projections::{CategorySpent, MonthNet};
 pub use repayment_obligation::RepaymentObligation;
 pub use repositories::{
-    BudgetRepository, CashBalanceRepository, DividendEventCache, DripApplicationRepository,
-    FundRepository, MonthRepository, PaycheckConfigRepository, PlaidItemRepository,
-    PositionRepository, ReviewRunRepository, TransactionRepository, UserRepository,
+    BudgetRepository, CashBalanceRepository, DataSourceModeRepository, DividendEventCache,
+    DripApplicationRepository, FundRepository, MonthRepository, PaycheckConfigRepository,
+    PlaidItemRepository, PositionRepository, ReviewRunRepository, TransactionRepository,
+    UserRepository,
 };
 pub use transaction::Transaction;
 pub use uow::{UnitOfWork, UowFuture, UowProvider, UowProviderExt};

@@ -131,10 +131,11 @@ pub async fn require_authed_user() -> Result<AuthedServerUser, ServerFnError> {
         .await
         .map_err(|_| unauthorized())?;
 
-    // 2. The authenticated user id the login path wrote. Absent -> not logged
+    // 2. The authenticated user id the sign-in wrote. Absent -> not signed
     //    in -> 401.
-    let user_id: UserId = session
-        .get(SESSION_USER_ID_KEY)
+    //    A sign-in lasts 24 hours from when it completed; an older one is
+    //    erased and treated as signed out.
+    let user_id: UserId = budget_infrastructure::signed_in_user(&session, chrono::Utc::now())
         .await
         .map_err(|_| unauthorized())?
         .ok_or_else(unauthorized)?;

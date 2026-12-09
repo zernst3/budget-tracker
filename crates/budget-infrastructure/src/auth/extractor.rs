@@ -35,7 +35,7 @@ use budget_domain::ids::UserId;
 use budget_domain::repositories::UserRepository;
 use budget_domain::user::User;
 
-use crate::auth::session::SESSION_USER_ID_KEY;
+use crate::auth::session::signed_in_user;
 
 /// Application state the [`AuthedUser`] extractor needs: a handle to load the
 /// authenticated user.
@@ -108,8 +108,9 @@ where
 
         // The login path stored the authenticated user id under this key. No
         // value -> not logged in -> 401, no data.
-        let user_id: UserId = session
-            .get(SESSION_USER_ID_KEY)
+        // Sign-ins last 24 hours from when they completed; an older one is
+        // erased and treated as signed out.
+        let user_id: UserId = signed_in_user(&session, chrono::Utc::now())
             .await
             .map_err(|_| StatusCode::UNAUTHORIZED)?
             .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -169,7 +170,7 @@ mod tests {
     use budget_domain::validated::Email;
 
     use super::{AuthState, AuthedUser};
-    use crate::auth::session::SESSION_USER_ID_KEY;
+    use crate::auth::session::mark_signed_in;
 
     /// An in-memory user repo so the harness needs no Postgres. Holds the single
     /// user (`SPEC §9`), returned only on an id match.
@@ -232,8 +233,7 @@ mod tests {
     /// only path that mints identity, mirroring what `AuthService` does on a
     /// successful login.
     async fn login(session: Session, user_id: UserId) -> Result<(), StatusCode> {
-        session
-            .insert(SESSION_USER_ID_KEY, user_id)
+        mark_signed_in(&session, user_id, chrono::Utc::now())
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }

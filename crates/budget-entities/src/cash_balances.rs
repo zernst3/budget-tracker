@@ -15,7 +15,7 @@
 //! (`uq_cash_balances_user_account`, `ix_cash_balances_user_id` in m0007); the
 //! entity macro cannot express a composite unique, so it is documented here.
 //!
-//! Per ENTITIES-4 the `Relation::User` belongs_to is declared on this side with
+//! Per ENTITIES-4 the `Relation::User` `belongs_to` is declared on this side with
 //! `ON DELETE Cascade`.
 
 use sea_orm::entity::prelude::*;

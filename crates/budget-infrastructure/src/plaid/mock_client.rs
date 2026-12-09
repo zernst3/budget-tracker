@@ -241,8 +241,8 @@ mod tests {
         assert_eq!(p3.removed[0], "mock-txn-0002-gas");
         assert_eq!(
             p3.added.len(),
-            3,
-            "page 3 adds coffee + both legs of the credit-card payment (D10)"
+            4,
+            "page 3 adds coffee + both legs of the credit-card payment (D10) + a points redemption (D11)"
         );
         assert_eq!(p3.next_cursor, "mock-cursor-after-page-3");
 
@@ -287,6 +287,27 @@ mod tests {
             cc_payment_credit.plaid_category.as_deref(),
             Some("LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"),
             "card-side credit plaid_category must match the D10 trigger value"
+        );
+
+        // D11 points-redemption row: a card statement credit that is INCOME, not an
+        // expense offset. Negative Plaid amount (inflow convention) → flips to a
+        // positive internal inflow; plaid_category drives suggested_income=true in the
+        // triage inbox (BUDGET-POINTS-INCOME-1).
+        let points = p3
+            .added
+            .iter()
+            .find(|t| t.transaction_id == "mock-txn-0009-points-redemption")
+            .unwrap();
+        assert_eq!(
+            points.amount,
+            Decimal::new(-2_500, 2),
+            "points redemption: negative Plaid amount (inflow convention → +$25 income)"
+        );
+        assert!(!points.pending, "points redemption is settled");
+        assert_eq!(
+            points.plaid_category.as_deref(),
+            Some("INCOME_OTHER_INCOME"),
+            "points-redemption plaid_category must match a D11 income-suggest value"
         );
 
         // --- Terminal: any cursor past the end -> empty steady-state. ---------

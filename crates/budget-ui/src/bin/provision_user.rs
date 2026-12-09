@@ -2,10 +2,10 @@
 //! `BUDGET-AUTH-GATE-1`).
 //!
 //! There is NO public signup. The single user (Zach) is provisioned out of band
-//! by this admin CLI: it hashes the password with Argon2id, enrolls a mandatory
-//! TOTP secret, and writes the one `users` row. It then prints the TOTP
-//! provisioning URI so it can be added to an authenticator app (the only place
-//! the secret is surfaced).
+//! by this admin CLI: it hashes the password with Argon2id and writes the one
+//! `users` row. No authenticator (TOTP) secret is created: the second sign-in
+//! step is the emailed code. Re-running clears any secret left from older
+//! versions.
 //!
 //! This is a `[[bin]]` under the EXISTING `budget-infrastructure` crate (it owns
 //! the Postgres repositories, the Argon2 hasher, and the TOTP engine), NOT a new
@@ -23,7 +23,7 @@
 //! ```
 //!
 //! Idempotent on re-run: provisioning an email that already exists UPDATES that
-//! user's password + TOTP (the `users` upsert keys on the primary key, and the
+//! user's password (the `users` upsert keys on the primary key, and the
 //! email lookup finds the existing row), rather than creating a duplicate.
 
 // Binary edge: anyhow is permitted here (RUST-DOMAIN-4 reserves it for app
@@ -35,17 +35,18 @@ use std::env;
 use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, Utc};
 
-use budget_domain::auth::{PasswordHasher, TotpService};
+use budget_domain::auth::PasswordHasher;
 use budget_domain::ids::UserId;
 use budget_domain::repositories::UserRepository;
 use budget_domain::user::User;
 use budget_domain::validated::Email;
 
-use budget_infrastructure::auth::{Argon2idHasher, Rfc6238TotpService};
+use budget_infrastructure::auth::Argon2idHasher;
 use budget_infrastructure::{PostgresUserRepository, run_pending_migrations};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
     let database_url = env::var("DATABASE_URL")
         .context("DATABASE_URL must be set (the Neon connection string)")?;
     let email_raw = env::var("PROVISION_EMAIL").context("PROVISION_EMAIL must be set")?;
@@ -73,7 +74,6 @@ async fn main() -> Result<()> {
 
     let users = PostgresUserRepository::new(db);
     let hasher = Argon2idHasher::new();
-    let totp = Rfc6238TotpService::new();
 
     // Upsert by email: reuse the existing user id if one is already provisioned
     // (idempotent re-run resets credentials rather than duplicating).
@@ -87,15 +87,13 @@ async fn main() -> Result<()> {
     let password_hash = hasher
         .hash(&password)
         .map_err(|e| anyhow::anyhow!("hashing password: {e}"))?;
-    let enrollment = totp
-        .enroll(email.as_str())
-        .map_err(|e| anyhow::anyhow!("enrolling TOTP: {e}"))?;
 
     let user = User {
         id: user_id,
         email,
         password_hash,
-        totp_secret: Some(enrollment.secret),
+        // No authenticator secret: the emailed code is the second step.
+        totp_secret: None,
         tracking_start_date,
         created_at,
     };
@@ -113,12 +111,9 @@ async fn main() -> Result<()> {
     println!("email: {email_raw}");
     println!("tracking_start_date: {tracking_start_date}");
     println!();
-    println!("Add this TOTP to your authenticator app (scan or paste the URI):");
-    println!("{}", enrollment.provisioning_uri);
-    println!();
     println!(
-        "Passkeys (biometric login) are registered later from the logged-in UI; \
-         TOTP above is the mandatory fallback factor."
+        "Sign in with this password plus the emailed code; register a passkey \
+         from the signed-in UI."
     );
 
     Ok(())

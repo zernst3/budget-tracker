@@ -47,6 +47,11 @@ pub mod views;
 // clean regardless; the feature gate just strips the server bodies on the client.
 // The `budget-server` host builds it and mounts it as an Axum `Extension` layer.
 #[cfg(feature = "server")]
+pub mod backup;
+#[cfg(feature = "server")]
+pub mod finnhub_ws;
+
+#[cfg(feature = "server")]
 pub mod server_state;
 
 // The native Axum host wiring (connections -> migrations -> state -> router).
@@ -126,6 +131,15 @@ pub fn App() -> Element {
         });
     }
 
+    // Phone-width "Key columns" setting (RUST-DIOXUS-4): one context for every
+    // wide table. Its class on the root div drives the CSS column collapse.
+    let key_cols = components::key_columns::use_key_columns_provider();
+    let root_class = if (key_cols.enabled)() {
+        components::key_columns::ROOT_CLASS
+    } else {
+        ""
+    };
+
     rsx! {
         // Document head metadata for the PWA (manifest link, theme color, icons).
         // These render in the HTML <head> on SSR and are preserved on hydration.
@@ -146,6 +160,6 @@ pub fn App() -> Element {
         document::Meta { name: "apple-mobile-web-app-title", content: "Budget" }
 
         // Router mounts the page views.
-        Router::<Route> {}
+        div { class: "{root_class}", Router::<Route> {} }
     }
 }

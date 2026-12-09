@@ -181,6 +181,12 @@ pub struct DripCatchUpService {
     applications: Arc<dyn DripApplicationRepository>,
     balances: Arc<dyn CashBalanceRepository>,
     config: DripConfig,
+    /// In-memory 24-hour throttle per ticker for trailing-12-month dividend
+    /// backfill so non-dividend tickers are not re-queried on 60s price refreshes.
+    last_trailing_check: std::sync::Mutex<HashMap<String, DateTime<Utc>>>,
+    /// In-memory 15-minute throttle per `(ticker, since)` for `catch_up_position`
+    /// so 1-second live quote ticks never re-query Tiingo/Yahoo over HTTP.
+    last_catchup_fetch: std::sync::Mutex<HashMap<(String, NaiveDate), DateTime<Utc>>>,
 }
 
 impl DripCatchUpService {
@@ -201,6 +207,69 @@ impl DripCatchUpService {
             applications,
             balances,
             config,
+            last_trailing_check: std::sync::Mutex::new(HashMap::new()),
+            last_catchup_fetch: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Ensure the `dividend_events` cache has trailing 12-month dividend history
+    /// for each distinct ticker (throttled to once per 24 hours per ticker to
+    /// respect free-tier Tiingo/Yahoo rate limits; fetched sequentially to avoid
+    /// burst `429` rejections, and non-fatal per ticker so an unpriced 401(k)
+    /// CIT fund never blocks other holdings).
+    pub async fn ensure_trailing_12m_dividends(&self, tickers: &[Ticker], now: DateTime<Utc>) {
+        use std::collections::BTreeSet;
+
+        let since = now.date_naive() - chrono::Duration::days(365);
+        let cutoff = now - chrono::Duration::hours(24);
+
+        let mut unique: Vec<Ticker> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for t in tickers {
+            if seen.insert(t.as_str().to_owned()) {
+                unique.push(t.clone());
+            }
+        }
+
+        // Filter out tickers already successfully checked within the last 24 hours.
+        let to_check: Vec<Ticker> = {
+            let guard = self
+                .last_trailing_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            unique
+                .into_iter()
+                .filter(|t| guard.get(t.as_str()).is_none_or(|ts| *ts < cutoff))
+                .collect()
+        };
+        if to_check.is_empty() {
+            return;
+        }
+
+        // Fetch sequentially (never a 25-request burst that triggers Yahoo/Tiingo 429).
+        // Only record a ticker in `last_trailing_check` when the cache already has
+        // events or the upstream call returned `Ok`, so transient 429s retry later.
+        for ticker in to_check {
+            if let Ok(cached) = self.cache.find_since(&ticker, since).await
+                && !cached.is_empty()
+            {
+                let mut guard = self
+                    .last_trailing_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.insert(ticker.as_str().to_owned(), now);
+                continue;
+            }
+            if let Ok(fetched) = self.dividends.dividends_since(&ticker, since).await {
+                if !fetched.is_empty() {
+                    let _ = self.cache.upsert_many(&fetched).await;
+                }
+                let mut guard = self
+                    .last_trailing_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.insert(ticker.as_str().to_owned(), now);
+            }
         }
     }
 
@@ -219,17 +288,51 @@ impl DripCatchUpService {
         position: &Position,
     ) -> Result<DripCatchUpResult, ServiceError> {
         let since = position.baseline_as_of.date_naive();
+        let now_fetch = Utc::now();
+        let today = now_fetch.date_naive();
 
-        // 1. Cache-through dividend fetch: read cache, fetch the source, refresh
-        // the cache, then read the union from cache (so the source's results are
-        // available even on the first call this run).
-        let fetched = self
-            .dividends
-            .dividends_since(&position.ticker, since)
-            .await
-            .map_err(|e| ServiceError::AdvisorTransport(e.to_string()))?;
-        if !fetched.is_empty() {
-            self.cache.upsert_many(&fetched).await?;
+        // 1. Cache-through dividend fetch: when the baseline is already from
+        // today (or the future), no dividend can have pay_date > baseline_as_of
+        // yet — skip external API calls so we never burn Tiingo's 50/hr quota.
+        // Also throttle per `(ticker, since)` to 15 minutes so 1-second live
+        // quote ticks never block on external Tiingo/Yahoo HTTP calls.
+        let fetch_key = (position.ticker.as_str().to_owned(), since);
+        let should_fetch = since < today && {
+            let guard = self
+                .last_catchup_fetch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(&fetch_key)
+                .is_none_or(|ts| (now_fetch - *ts).num_seconds() >= 900)
+        };
+        if should_fetch {
+            match self
+                .dividends
+                .dividends_since(&position.ticker, since)
+                .await
+            {
+                Ok(fetched) => {
+                    if !fetched.is_empty() {
+                        self.cache.upsert_many(&fetched).await?;
+                    }
+                    let mut guard = self
+                        .last_catchup_fetch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.insert(fetch_key, now_fetch);
+                }
+                Err(e) => {
+                    // Back off for 5 minutes on rate-limit / transient network error
+                    // so 1-second live quote updates stay sub-100ms using cached events.
+                    let mut guard = self
+                        .last_catchup_fetch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.insert(fetch_key, now_fetch - chrono::Duration::seconds(600));
+                    return Err(ServiceError::AdvisorTransport(e.to_string()));
+                }
+            }
         }
         let events = self.cache.find_since(&position.ticker, since).await?;
 
@@ -329,11 +432,11 @@ impl DripCatchUpService {
             balance: current + amount,
             reserved,
         };
-        self.balances.upsert(&updated).await?;
+        self.balances.upsert(position.user_id, &updated).await?;
         Ok(())
     }
 
-    /// Current shares = baseline + Σ shares_added over the persisted chain for
+    /// Current shares = baseline + Σ `shares_added` over the persisted chain for
     /// applications with `pay_date > baseline_as_of` (`BUDGET-ROLLOVER-INTEGRITY-1`).
     async fn current_shares(&self, position: &Position) -> Result<Decimal, ServiceError> {
         let since = position.baseline_as_of.date_naive();

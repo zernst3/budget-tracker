@@ -14,14 +14,26 @@
 //!
 //! Phase B4 adds the `ensure_month` lazy-init server function.
 
-pub mod account;
+pub mod annual_actuals;
+pub mod assistant;
 pub mod auth;
+pub mod backup;
+pub mod budget_settings;
+pub mod csv_import;
+pub mod data_source;
 mod health;
 pub mod ledger;
 pub mod ledger_edit;
 pub mod month_view;
 pub mod passkey;
+pub mod plaid_vault_sync;
+pub mod portfolio_assistant;
+pub mod portfolio_csv;
+pub mod portfolio_intake;
+pub mod portfolio_payroll;
 pub mod portfolio_review;
+pub mod signin;
+pub mod split_hold;
 pub mod triage;
 
 // The AuthedUser gate (`BUDGET-AUTH-GATE-1`) is server-only: it extracts the
@@ -30,26 +42,72 @@ pub mod triage;
 #[cfg(feature = "server")]
 pub mod gate;
 
-pub use account::{TotpEnrollmentDto, totp_enrollment};
-pub use auth::{LoginRequest, current_user, login, logout};
+pub use assistant::{
+    AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,
+    confirm_budget_action, propose_budget_action,
+};
+pub use auth::{current_user, local_login, local_login_available, logout};
+pub use backup::{
+    BackupFileDto, BackupStatusDto, ManualBackupResultDto, get_backup_status, trigger_manual_backup,
+};
+pub use budget_settings::{
+    AddCategoryRequest, BudgetCategorySettingDto, BudgetSettingsDto, BudgetVersionSummaryDto,
+    IncomeSettingDto, StartNewBudgetRequest, UpdateCategorySettingRequest, add_category,
+    get_budget_settings, restore_category, retire_category, save_category_setting,
+    save_monthly_income, start_new_budget_version,
+};
+pub use csv_import::{CsvScanResultDto, UploadedCsvFileDto, scan_bank_csv_folder, upload_bank_csv};
+pub use data_source::{DataSourceModesDto, get_data_source_modes, set_data_source_modes};
 pub use health::health;
 pub use ledger::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, LedgerTransactionDto, MonthLedgerDto,
     get_envelope_summary, get_month_ledger,
 };
-pub use ledger_edit::{InlineEditRequest, InlineEditResult, update_transaction_inline};
+pub use ledger_edit::{
+    InlineEditRequest, InlineEditResult, delete_ledger_transaction, set_transaction_transfer,
+    update_transaction_inline,
+};
 pub use month_view::ensure_month;
 pub use passkey::{
-    finish_passkey_authentication, finish_passkey_registration, start_passkey_authentication,
-    start_passkey_registration,
+    PasskeySummaryDto, finish_passkey_authentication, finish_passkey_registration, list_passkeys,
+    start_passkey_authentication, start_passkey_registration,
+};
+pub use plaid_vault_sync::{
+    PlaidVaultStatusDto, PlaidVaultSyncResultDto, plaid_vault_sync_status,
+    sync_plaid_vault_accounts,
+};
+pub use portfolio_assistant::{
+    PortfolioActionDto, PortfolioAssistantConfirmDto, PortfolioAssistantProposalDto,
+    confirm_portfolio_action, propose_portfolio_action,
+};
+pub use portfolio_intake::{
+    ApplyTradeResultDto, BaselineDiffRowDto, BaselineProposalDto, PortfolioBatchUploadResultDto,
+    TradeActionPreviewDto, TradeProposalDto, UploadedPortfolioCsvDto, apply_trade_confirmation,
+    propose_account_baseline, propose_trade_confirmation, upload_portfolio_csv_batch,
+};
+pub use portfolio_payroll::{
+    AccountConfigUpdateDto, ApplyPayrollResultDto, BrokerageConnectionDto,
+    PayrollContributionSettingDto, ReauthStartDto, apply_pending_payroll_contributions,
+    get_brokerage_connections, get_payroll_contribution_settings,
+    save_payroll_contribution_setting, save_portfolio_account_configs, start_brokerage_reauth,
 };
 pub use portfolio_review::{
-    AddPositionDto, CashBalanceDto, ClaimDto, NetWorthDto, PORTFOLIO_REVIEW_DISCLAIMER,
-    PortfolioSnapshotDto, PositionDto, PricedPositionDto, RecommendationDto, ReviewResultDto,
-    ReviewTerminalStateDto, ValidationBadgeDto, add_position, delete_position, edit_position,
-    list_cash_balances, list_positions, portfolio_snapshot, run_review, upsert_cash_balance,
+    AccountSummaryRowDto, AddPositionDto, CashBalanceDto, ClaimDto, NetWorthDto,
+    PORTFOLIO_REVIEW_DISCLAIMER, PortfolioCsvScanDto, PortfolioSnapshotDto, PositionDto,
+    PricedPositionDto, RecommendationDto, ReviewResultDto, ReviewTerminalStateDto,
+    ValidationBadgeDto, add_position, delete_position, edit_position, list_cash_balances,
+    list_positions, portfolio_snapshot, run_review, scan_portfolio_csv_folder,
+    set_account_drip_enabled, upsert_cash_balance,
+};
+pub use signin::{CodeEmail, SecondStep, finish_signin, send_login_code, start_password_signin};
+pub use split_hold::{
+    HeldBalanceDto, HeldRowDto, hold_transaction, list_held_balances, split_transaction,
+    undo_split_or_hold,
 };
 pub use triage::{
-    FundDto, PendingRowDto, PullResultDto, TreatmentDto, TriageRequestDto, TriageResultDto,
-    get_pending_inbox, list_funds, pull, triage_transaction,
+    AutoFillTriageResultDto, FundDto, OpenPendingChargeDto, PastePendingResultDto, PendingRowDto,
+    PullResultDto, TreatmentDto, TriageRequestDto, TriageResultDto, TriageSuggestionDto,
+    get_pending_inbox, import_pasted_pending, list_funds, list_open_pending_charges,
+    list_pre_plaid_pending_charges, pull, remove_pre_plaid_pending_charge, suggest_pending_triage,
+    triage_transaction,
 };

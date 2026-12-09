@@ -56,12 +56,12 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use chrono_tz::America::New_York;
 
 use budget_domain::RepositoryError;
-use budget_domain::enums::{MonthStatus, TransactionSource, TransactionStatus};
+use budget_domain::enums::{IncomeKind, MonthStatus, TransactionSource, TransactionStatus};
 use budget_domain::error::DomainError;
 use budget_domain::ids::{MonthId, UserId};
 use budget_domain::money::Money;
 use budget_domain::month::Month;
-use budget_domain::predicates::{counts_in_budget, counts_in_month_expense_remaining};
+use budget_domain::predicates::{counts_in_actual, counts_in_month_expense_remaining};
 use budget_domain::repositories::{
     BudgetRepository, FundRepository, MonthRepository, TransactionRepository,
 };
@@ -121,8 +121,24 @@ fn expense_remaining_sum(
 fn actual_income_sum(transactions: &[Transaction]) -> Money {
     transactions
         .iter()
-        .filter(|t| counts_in_budget(t.status))
+        .filter(|t| counts_in_actual(t.status))
         .filter(|t| t.is_income())
+        .map(|t| t.amount)
+        .sum()
+}
+
+/// The signed sum of budget-counting **BUDGETED** (paycheck) income rows only
+/// (`income_kind = Budgeted`), for the untrustworthy-income rollover guard
+/// (`BUDGET-POINTS-INCOME-1`). Only budgeted income is reconciled against
+/// `expected_income` and therefore distorted when the expectation is the unwired
+/// zero stub; `IncomeKind::New` (points/cashback/gifts) is a pure additive inflow
+/// that is correct even under the stub, so it is deliberately excluded here.
+#[must_use]
+fn budgeted_income_sum(transactions: &[Transaction]) -> Money {
+    transactions
+        .iter()
+        .filter(|t| counts_in_actual(t.status))
+        .filter(|t| t.income_kind == Some(IncomeKind::Budgeted))
         .map(|t| t.amount)
         .sum()
 }
@@ -372,16 +388,24 @@ impl MonthLifecycleService {
         // DRIFT_REPORT MUST-FIX #1, option b): the rolled-forward figure feeds a
         // COMMITTED rollover row. The D5 formula subtracts `expected_income` from
         // `actual_income`; while the income expectation is the unwired placeholder
-        // (`UnwiredIncomeStub`, expected_income == 0), any actual income row would
-        // roll forward inflated by the full income amount. No production path
-        // writes an income row today, so this never fires in the current phase —
-        // but if one ever does before real income wiring (B4) lands, refuse loudly
-        // rather than commit a wrong rollover. `month_net_for` itself is NOT
-        // guarded: it is also a pure read used by deficit-financing detection, and
-        // a read of an inflated figure is recoverable; a committed rollover is not.
+        // (`UnwiredIncomeStub`, expected_income == 0), a BUDGETED (paycheck) income
+        // row would roll forward inflated by the full paycheck (it is the term that
+        // is reconciled against `expected_income`, so a zero expectation distorts
+        // it). Refuse loudly in that case rather than commit a wrong rollover.
+        //
+        // NEW income (`IncomeKind::New` — a points/cashback redemption, gift, refund,
+        // bonus; `SPEC §4.8`/`§4.12`, `BUDGET-POINTS-INCOME-1`) is EXEMPT: it is a
+        // pure additive inflow with no expectation to reconcile against, so
+        // `actual - expected = actual - 0 = actual` is already the CORRECT figure
+        // even under the stub. Guarding on all income (the old `actual_income_sum`
+        // check) would let the D11 CountAsIncome triage — a real production path that
+        // writes a NEW income row — permanently brick month lazy-init for a user
+        // whose paycheck wiring is not yet live. `month_net_for` itself is NOT
+        // guarded: it is also a pure read used by deficit-financing detection, and a
+        // read of an inflated figure is recoverable; a committed rollover is not.
         if !self.income.is_trustworthy() {
             let prior_txns = self.transactions.list_for_month(prior.id).await?;
-            if !actual_income_sum(&prior_txns).is_zero() {
+            if !budgeted_income_sum(&prior_txns).is_zero() {
                 return Err(DomainError::UntrustworthyIncomeRollover {
                     year: prior.year,
                     month: prior.month,
@@ -427,7 +451,15 @@ impl MonthLifecycleService {
         let expected_income = self
             .income
             .expected_income(month.user_id, month.year, month.month);
-        let expense_remaining = expense_remaining_sum(&txns, &fund_ids, &buffer_financed_txn_ids);
+        // Exclude open unposted `expected` rows initiated on or after the last
+        // business day of `month`: they belong to the next month's Pending row
+        // and must not reduce this month's closing rollover.
+        let in_month_txns: Vec<Transaction> = txns
+            .into_iter()
+            .filter(|t| !is_pending_deferred_past_month(t, month.year, month.month))
+            .collect();
+        let expense_remaining =
+            expense_remaining_sum(&in_month_txns, &fund_ids, &buffer_financed_txn_ids);
 
         Ok(net_leftover(
             actual_income,
@@ -435,6 +467,21 @@ impl MonthLifecycleService {
             expense_remaining,
         ))
     }
+}
+
+/// Returns `true` when an open unposted transaction (`Pending`, or unmatched
+/// `Expected`) was initiated on or after the last US bank business day of
+/// `(year, month)` so its effective pending month is the following month.
+#[must_use]
+pub(crate) fn is_pending_deferred_past_month(t: &Transaction, year: i32, month: i32) -> bool {
+    let is_open_pending = t.status == TransactionStatus::Pending
+        || (t.status == TransactionStatus::Expected && !t.is_matched_placeholder());
+    if !is_open_pending {
+        return false;
+    }
+    let eff = budget_domain::effective_pending_month_date(t.date);
+    let eff_ym = (eff.year(), i32::try_from(eff.month()).unwrap_or(1));
+    eff_ym > (year, month)
 }
 
 /// Post a month's rollover transaction iff it is not already present
@@ -487,6 +534,9 @@ async fn post_rollover_if_absent(
         income_kind: None,
         is_rollover: true,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -514,7 +564,7 @@ async fn post_rollover_if_absent(
 /// TZ, so an instant just after midnight on the 1st in New York is correctly the
 /// new month even though it is still the prior day in UTC.
 #[must_use]
-fn year_month_in_home_tz(now: DateTime<Utc>) -> (i32, i32) {
+pub(crate) fn year_month_in_home_tz(now: DateTime<Utc>) -> (i32, i32) {
     let local = now.with_timezone(&New_York);
     (local.year(), i32::try_from(local.month()).unwrap_or(1))
 }

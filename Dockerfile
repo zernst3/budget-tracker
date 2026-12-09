@@ -1,52 +1,65 @@
-# Multi-stage build for the budget-tracker monolith.
+# syntax=docker/dockerfile:1
 #
-# The Dioxus fullstack app is ONE crate (crates/budget-ui, PORT-FULLSTACK-1):
-# it produces the native server binary `budget-server` (Axum + Dioxus server
-# functions + SSR host) AND the wasm client bundle. This Dockerfile is the
-# deploy spine for it (CI builds + pushes this image to GHCR, then Container
-# Apps pulls it).
+# The budget-tracker image: the Dioxus 0.7.9 fullstack bundle (the
+# `budget-server` binary + the wasm client in public/), the same pattern as
+# rust-portfolio and itinerary-app. Static assets (app.css, icons, manifest)
+# are compiled into the binary (crates/budget-ui/src/server.rs), so the image
+# needs only the binary and public/.
 #
-# NOTE: a full fullstack image must build BOTH the server bin and the wasm
-# client assets. The canonical tool is `dx bundle --platform web --release`
-# (the dioxus CLI), which emits the server bin + the public/ client bundle the
-# server serves. The plain `cargo build` below compiles the server bin only
-# (smoke check); switching the build to `dx bundle` + copying its output is the
-# remaining deploy-phase step. The `--bin budget-server` artifact path below is
-# already correct (the bin lives in the budget-ui package).
+# .dockerignore keeps .env, Terraform state and target/ out of the build.
 
-# ---- build stage ------------------------------------------------------------
-FROM rust:1.95-slim-bookworm AS builder
+###############################################################################
+# Builder
+###############################################################################
+FROM rust:trixie AS builder
+
+WORKDIR /build
+
+# rust-toolchain.toml pins the compiler (1.95.0); install it and the wasm
+# target before copying the source so this layer caches across code changes.
+COPY rust-toolchain.toml ./
+RUN rustup show active-toolchain \
+ && rustup target add wasm32-unknown-unknown
+
+# Prebuilt dx 0.7.9 matches Cargo.lock's dioxus 0.7.9.
+RUN curl -L --proto '=https' --tlsv1.2 -sSf \
+      https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash \
+ && cargo binstall -y dioxus-cli@0.7.9
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+# The in-app assistant compiles these two guides in (include_str!).
+COPY docs/USER_GUIDE.md docs/TECHNICAL_GUIDE.md ./docs/
+
+ENV CARGO_BUILD_JOBS=2 \
+    CARGO_INCREMENTAL=0
+RUN dx bundle --package budget-ui --bin budget-server --platform web --release
+
+###############################################################################
+# Runtime
+###############################################################################
+FROM debian:trixie-slim AS runtime
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tini tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 app
 
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# The binary and public/ must be siblings (dioxus-server serves exe/../public).
+COPY --from=builder /build/target/dx/budget-server/release/web/server /app/server
+COPY --from=builder /build/target/dx/budget-server/release/web/public /app/public
 
-COPY . .
-
-# Build the workspace in release (smoke check). For the real deploy image,
-# replace this with `dx bundle --platform web --release` so the wasm client
-# bundle is built alongside the `budget-server` bin (which lives in the
-# budget-ui package).
-RUN cargo build --release --bin budget-server
-
-# ---- runtime stage ----------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
-
-WORKDIR /app
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-ENV TZ=America/New_York
-
-# Copy the server binary once it exists (frontend phase):
-# COPY --from=builder /app/target/release/budget-server /usr/local/bin/budget-server
+# Month membership is computed in the home time zone (America/New_York).
+# Secure cookies are on: the container is only reached over HTTPS ingress.
+ENV PORT=8080 \
+    TZ=America/New_York \
+    SECURE_COOKIES=1 \
+    BACKUP_INTERVAL_SECS=0
 
 EXPOSE 8080
+USER app
 
-# CMD ["budget-server"]
-# Placeholder until the server binary lands; keeps the image buildable.
-CMD ["/bin/sh", "-c", "echo 'budget-tracker server binary not built yet (frontend phase)'; sleep infinity"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/app/server"]

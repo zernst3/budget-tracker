@@ -102,6 +102,7 @@ fn build_transaction(m: transactions::Model, amount: Money) -> Transaction {
         income_kind: m.income_kind.map(income_kind_to_domain),
         is_rollover: m.is_rollover,
         is_fund_draw: m.is_fund_draw,
+        is_carryover_correction: m.is_carryover_correction,
         matched_transaction_id: m.matched_transaction_id.map(TransactionId::new),
         comment: m.comment,
         // BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 / migration m0006: thread
@@ -111,6 +112,9 @@ fn build_transaction(m: transactions::Model, amount: Money) -> Transaction {
         // SPEC §4.11 / migration m0006: Plaid category string for triage
         // AUTO-SUGGEST. NULL for non-Plaid rows and pre-m0006 rows.
         plaid_category: m.plaid_category,
+        // Migration m0018: split parts and held money.
+        split_parent_id: m.split_parent_id.map(TransactionId::new),
+        held_label: m.held_label,
         created_at: m.created_at.with_timezone(&Utc),
         updated_at: m.updated_at.with_timezone(&Utc),
     }
@@ -243,6 +247,9 @@ pub fn plaid_dto_to_domain(
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         // A freshly-ingested Plaid row is never a matched placeholder.
         matched_transaction_id: None,
         // Plaid rows land without a user note; the user adds one later via
@@ -282,12 +289,16 @@ pub fn domain_to_active_model(v: &Transaction) -> transactions::ActiveModel {
         income_kind: Set(v.income_kind.map(income_kind_to_entity)),
         is_rollover: Set(v.is_rollover),
         is_fund_draw: Set(v.is_fund_draw),
+        is_carryover_correction: Set(v.is_carryover_correction),
         matched_transaction_id: Set(v.matched_transaction_id.map(|id| id.value())),
         comment: Set(v.comment.clone()),
         // BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 / migration m0006.
         is_transfer: Set(v.is_transfer),
         // SPEC §4.11 / migration m0006: Plaid category for triage AUTO-SUGGEST.
         plaid_category: Set(v.plaid_category.clone()),
+        // Migration m0018: split parts and held money.
+        split_parent_id: Set(v.split_parent_id.map(|id| id.value())),
+        held_label: Set(v.held_label.clone()),
         created_at: Set(v.created_at.into()),
         updated_at: Set(v.updated_at.into()),
     }
@@ -317,6 +328,9 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1 / migration m0006: default false.

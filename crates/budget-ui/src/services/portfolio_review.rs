@@ -54,7 +54,7 @@ pub struct PositionDto {
     pub ticker: String,
     /// Human label for the holding's account.
     pub account_label: String,
-    /// The account type as a snake_case string (`"investment"` etc.).
+    /// The account type as a `snake_case` string (`"investment"` etc.).
     pub account_type: String,
     /// Share count as a decimal string (a COUNT, not money — `BUDGET-MONEY-1`).
     pub shares: String,
@@ -72,7 +72,7 @@ pub struct AddPositionDto {
     pub ticker: String,
     /// Human label for the holding's account.
     pub account_label: String,
-    /// The account type as a snake_case string.
+    /// The account type as a `snake_case` string.
     pub account_type: String,
     /// Share count as a decimal string.
     pub shares: String,
@@ -90,6 +90,11 @@ pub struct UploadedPositionDto {
     pub shares: String,
     /// Optional cost basis as a decimal string.
     pub cost_basis: Option<String>,
+    /// Optional CSV-derived unit price (`market_value / shares`) stored as a
+    /// generalized fallback for holdings without a live market ticker (e.g.
+    /// 401(k) CIT funds), scaled by S&P 500 (`SPY`) swings since upload.
+    #[serde(default)]
+    pub unit_price: Option<String>,
 }
 
 /// The per-account upload payload (`§2.7/§6`): an `account_label` + the holdings
@@ -100,7 +105,7 @@ pub struct UploadedPositionDto {
 pub struct AccountUploadDto {
     /// The single account this upload reconciles (e.g. `"Brokerage"`).
     pub account_label: String,
-    /// The account type as a snake_case string (applied to NEW holdings).
+    /// The account type as a `snake_case` string (applied to NEW holdings).
     pub account_type: String,
     /// The holdings in this account (the confirmed baseline).
     pub positions: Vec<UploadedPositionDto>,
@@ -128,7 +133,7 @@ pub struct PricedPositionDto {
     pub ticker: String,
     /// Human account label.
     pub account_label: String,
-    /// Account type, snake_case.
+    /// Account type, `snake_case`.
     pub account_type: String,
     /// Share count as a decimal string.
     pub shares: String,
@@ -154,6 +159,68 @@ pub struct PricedPositionDto {
     /// the confirmed `Uploaded` baseline. The raw `ShareProvenance` discriminant
     /// never crosses to the client (`RUST-DIOXUS-10`).
     pub estimated_badge: Option<String>,
+    /// Adjusted cost basis as a decimal string; `None` when unrecorded.
+    #[serde(default)]
+    pub cost_basis: Option<String>,
+    /// Unrealized gain/loss (`market_value - cost_basis`) as a decimal string.
+    #[serde(default)]
+    pub unrealized_gain_loss: Option<String>,
+    /// Unrealized gain/loss % (`(mv - cb) / cb * 100`, 2 dp) as a decimal string.
+    #[serde(default)]
+    pub unrealized_gain_loss_pct: Option<String>,
+    /// Today's total dollar change for this holding (`shares * daily_change`).
+    #[serde(default)]
+    pub daily_change: Option<String>,
+    /// Today's percentage change (`daily_change_pct`, 2 dp).
+    #[serde(default)]
+    pub daily_change_pct: Option<String>,
+    /// Trailing 12-month dividend per share in USD, when dividend history exists.
+    #[serde(default)]
+    pub annual_div_per_share: Option<String>,
+    /// Current yield % (`annual_div_per_share / price * 100`, 2 dp).
+    #[serde(default)]
+    pub current_yield_pct: Option<String>,
+    /// Whether DRIP is enabled for this holding.
+    #[serde(default)]
+    pub drip_enabled: bool,
+}
+
+/// Account-level aggregate summary row for the **Aggregate Account Summary**
+/// table view on `/portfolio` (`BUDGET-MONEY-1` exact decimal strings).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountSummaryRowDto {
+    /// Human account label (e.g. `"Morgan Stanley ••••3329"`).
+    pub account_label: String,
+    /// Account type (`"investment"`, `"checking"`, etc.).
+    pub account_type: String,
+    /// Number of equity holdings in this account (`0` for cash-only accounts).
+    pub holding_count: usize,
+    /// Total market value (resolved holdings market value + cash balance).
+    pub market_value: String,
+    /// Cash balance component for this account, if any.
+    pub cash_balance: Option<String>,
+    /// Sum of today's dollar change across holdings in this account (when quotes
+    /// provide daily change).
+    pub today_change: Option<String>,
+    /// Account-level daily percentage change (2 dp).
+    pub today_change_pct: Option<String>,
+    /// Total adjusted cost basis across holdings with recorded cost basis.
+    pub adjusted_cost: Option<String>,
+    /// Account-level unrealized gain/loss (`holdings_mv - adjusted_cost`).
+    pub unrealized_gain_loss: Option<String>,
+    /// Account-level unrealized gain/loss % (2 dp).
+    pub unrealized_gain_loss_pct: Option<String>,
+    /// Estimated annual dividend income (`sum(shares * annual_div_per_share)`).
+    pub est_annual_div: Option<String>,
+    /// Account-level current yield % (`est_annual_div / market_value * 100`, 2 dp).
+    pub current_yield_pct: Option<String>,
+    /// `true` when any holding in this account uses estimated shares (DRIP /
+    /// payroll) or an estimated price (S&P 500 proxy / CSV baseline).
+    #[serde(default)]
+    pub has_estimates: bool,
+    /// Human-readable reason for the `(Est.)` badge tooltip.
+    #[serde(default)]
+    pub estimate_reason: Option<String>,
 }
 
 /// Aggregate net worth, all fields decimal strings.
@@ -182,6 +249,9 @@ pub struct PortfolioSnapshotDto {
     pub net_worth: NetWorthDto,
     /// Sum of resolved market values.
     pub total_invested: String,
+    /// Account-level aggregate summaries for the Aggregate Account Summary view.
+    #[serde(default)]
+    pub account_summaries: Vec<AccountSummaryRowDto>,
     /// Snapshot capture instant (RFC3339).
     pub captured_at: String,
 }
@@ -283,7 +353,7 @@ pub const PORTFOLIO_REVIEW_DISCLAIMER: &str = "These insights are generated by a
 // ---------------------------------------------------------------------------
 
 /// Render a domain [`AccountType`](budget_domain::enums::AccountType) to its
-/// snake_case wire string.
+/// `snake_case` wire string.
 #[cfg(feature = "server")]
 #[must_use]
 pub fn account_type_to_string(t: budget_domain::enums::AccountType) -> &'static str {
@@ -297,7 +367,7 @@ pub fn account_type_to_string(t: budget_domain::enums::AccountType) -> &'static 
     }
 }
 
-/// Parse a snake_case account-type wire string back to the domain enum.
+/// Parse a `snake_case` account-type wire string back to the domain enum.
 ///
 /// # Errors
 /// Returns a human error string if the value is not a known account type.
@@ -517,6 +587,7 @@ fn priced_position_to_dto(
     pp: &budget_domain::portfolio::PricedPosition,
     total_invested: budget_domain::money::Money,
     now: chrono::DateTime<chrono::Utc>,
+    trailing_divs: &std::collections::BTreeMap<String, rust_decimal::Decimal>,
 ) -> PricedPositionDto {
     use rust_decimal::Decimal;
 
@@ -535,6 +606,47 @@ fn priced_position_to_dto(
 
     let (shares_estimated, estimated_badge) = share_provenance_to_badge(&pp.share_provenance);
 
+    let cost_basis_dec = pp.position.cost_basis.map(|m| m.as_decimal());
+    let (unrealized_gain_loss, unrealized_gain_loss_pct) =
+        match (pp.market_value.map(|m| m.as_decimal()), cost_basis_dec) {
+            (Some(mv), Some(cb)) => {
+                let gain = (mv - cb).round_dp(2);
+                let pct = if cb > Decimal::ZERO {
+                    Some(((gain / cb) * Decimal::from(100)).round_dp(2).to_string())
+                } else {
+                    None
+                };
+                (Some(gain.to_string()), pct)
+            }
+            _ => (None, None),
+        };
+
+    let daily_change = pp.quote.as_ref().and_then(|q| q.daily_change).map(|d| {
+        (d.as_decimal() * pp.position.shares)
+            .round_dp(2)
+            .to_string()
+    });
+    let daily_change_pct = pp
+        .quote
+        .as_ref()
+        .and_then(|q| q.daily_change_pct)
+        .map(|dp| dp.round_dp(2).to_string());
+
+    let annual_div_dec = trailing_divs
+        .get(pp.position.ticker.as_str())
+        .copied()
+        .filter(|d| *d > Decimal::ZERO);
+    let annual_div_per_share = annual_div_dec.map(|d| d.round_dp(4).normalize().to_string());
+    let current_yield_pct = match (
+        annual_div_dec,
+        pp.quote.as_ref().map(|q| q.price.as_decimal()),
+    ) {
+        (Some(div), Some(price)) if price > Decimal::ZERO => {
+            Some(((div / price) * Decimal::from(100)).round_dp(2).to_string())
+        }
+        _ => None,
+    };
+
     PricedPositionDto {
         ticker: pp.position.ticker.as_str().to_owned(),
         account_label: pp.position.account_label.clone(),
@@ -551,7 +663,233 @@ fn priced_position_to_dto(
         is_stale,
         shares_estimated,
         estimated_badge,
+        cost_basis: cost_basis_dec.map(|d| d.round_dp(2).to_string()),
+        unrealized_gain_loss,
+        unrealized_gain_loss_pct,
+        daily_change,
+        daily_change_pct,
+        annual_div_per_share,
+        current_yield_pct,
+        drip_enabled: pp.position.drip_enabled,
     }
+}
+
+/// Roll up per-holding metrics and cash balances into one [`AccountSummaryRowDto`]
+/// per account using exact `Decimal` arithmetic (`BUDGET-MONEY-1`).
+#[must_use]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
+pub fn compute_account_summaries(
+    positions: &[PricedPositionDto],
+    cash_balances: &[CashBalanceDto],
+) -> Vec<AccountSummaryRowDto> {
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
+    // Independent accumulator flags, not a state machine.
+    #[allow(clippy::struct_excessive_bools)]
+    struct Acc {
+        account_type: String,
+        holding_count: usize,
+        holdings_mv: Decimal,
+        cash: Option<Decimal>,
+        today_change: Decimal,
+        has_today_change: bool,
+        /// Sum of recorded cost basis across ALL holdings (including unpriced).
+        total_cost_basis: Decimal,
+        has_total_cost_basis: bool,
+        /// Sum of market value and cost basis ONLY for holdings that have BOTH
+        /// a live market value AND a recorded cost basis — prevents unpriced
+        /// holdings (e.g. 401(k) CITs) from showing a bogus -100% loss.
+        priced_cost_basis_mv: Decimal,
+        priced_cost_basis: Decimal,
+        has_priced_cost_basis: bool,
+        est_annual_div: Decimal,
+        has_div: bool,
+        has_proxy_price: bool,
+        has_est_shares: bool,
+    }
+
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+
+    for p in positions {
+        let entry = map.entry(p.account_label.clone()).or_insert_with(|| Acc {
+            account_type: p.account_type.clone(),
+            holding_count: 0,
+            holdings_mv: Decimal::ZERO,
+            cash: None,
+            today_change: Decimal::ZERO,
+            has_today_change: false,
+            total_cost_basis: Decimal::ZERO,
+            has_total_cost_basis: false,
+            priced_cost_basis_mv: Decimal::ZERO,
+            priced_cost_basis: Decimal::ZERO,
+            has_priced_cost_basis: false,
+            est_annual_div: Decimal::ZERO,
+            has_div: false,
+            has_proxy_price: false,
+            has_est_shares: false,
+        });
+        entry.holding_count += 1;
+        if p.shares_estimated {
+            entry.has_est_shares = true;
+        }
+        if matches!(
+            p.provenance.as_deref(),
+            Some("market:sp500_proxy" | "manual")
+        ) {
+            entry.has_proxy_price = true;
+        }
+        let mv = p
+            .market_value
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok());
+        if let Some(m) = mv {
+            entry.holdings_mv += m;
+        }
+        if let Some(dc) = p
+            .daily_change
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok())
+        {
+            entry.today_change += dc;
+            entry.has_today_change = true;
+        }
+        if let Some(cb) = p
+            .cost_basis
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok())
+        {
+            entry.total_cost_basis += cb;
+            entry.has_total_cost_basis = true;
+            if let Some(m) = mv {
+                entry.priced_cost_basis_mv += m;
+                entry.priced_cost_basis += cb;
+                entry.has_priced_cost_basis = true;
+            }
+        }
+        if let (Some(div), Some(sh)) = (
+            p.annual_div_per_share
+                .as_deref()
+                .and_then(|s| Decimal::from_str(s).ok()),
+            Decimal::from_str(p.shares.trim()).ok(),
+        ) {
+            entry.est_annual_div += (div * sh).round_dp(2);
+            entry.has_div = true;
+        }
+    }
+
+    for c in cash_balances {
+        let bal = Decimal::from_str(c.balance.trim()).unwrap_or(Decimal::ZERO);
+        let entry = map.entry(c.account_label.clone()).or_insert_with(|| Acc {
+            account_type: if c.reserved {
+                "reserved cash".to_owned()
+            } else {
+                "cash".to_owned()
+            },
+            holding_count: 0,
+            holdings_mv: Decimal::ZERO,
+            cash: None,
+            today_change: Decimal::ZERO,
+            has_today_change: false,
+            total_cost_basis: Decimal::ZERO,
+            has_total_cost_basis: false,
+            priced_cost_basis_mv: Decimal::ZERO,
+            priced_cost_basis: Decimal::ZERO,
+            has_priced_cost_basis: false,
+            est_annual_div: Decimal::ZERO,
+            has_div: false,
+            has_proxy_price: false,
+            has_est_shares: false,
+        });
+        *entry.cash.get_or_insert(Decimal::ZERO) += bal;
+    }
+
+    map.into_iter()
+        .map(|(account_label, acc)| {
+            let cash_dec = acc.cash.unwrap_or(Decimal::ZERO);
+            let total_mv = (acc.holdings_mv + cash_dec).round_dp(2);
+
+            let (today_change, today_change_pct) = if acc.has_today_change {
+                let dc = acc.today_change.round_dp(2);
+                let prior = acc.holdings_mv - dc;
+                let pct = if prior > Decimal::ZERO {
+                    Some(((dc / prior) * Decimal::from(100)).round_dp(2).to_string())
+                } else {
+                    None
+                };
+                (Some(dc.to_string()), pct)
+            } else {
+                (None, None)
+            };
+
+            let adjusted_cost = acc
+                .has_total_cost_basis
+                .then(|| acc.total_cost_basis.round_dp(2).to_string());
+            let (unrealized_gain_loss, unrealized_gain_loss_pct) = if acc.has_priced_cost_basis {
+                let cb = acc.priced_cost_basis.round_dp(2);
+                let gain = (acc.priced_cost_basis_mv - cb).round_dp(2);
+                let pct = if cb > Decimal::ZERO {
+                    Some(((gain / cb) * Decimal::from(100)).round_dp(2).to_string())
+                } else {
+                    None
+                };
+                (Some(gain.to_string()), pct)
+            } else {
+                (None, None)
+            };
+
+            let (est_annual_div, current_yield_pct) = if acc.has_div {
+                let div = acc.est_annual_div.round_dp(2);
+                // Only compute yield when holdings have resolved market value
+                // (never divide annual stock dividends by cash-only balance).
+                let yld = if acc.holdings_mv > Decimal::ZERO {
+                    Some(
+                        ((div / acc.holdings_mv) * Decimal::from(100))
+                            .round_dp(2)
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                (Some(div.to_string()), yld)
+            } else {
+                (None, None)
+            };
+
+            let has_estimates = acc.has_proxy_price || acc.has_est_shares;
+            let estimate_reason = match (acc.has_proxy_price, acc.has_est_shares) {
+                (true, true) => Some(
+                    "Includes S&P 500 proxy pricing and DRIP/payroll share estimates".to_owned(),
+                ),
+                (true, false) => {
+                    Some("Estimated from CSV value scaled by S&P 500 (SPY) swings".to_owned())
+                }
+                (false, true) => {
+                    Some("Includes DRIP / payroll estimated shares since last upload".to_owned())
+                }
+                (false, false) => None,
+            };
+
+            AccountSummaryRowDto {
+                account_label,
+                account_type: acc.account_type,
+                holding_count: acc.holding_count,
+                market_value: total_mv.to_string(),
+                cash_balance: acc.cash.map(|c| c.round_dp(2).to_string()),
+                today_change,
+                today_change_pct,
+                adjusted_cost,
+                unrealized_gain_loss,
+                unrealized_gain_loss_pct,
+                est_annual_div,
+                current_yield_pct,
+                has_estimates,
+                estimate_reason,
+            }
+        })
+        .collect()
 }
 
 /// Render a domain [`PortfolioSnapshot`](budget_domain::portfolio::PortfolioSnapshot)
@@ -559,17 +897,32 @@ fn priced_position_to_dto(
 #[cfg(feature = "server")]
 #[must_use]
 pub fn snapshot_to_dto(snap: &budget_domain::portfolio::PortfolioSnapshot) -> PortfolioSnapshotDto {
+    snapshot_to_dto_with_dividends(snap, &std::collections::BTreeMap::new())
+}
+
+/// Render a domain [`PortfolioSnapshot`] enriched with trailing 12-month
+/// per-ticker dividend sums (`dividend_events`) and account-level summaries.
+#[cfg(feature = "server")]
+#[must_use]
+pub fn snapshot_to_dto_with_dividends(
+    snap: &budget_domain::portfolio::PortfolioSnapshot,
+    trailing_divs: &std::collections::BTreeMap<String, rust_decimal::Decimal>,
+) -> PortfolioSnapshotDto {
+    let positions: Vec<PricedPositionDto> = snap
+        .positions
+        .iter()
+        .map(|pp| priced_position_to_dto(pp, snap.total_invested, snap.captured_at, trailing_divs))
+        .collect();
+    let cash_balances: Vec<CashBalanceDto> = snap
+        .cash_balances
+        .iter()
+        .map(|b| cash_balance_to_dto(None, b))
+        .collect();
+    let account_summaries = compute_account_summaries(&positions, &cash_balances);
+
     PortfolioSnapshotDto {
-        positions: snap
-            .positions
-            .iter()
-            .map(|pp| priced_position_to_dto(pp, snap.total_invested, snap.captured_at))
-            .collect(),
-        cash_balances: snap
-            .cash_balances
-            .iter()
-            .map(|b| cash_balance_to_dto(None, b))
-            .collect(),
+        positions,
+        cash_balances,
         buffer_total: snap.buffer_total.as_decimal().to_string(),
         net_worth: NetWorthDto {
             total_cash: snap.net_worth.total_cash.as_decimal().to_string(),
@@ -578,6 +931,7 @@ pub fn snapshot_to_dto(snap: &budget_domain::portfolio::PortfolioSnapshot) -> Po
             total: snap.net_worth.total.as_decimal().to_string(),
         },
         total_invested: snap.total_invested.as_decimal().to_string(),
+        account_summaries,
         captured_at: snap.captured_at.to_rfc3339(),
     }
 }
@@ -690,7 +1044,7 @@ fn terminal_state_to_dto(
 }
 
 /// Compute the deterministic tax note (N2) for a recommendation, from the
-/// account_type of the positions its claims cite — NEVER from model output.
+/// `account_type` of the positions its claims cite — NEVER from model output.
 ///
 /// Interpretation of N2 (judgment call, documented): with the available
 /// [`AccountType`](budget_domain::enums::AccountType) enum (no Roth/IRA variant),
@@ -808,7 +1162,7 @@ pub fn review_run_to_dto(run: &budget_domain::portfolio::ReviewRun) -> ReviewRes
 /// (Zach's locked decision #1). This is the ONLY place a model id appears as a
 /// literal, and only as the seeded-default config string (`ORCH-TRAINING-CUTOFF-1`).
 #[cfg(feature = "server")]
-const DEFAULT_GEMINI_MODEL_IDS: &str = "gemini-2.5-pro,gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL_IDS: &str = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite";
 
 /// Parse a comma-separated model-id list: trims blanks, drops empties, dedups
 /// while keeping first occurrence + order. Pure (no env) so it is unit-tested
@@ -969,7 +1323,7 @@ pub async fn delete_position(id: Uuid) -> Result<(), ServerFnError> {
 ///
 /// # Errors
 /// `ServerFnError` (401) without a valid session; 400 on a malformed payload
-/// (bad ticker / shares / account_type); 500 on persistence failure.
+/// (bad ticker / shares / `account_type`); 500 on persistence failure.
 #[allow(clippy::unused_async)]
 #[server]
 pub async fn upload_account_positions(
@@ -1001,17 +1355,65 @@ pub async fn upload_account_positions(
             details: None,
         })?;
 
+    let clean_account_label =
+        crate::services::portfolio_csv::sanitize_account_label(&input.account_label);
+    if clean_account_label.is_empty() {
+        return Err(ServerFnError::ServerError {
+            message: "account_label must not be empty".to_owned(),
+            code: 400,
+            details: None,
+        });
+    }
+
+    if crate::services::portfolio_payroll::effective_api_managed_labels(
+        state.settings_db.as_deref(),
+        user.id(),
+    )
+    .await
+    .map_err(internal_error)?
+    .contains(&clean_account_label)
+    {
+        return Err(ServerFnError::ServerError {
+            message: crate::services::portfolio_payroll::plaid_owned_account_message(
+                &clean_account_label,
+            ),
+            code: 409,
+            details: None,
+        });
+    }
+
     state
         .position_source
         .upsert_account(
             user.id(),
-            &input.account_label,
+            &clean_account_label,
             account_type,
             &uploaded,
             chrono::Utc::now(),
         )
         .await
         .map_err(|e| internal_error(e.to_string()))?;
+
+    // Baseline upload invariant: bump `last_applied_paycheck_date` to today so
+    // past paychecks already reflected in this CSV are never re-applied, and
+    // persist any CSV-derived unit prices (+ SPY benchmark) for unpriced holdings.
+    if let Some(db) = state.settings_db.as_deref() {
+        crate::services::portfolio_payroll::mark_account_baseline_synced(
+            db,
+            user.id(),
+            &clean_account_label,
+            chrono::Utc::now().date_naive(),
+        )
+        .await;
+        save_position_fallback_prices(
+            db,
+            state.market.as_ref(),
+            user.id(),
+            &clean_account_label,
+            &input.positions,
+        )
+        .await;
+    }
 
     // Return the freshly-reconciled positions (the whole portfolio; the UI groups
     // by account). user_id-scoped (SPEC §9.1).
@@ -1021,6 +1423,238 @@ pub async fn upload_account_positions(
         .await
         .map_err(|e| internal_error(e.to_string()))?;
     Ok(positions.iter().map(position_to_dto).collect())
+}
+
+/// Outcome of scanning the local portfolio brokerage CSV drop-folder
+/// (`PORTFOLIO_CSV_DIR`, default `./imports/portfolio/`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortfolioCsvScanDto {
+    /// Directory scanned for brokerage CSVs.
+    pub folder: String,
+    /// Number of CSV files successfully parsed, upserted, and archived.
+    pub files_processed: u32,
+    /// Distinct account labels reconciled during the scan.
+    pub accounts_updated: Vec<String>,
+    /// Total holdings currently persisted across the user's portfolio.
+    pub total_positions: u32,
+    /// Any per-file or per-row errors encountered.
+    pub errors: Vec<String>,
+}
+
+/// Toggle DRIP for ALL holdings in one account (`BUDGET-AUTH-GATE-1`).
+///
+/// Updates every position in `(user.id(), account_label)` in place; returns the
+/// number of positions updated.
+///
+/// # Errors
+/// `ServerFnError` (401) without a valid session; 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn set_account_drip_enabled(
+    account_label: String,
+    enabled: bool,
+) -> Result<u32, ServerFnError> {
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+
+    let target = account_label.trim();
+    if target.is_empty() {
+        return Err(internal_error("account_label must not be empty"));
+    }
+
+    let positions = state
+        .position_source
+        .positions_for_user(user.id())
+        .await
+        .map_err(|e| internal_error(e.to_string()))?;
+
+    let targets: Vec<_> = positions
+        .into_iter()
+        .filter(|p| p.account_label == target)
+        .collect();
+    let updated = targets.len();
+    let futs = targets.into_iter().map(|pos| {
+        state
+            .position_source
+            .set_drip_enabled(user.id(), pos.id, enabled)
+    });
+    futures::future::try_join_all(futs)
+        .await
+        .map_err(|e| internal_error(e.to_string()))?;
+
+    Ok(u32::try_from(updated).unwrap_or(u32::MAX))
+}
+
+/// Scan the local portfolio brokerage CSV drop-folder (`PORTFOLIO_CSV_DIR`,
+/// default `./imports/portfolio/`), parse Fidelity/Vanguard/Schwab/simple CSVs
+/// (automatically splitting multi-account exports by `Account Name` or using
+/// the filename stem as account label), upsert each account independently while
+/// preserving existing DRIP flags, and archive processed files to
+/// `<folder>/processed/` (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// `ServerFnError` (401) without a valid session; 500 on I/O or persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
+pub async fn scan_portfolio_csv_folder() -> Result<PortfolioCsvScanDto, ServerFnError> {
+    use std::path::PathBuf;
+
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+    use crate::services::portfolio_csv::parse_brokerage_csv;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+
+    let folder_str =
+        std::env::var("PORTFOLIO_CSV_DIR").unwrap_or_else(|_| "./imports/portfolio".to_owned());
+    let dir = PathBuf::from(&folder_str);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| internal_error(format!("could not create '{folder_str}': {e}")))?;
+
+    let mut csv_files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| internal_error(format!("could not read '{folder_str}': {e}")))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+        })
+        .collect();
+    csv_files.sort();
+
+    let plaid_owned = crate::services::portfolio_payroll::effective_api_managed_labels(
+        state.settings_db.as_deref(),
+        user.id(),
+    )
+    .await
+    .map_err(internal_error)?;
+
+    let processed_dir = dir.join("processed");
+    let mut files_processed: usize = 0;
+    let mut accounts_updated: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for (file_idx, path) in csv_files.into_iter().enumerate() {
+        let fallback_label = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Brokerage")
+            .replace(['_', '-'], " ");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: read error ({e})", path.display()));
+                continue;
+            }
+        };
+
+        let groups = parse_brokerage_csv(&text, &fallback_label, "investment");
+        if groups.is_empty() {
+            errors.push(format!("{}: no equity holdings recognized", path.display()));
+            continue;
+        }
+
+        let mut file_ok = true;
+        for group in groups {
+            let account_type = account_type_from_string(&group.account_type)
+                .unwrap_or(budget_domain::enums::AccountType::Investment);
+            let mut domain_positions = Vec::with_capacity(group.positions.len());
+            let mut group_valid = true;
+            for row in &group.positions {
+                match uploaded_dto_to_domain(row) {
+                    Ok(p) => domain_positions.push(p),
+                    Err(e) => {
+                        errors.push(format!("{} ({}): {e}", group.account_label, row.ticker));
+                        group_valid = false;
+                        file_ok = false;
+                    }
+                }
+            }
+            // Never run upsert_account (which sweeps absent tickers) on a
+            // partially-failed group, so a malformed row can never delete a holding.
+            if !group_valid || domain_positions.is_empty() {
+                continue;
+            }
+            if plaid_owned.contains(&group.account_label) {
+                errors.push(
+                    crate::services::portfolio_payroll::plaid_owned_account_message(
+                        &group.account_label,
+                    ),
+                );
+                continue;
+            }
+            match state
+                .position_source
+                .upsert_account(
+                    user.id(),
+                    &group.account_label,
+                    account_type,
+                    &domain_positions,
+                    chrono::Utc::now(),
+                )
+                .await
+            {
+                Ok(()) => {
+                    if let Some(db) = state.settings_db.as_deref() {
+                        crate::services::portfolio_payroll::mark_account_baseline_synced(
+                            db,
+                            user.id(),
+                            &group.account_label,
+                            chrono::Utc::now().date_naive(),
+                        )
+                        .await;
+                    }
+                    if !accounts_updated.contains(&group.account_label) {
+                        accounts_updated.push(group.account_label);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("{}: upsert failed ({e})", group.account_label));
+                    file_ok = false;
+                }
+            }
+        }
+
+        if file_ok {
+            if let Err(e) = std::fs::create_dir_all(&processed_dir) {
+                errors.push(format!("create processed dir failed: {e}"));
+                continue;
+            }
+            // Archive with a sanitized filename + scrubbed CSV body.
+            let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            let dest = processed_dir.join(format!("{ts}_portfolio_{file_idx}.csv"));
+            let scrubbed = budget_app_services::sanitize_csv_for_archive(&text);
+            if let Err(e) =
+                std::fs::write(&dest, scrubbed).and_then(|()| std::fs::remove_file(&path))
+            {
+                errors.push(format!("{}: archive failed ({e})", path.display()));
+            } else {
+                files_processed += 1;
+            }
+        }
+    }
+
+    let total = state
+        .position_source
+        .positions_for_user(user.id())
+        .await
+        .map_or(0, |v| v.len());
+
+    Ok(PortfolioCsvScanDto {
+        folder: folder_str,
+        files_processed: u32::try_from(files_processed).unwrap_or(u32::MAX),
+        accounts_updated,
+        total_positions: u32::try_from(total).unwrap_or(u32::MAX),
+        errors,
+    })
 }
 
 /// Toggle a position's DRIP flag inline (`§2.7`, `BUDGET-AUTH-GATE-1`). A targeted
@@ -1086,13 +1720,13 @@ pub async fn upsert_cash_balance(input: CashBalanceDto) -> Result<CashBalanceDto
     use crate::server_state::PortfolioState;
     use crate::services::gate::require_authed_user;
 
-    let _user = require_authed_user().await?;
+    let user = require_authed_user().await?;
     let state = PortfolioState::extract().await?;
 
     let balance = cash_balance_dto_to_domain(&input).map_err(internal_error)?;
     state
         .balance_source
-        .upsert(&balance)
+        .upsert(user.id(), &balance)
         .await
         .map_err(|e| internal_error(e.to_string()))?;
     Ok(cash_balance_to_dto(input.id, &balance))
@@ -1112,6 +1746,8 @@ pub async fn upsert_cash_balance(input: CashBalanceDto) -> Result<CashBalanceDto
 /// failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError> {
     use crate::server_state::PortfolioState;
     use crate::services::gate::require_authed_user;
@@ -1127,18 +1763,395 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     )
     .map_err(|e| internal_error(e.to_string()))?;
 
-    let snapshot = budget_app_services::assemble_snapshot_with_drip(
+    let now = chrono::Utc::now();
+    let tickers: Vec<budget_domain::portfolio::Ticker> =
+        positions.iter().map(|p| p.ticker.clone()).collect();
+
+    // Keep the server-side Finnhub WebSocket subscribed to every holding ticker
+    // (+ SPY for S&P 500 proxy scaling of unpriced holdings).
+    let ticker_strs: Vec<String> = tickers.iter().map(|t| t.as_str().to_owned()).collect();
+    state.live_quotes.ensure_subscribed(&ticker_strs);
+
+    // Backfill trailing-12-month dividends (24h cached per ticker) in the
+    // background so 1-second live quote ticks never block on external
+    // Tiingo/Yahoo HTTP calls (`SPIRIT-OPTIMIZE-1`).
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BACKFILL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        if BACKFILL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let drip = std::sync::Arc::clone(&state.drip);
+            let bg_tickers = tickers.clone();
+            tokio::spawn(async move {
+                drip.ensure_trailing_12m_dividends(&bg_tickers, now).await;
+                BACKFILL_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        }
+    }
+
+    let mut snapshot = budget_app_services::assemble_snapshot_with_drip(
         user.id(),
         positions,
         balances,
         state.market.as_ref(),
         state.drip.as_ref(),
-        chrono::Utc::now(),
+        now,
     )
     .await
     .map_err(|e| internal_error(e.to_string()))?;
 
-    Ok(snapshot_to_dto(&snapshot))
+    // Overlay any fresher live Finnhub WebSocket trade ticks onto resolved quotes
+    // and apply generalized CSV fallback + S&P 500 (`SPY`) proxy estimation for
+    // any holding with no live market quote (e.g. workplace 401(k) CIT funds).
+    let fallback_prices = if let Some(db) = state.settings_db.as_deref() {
+        load_position_fallback_prices(db, user.id()).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let needs_spy_proxy = snapshot.positions.iter().any(|pp| {
+        pp.quote.is_none()
+            && fallback_prices.contains_key(&(
+                pp.position.account_label.clone(),
+                pp.position.ticker.as_str().to_owned(),
+            ))
+    });
+    let spy_quote = if needs_spy_proxy {
+        let mut fetched = None;
+        if let Ok(spy_ticker) = budget_domain::portfolio::Ticker::try_new("SPY") {
+            fetched = state.market.quote(&spy_ticker).await.ok().flatten();
+        }
+        if let (Some(q), Some(tick)) = (fetched.as_mut(), state.live_quotes.latest_tick("SPY"))
+            && tick.as_of >= q.as_of
+        {
+            apply_live_ws_tick_to_quote(q, tick);
+        }
+        fetched
+    } else {
+        None
+    };
+
+    let mut mutated_mv = false;
+    for pp in &mut snapshot.positions {
+        // 1. Live Finnhub WebSocket overlay for market-priced holdings.
+        if let Some(q) = pp.quote.as_mut()
+            && let Some(tick) = state.live_quotes.latest_tick(pp.position.ticker.as_str())
+            && tick.as_of >= q.as_of
+        {
+            apply_live_ws_tick_to_quote(q, tick);
+            let mv = budget_domain::money::Money::from_decimal(
+                q.price.as_decimal() * pp.position.shares,
+            )
+            .round_to_cents();
+            pp.market_value = Some(mv);
+            mutated_mv = true;
+        }
+        // 2. Generalized CSV fallback + S&P 500 proxy for unpriced holdings.
+        if pp.quote.is_none()
+            && let Some(&(manual_unit, bench_base)) = fallback_prices.get(&(
+                pp.position.account_label.clone(),
+                pp.position.ticker.as_str().to_owned(),
+            ))
+        {
+            let proxy =
+                compute_fallback_proxy_quote(manual_unit, bench_base, spy_quote.as_ref(), now);
+            let mv = budget_domain::money::Money::from_decimal(
+                proxy.price.as_decimal() * pp.position.shares,
+            )
+            .round_to_cents();
+            pp.quote = Some(proxy);
+            pp.market_value = Some(mv);
+            mutated_mv = true;
+        }
+    }
+
+    if mutated_mv {
+        let total_positions = snapshot
+            .positions
+            .iter()
+            .filter_map(|pp| pp.market_value)
+            .fold(budget_domain::money::Money::ZERO, |acc, m| acc + m);
+        snapshot.total_invested = total_positions;
+        snapshot.net_worth.total_positions = total_positions;
+        snapshot.net_worth.total =
+            snapshot.net_worth.total_cash + total_positions - snapshot.net_worth.liabilities;
+    }
+
+    // Subtract unpaid committed expenses (open-month Pending + unmatched
+    // Expected outflows + active repayment_obligations remaining_amount) from
+    // Net Worth (`liabilities`).
+    let unpaid_committed = if let Some(db) = state.settings_db.as_deref() {
+        load_unpaid_committed_liabilities(db, user.id()).await
+    } else {
+        budget_domain::money::Money::ZERO
+    };
+    snapshot.net_worth.liabilities = unpaid_committed;
+    snapshot.net_worth.total =
+        snapshot.net_worth.total_cash + snapshot.net_worth.total_positions - unpaid_committed;
+
+    // Single aggregate query for trailing 12-month dividends per share
+    // (`SPIRIT-OPTIMIZE-1`: zero N+1).
+    let trailing_divs = if let Some(db) = state.settings_db.as_deref() {
+        load_trailing_12m_dividends(db).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    Ok(snapshot_to_dto_with_dividends(&snapshot, &trailing_divs))
+}
+
+#[cfg(feature = "server")]
+async fn load_unpaid_committed_liabilities(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+) -> budget_domain::money::Money {
+    use budget_domain::money::Money;
+    use chrono::Datelike;
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    // 1. Current open month's unpaid committed = |Committed| - |Actual (Closed)|
+    //    from `get_envelope_summary` (includes Assumed Fixed bills like Rent,
+    //    plus all open Pending/Expected charges — matching `/budget` to the penny).
+    let today = chrono::Utc::now().date_naive();
+    let unpaid_this_month = match crate::services::ledger::get_envelope_summary(
+        today.year(),
+        i32::try_from(today.month()).unwrap_or(1),
+    )
+    .await
+    {
+        Ok(env) => {
+            let diff = env.actual_spent.as_decimal() - env.month_expenses.as_decimal();
+            if diff > Decimal::ZERO {
+                Money::from_decimal(diff).round_to_cents()
+            } else {
+                Money::ZERO
+            }
+        }
+        Err(_) => Money::ZERO,
+    };
+
+    // 2. Remaining unpaid balance on active spread-payment obligations (future months).
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT COALESCE(SUM(ro.remaining_amount), 0) AS rem
+        FROM repayment_obligations ro
+        WHERE ro.user_id = $1
+          AND ro.status = 'active'
+          AND ro.remaining_amount > 0
+        ",
+        vec![user_id.value().into()],
+    );
+    let obligations_remaining = match db.query_one(stmt).await {
+        Ok(Some(row)) => row
+            .try_get::<Decimal>("", "rem")
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+            .map_or(Money::ZERO, |d| Money::from_decimal(d).round_to_cents()),
+        _ => Money::ZERO,
+    };
+
+    unpaid_this_month + obligations_remaining
+}
+
+#[cfg(feature = "server")]
+fn apply_live_ws_tick_to_quote(
+    q: &mut budget_domain::portfolio::PriceQuote,
+    tick: crate::finnhub_ws::LiveTick,
+) {
+    use rust_decimal::Decimal;
+    // Preserve previous close from the initial REST quote so Today's Change
+    // updates continuously with each live WebSocket trade tick.
+    if let Some(old_d) = q.daily_change {
+        let prev_close = q.price.as_decimal() - old_d.as_decimal();
+        if prev_close > Decimal::ZERO {
+            let new_d = tick.price.as_decimal() - prev_close;
+            q.daily_change =
+                Some(budget_domain::money::Money::from_decimal(new_d).round_to_cents());
+            q.daily_change_pct = Some(((new_d / prev_close) * Decimal::from(100)).round_dp(2));
+        }
+    }
+    q.price = tick.price;
+    q.as_of = tick.as_of;
+}
+
+/// Pure generalized fallback quote for ANY holding whose ticker has no live
+/// market quote (e.g. workplace 401(k) CIT funds): uses the CSV-derived unit
+/// price scaled by S&P 500 (`SPY`) swings since upload (`BUDGET-MONEY-1`).
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn compute_fallback_proxy_quote(
+    manual_unit_price: rust_decimal::Decimal,
+    benchmark_base_price: Option<rust_decimal::Decimal>,
+    spy_quote: Option<&budget_domain::portfolio::PriceQuote>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> budget_domain::portfolio::PriceQuote {
+    use budget_domain::money::Money;
+    use budget_domain::portfolio::{PriceProvenance, PriceQuote};
+    use rust_decimal::Decimal;
+
+    if let (Some(base), Some(sq)) = (benchmark_base_price, spy_quote)
+        && base > Decimal::ZERO
+        && sq.price.as_decimal() > Decimal::ZERO
+    {
+        let ratio = sq.price.as_decimal() / base;
+        let est_price = Money::from_decimal(manual_unit_price * ratio).round_to_cents();
+        let daily_change = sq.daily_change_pct.map(|dp| {
+            Money::from_decimal(est_price.as_decimal() * dp / Decimal::from(100)).round_to_cents()
+        });
+        return PriceQuote {
+            price: est_price,
+            provenance: PriceProvenance::Market {
+                source: "sp500_proxy".to_owned(),
+            },
+            as_of: sq.as_of,
+            daily_change,
+            daily_change_pct: sq.daily_change_pct,
+        };
+    }
+
+    PriceQuote {
+        price: Money::from_decimal(manual_unit_price).round_to_cents(),
+        provenance: PriceProvenance::Manual,
+        as_of: now,
+        daily_change: None,
+        daily_change_pct: None,
+    }
+}
+
+/// Persist CSV-derived `manual_unit_price` + `SPY` `benchmark_base_price` on
+/// uploaded positions so unpriced holdings retain their real value and track
+/// S&P 500 swings from the upload timestamp.
+#[cfg(feature = "server")]
+pub(crate) async fn save_position_fallback_prices(
+    db: &sea_orm::DatabaseConnection,
+    market: &dyn budget_domain::portfolio::MarketDataProvider,
+    user_id: budget_domain::ids::UserId,
+    account_label: &str,
+    uploaded: &[UploadedPositionDto],
+) {
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::str::FromStr;
+
+    let any_unit = uploaded.iter().any(|p| {
+        p.unit_price
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if !any_unit {
+        return;
+    }
+
+    let spy_base: Option<Decimal> = match budget_domain::portfolio::Ticker::try_new("SPY") {
+        Ok(t) => market
+            .quote(&t)
+            .await
+            .ok()
+            .flatten()
+            .map(|q| q.price.as_decimal())
+            .filter(|d| *d > Decimal::ZERO),
+        Err(_) => None,
+    };
+
+    for row in uploaded {
+        let Some(unit_dec) = row
+            .unit_price
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s.trim()).ok())
+            .filter(|d| *d > Decimal::ZERO)
+        else {
+            continue;
+        };
+        let ticker = row.ticker.trim().to_ascii_uppercase();
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r"
+            UPDATE positions
+            SET manual_unit_price = $4,
+                benchmark_base_price = COALESCE($5, benchmark_base_price)
+            WHERE user_id = $1 AND account_label = $2 AND ticker = $3
+            ",
+            vec![
+                user_id.value().into(),
+                account_label.to_owned().into(),
+                ticker.into(),
+                unit_dec.into(),
+                spy_base.into(),
+            ],
+        );
+        let _ = db.execute(stmt).await;
+    }
+}
+
+#[cfg(feature = "server")]
+async fn load_position_fallback_prices(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+) -> std::collections::BTreeMap<
+    (String, String),
+    (rust_decimal::Decimal, Option<rust_decimal::Decimal>),
+> {
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::collections::BTreeMap;
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT account_label, ticker, manual_unit_price, benchmark_base_price
+        FROM positions
+        WHERE user_id = $1 AND manual_unit_price IS NOT NULL
+        ",
+        vec![user_id.value().into()],
+    );
+    let mut out = BTreeMap::new();
+    if let Ok(rows) = db.query_all(stmt).await {
+        for row in rows {
+            if let (Ok(acct), Ok(ticker), Ok(unit)) = (
+                row.try_get::<String>("", "account_label"),
+                row.try_get::<String>("", "ticker"),
+                row.try_get::<Decimal>("", "manual_unit_price"),
+            ) {
+                let bench: Option<Decimal> = row.try_get("", "benchmark_base_price").ok().flatten();
+                out.insert((acct, ticker), (unit, bench));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "server")]
+async fn load_trailing_12m_dividends(
+    db: &sea_orm::DatabaseConnection,
+) -> std::collections::BTreeMap<String, rust_decimal::Decimal> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use std::collections::BTreeMap;
+
+    let stmt = Statement::from_string(
+        DbBackend::Postgres,
+        r"
+        SELECT ticker, SUM(amount_per_share) AS annual_div
+        FROM dividend_events
+        WHERE pay_date >= CURRENT_DATE - INTERVAL '365 days'
+        GROUP BY ticker
+        ",
+    );
+    let mut out = BTreeMap::new();
+    if let Ok(rows) = db.query_all(stmt).await {
+        for row in rows {
+            if let (Ok(ticker), Ok(annual_div)) = (
+                row.try_get::<String>("", "ticker"),
+                row.try_get::<rust_decimal::Decimal>("", "annual_div"),
+            ) {
+                out.insert(ticker, annual_div);
+            }
+        }
+    }
+    out
 }
 
 /// The allowed Gemini model ids for the review dropdown (Zach's locked
@@ -1365,6 +2378,7 @@ mod tests {
             ticker: "aapl".to_owned(),
             shares: "12.5".to_owned(),
             cost_basis: Some("1800.00".to_owned()),
+            unit_price: None,
         };
         let domain = uploaded_dto_to_domain(&input).unwrap();
         assert_eq!(domain.ticker.as_str(), "AAPL", "ticker normalised");
@@ -1378,6 +2392,7 @@ mod tests {
             ticker: "MSFT".to_owned(),
             shares: "3".to_owned(),
             cost_basis: Some("  ".to_owned()),
+            unit_price: None,
         };
         assert_eq!(uploaded_dto_to_domain(&input).unwrap().cost_basis, None);
     }
@@ -1388,14 +2403,39 @@ mod tests {
             ticker: "A1B".to_owned(),
             shares: "1".to_owned(),
             cost_basis: None,
+            unit_price: None,
         };
         assert!(uploaded_dto_to_domain(&bad_ticker).is_err());
         let bad_shares = UploadedPositionDto {
             ticker: "AAPL".to_owned(),
             shares: "nope".to_owned(),
             cost_basis: None,
+            unit_price: None,
         };
         assert!(uploaded_dto_to_domain(&bad_shares).is_err());
+    }
+
+    #[test]
+    fn fallback_proxy_quote_scales_csv_unit_price_by_spy_move() {
+        let now = chrono::Utc::now();
+        let spy = PriceQuote {
+            price: Money::from_minor(55_000), // $550.00 (+10% vs $500.00 base)
+            provenance: PriceProvenance::Market {
+                source: "finnhub".to_owned(),
+            },
+            as_of: now,
+            daily_change: Some(Money::from_minor(550)),
+            daily_change_pct: Some(rust_decimal::Decimal::new(100, 2)), // +1.00%
+        };
+        let q = compute_fallback_proxy_quote(
+            rust_decimal::Decimal::new(10_000, 2), // $100.00 CSV unit price
+            Some(rust_decimal::Decimal::new(50_000, 2)), // $500.00 SPY at upload
+            Some(&spy),
+            now,
+        );
+        assert_eq!(q.price, Money::from_minor(11_000)); // $110.00
+        assert_eq!(q.daily_change, Some(Money::from_minor(110))); // +$1.10
+        assert_eq!(q.daily_change_pct, Some(rust_decimal::Decimal::new(100, 2)));
     }
 
     #[test]
@@ -1461,6 +2501,8 @@ mod tests {
             } else {
                 now - chrono::Duration::hours(48)
             },
+            daily_change: None,
+            daily_change_pct: None,
         });
         PricedPosition {
             position,
@@ -1592,7 +2634,7 @@ mod tests {
     };
 
     /// A canonical snapshot: AAPL $1800 in an INVESTMENT account (tax-relevant)
-    /// + a $5000 reserved buffer. Drives the tax_note + reconcile assertions.
+    /// + a $5000 reserved buffer. Drives the `tax_note` + reconcile assertions.
     fn review_snapshot() -> PortfolioSnapshot {
         let mut snap = snapshot(vec![priced("AAPL", 10, Some(180_000), true)], 180_000);
         snap.buffer_total = Money::from_minor(500_000);
@@ -1736,13 +2778,16 @@ mod tests {
 
     #[test]
     fn parse_model_ids_seeded_default() {
-        // The seeded-default string parses to the two locked default models
-        // (decision #1). Tests the pure parser (env mutation is forbidden here —
-        // `unsafe-code` is denied — so allowed_model_ids()'s env read is exercised
-        // only at runtime).
+        // The seeded-default string parses to the free-tier-verified Gemini
+        // models (ORCH-TRAINING-CUTOFF-1: confirmed against Zach's AI Studio
+        // rate-limits table; gemini-2.5-pro is deprecated and 0/0/0 on free).
         assert_eq!(
             parse_model_ids(DEFAULT_GEMINI_MODEL_IDS),
-            vec!["gemini-2.5-pro", "gemini-2.5-flash"]
+            vec![
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite"
+            ]
         );
     }
 

@@ -36,6 +36,7 @@
 //! whole reconciliation firewall is proven against the mock (§Phase 5). The true
 //! live smoke test is a human step.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,7 +60,7 @@ pub const GEMINI_API_KEY_SECRET: &str = "gemini-api-key";
 /// The Generative Language API base (the `v1beta` `generateContent` surface).
 /// Not a model id or a rate limit — the endpoint shape itself
 /// (`ORCH-TRAINING-CUTOFF-1`: confirm at build/smoke time, treat as best-effort).
-const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+pub(crate) const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
 /// The real Gemini-backed [`InvestmentAdvisor`].
 ///
@@ -80,7 +81,7 @@ impl GeminiAdvisor {
     #[must_use]
     pub fn new(vault: Arc<dyn SecretVault>, model_id: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_mins(1))
             .build()
             .unwrap_or_default();
         Self {
@@ -163,7 +164,7 @@ impl GeminiAdvisor {
     /// timestamps-of-now, no map iteration order). Positions render in their
     /// stored order; figures are exact decimal strings (`BUDGET-MONEY-1`).
     #[must_use]
-    fn render_prompt(&self, snapshot: &PortfolioSnapshot) -> String {
+    fn render_prompt(snapshot: &PortfolioSnapshot) -> String {
         let mut prompt = String::new();
         prompt.push_str(
             "You are a portfolio-review assistant. You are given a grounded \
@@ -180,22 +181,22 @@ impl GeminiAdvisor {
         );
 
         prompt.push_str("=== PORTFOLIO SNAPSHOT ===\n");
-        prompt.push_str(&format!(
-            "captured_at: {}\n",
-            snapshot.captured_at.to_rfc3339()
-        ));
-        prompt.push_str(&format!(
-            "net_worth.total: {}\n",
+        let _ = writeln!(prompt, "captured_at: {}", snapshot.captured_at.to_rfc3339());
+        let _ = writeln!(
+            prompt,
+            "net_worth.total: {}",
             snapshot.net_worth.total.as_decimal()
-        ));
-        prompt.push_str(&format!(
-            "total_invested: {}\n",
+        );
+        let _ = writeln!(
+            prompt,
+            "total_invested: {}",
             snapshot.total_invested.as_decimal()
-        ));
-        prompt.push_str(&format!(
-            "reserved_buffer_total: {}\n",
+        );
+        let _ = writeln!(
+            prompt,
+            "reserved_buffer_total: {}",
             snapshot.buffer_total.as_decimal()
-        ));
+        );
 
         prompt.push_str("\n-- positions --\n");
         for pp in &snapshot.positions {
@@ -211,24 +212,26 @@ impl GeminiAdvisor {
                 Some(PriceProvenance::Manual) => "manual".to_owned(),
                 None => "none".to_owned(),
             };
-            prompt.push_str(&format!(
+            let _ = writeln!(
+                prompt,
                 "  {ticker}: account={account} shares={shares} \
                  market_value={market_value} cost_basis={cost_basis} \
-                 price_source={source}\n",
+                 price_source={source}",
                 ticker = pp.position.ticker.as_str(),
                 account = pp.position.account_label,
                 shares = pp.position.shares,
-            ));
+            );
         }
 
         prompt.push_str("\n-- cash balances --\n");
         for cb in &snapshot.cash_balances {
-            prompt.push_str(&format!(
-                "  {label}: balance={balance} reserved={reserved}\n",
+            let _ = writeln!(
+                prompt,
+                "  {label}: balance={balance} reserved={reserved}",
                 label = cb.account_label,
                 balance = cb.balance.as_decimal(),
                 reserved = cb.reserved,
-            ));
+            );
         }
 
         // Phase 7: optional CONTEXT enrichment (Zach's resolved decision #2) —
@@ -253,6 +256,9 @@ impl GeminiAdvisor {
 /// (§Phase 6): `responseMimeType: application/json` + the `responseSchema`.
 #[derive(Debug, Serialize)]
 struct GeminiRequest {
+    /// Always [`super::NO_FABRICATION_RULE`].
+    #[serde(rename = "systemInstruction")]
+    system_instruction: RequestContent,
     contents: Vec<RequestContent>,
     #[serde(rename = "generationConfig")]
     generation_config: GenerationConfig,
@@ -287,11 +293,16 @@ impl InvestmentAdvisor for GeminiAdvisor {
             .map_err(|e| AdvisorError::SecretVault(e.to_string()))?;
 
         // 2. Render the prompt and hash it (over the EXACT bytes sent).
-        let rendered_prompt = self.render_prompt(snapshot);
+        let rendered_prompt = Self::render_prompt(snapshot);
         let prompt_hash = sha256_hex(&rendered_prompt);
 
         // 3. Build the structured-output request.
         let body = GeminiRequest {
+            system_instruction: RequestContent {
+                parts: vec![RequestPart {
+                    text: super::NO_FABRICATION_RULE.to_owned(),
+                }],
+            },
             contents: vec![RequestContent {
                 parts: vec![RequestPart {
                     text: rendered_prompt,
@@ -320,12 +331,20 @@ impl InvestmentAdvisor for GeminiAdvisor {
             .await
             .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), &api_key)))?;
 
-        // 5. Map HTTP status to a typed error (no key, no raw Gemini error body).
+        // 5. Map HTTP status to a typed error (no key, no raw Gemini error body
+        // in the returned error). Log a sanitized snippet from Gemini's error
+        // message so local smoke tests reveal bad model IDs or quota blocks.
         let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let err_body = response.text().await.unwrap_or_default();
+            let detail = summarize_gemini_error(&err_body, &api_key);
+            tracing::warn!(%status, model = %self.model_id, %detail, "gemini rate limited");
             return Err(AdvisorError::RateLimited(format!("gemini http {status}")));
         }
         if !status.is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            let detail = summarize_gemini_error(&err_body, &api_key);
+            tracing::warn!(%status, model = %self.model_id, %detail, "gemini api error");
             return Err(AdvisorError::Api(format!("gemini http {status}")));
         }
 
@@ -365,11 +384,26 @@ fn sha256_hex(input: &str) -> String {
 /// `reqwest` errors should not contain the key (it rides in a header, not the
 /// URL), but a redaction pass is cheap insurance against any future carrier.
 #[must_use]
-fn redact(message: &str, secret: &str) -> String {
+pub(crate) fn redact(message: &str, secret: &str) -> String {
     if secret.is_empty() {
         return message.to_owned();
     }
     message.replace(secret, "***")
+}
+
+/// Extract a short, redacted diagnostic message from a non-2xx Gemini JSON
+/// error payload (`{"error": {"message": "..."}}`) for server-side logs only.
+#[must_use]
+pub(crate) fn summarize_gemini_error(raw_body: &str, secret: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(raw_body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(|msg| redact(msg, secret))
+        })
+        .unwrap_or_else(|| redact(raw_body, secret).chars().take(200).collect())
 }
 
 #[cfg(test)]
@@ -417,6 +451,8 @@ mod tests {
                     source: "finnhub".to_owned(),
                 },
                 as_of: captured_at,
+                daily_change: None,
+                daily_change_pct: None,
             }),
             market_value: Some(Money::from_minor(180_000)),
             share_provenance: budget_domain::portfolio::ShareProvenance::Uploaded,
@@ -479,11 +515,9 @@ mod tests {
     fn render_prompt_is_deterministic_for_a_fixed_snapshot() {
         // The advisor renders a stable prompt (no now(), no map iteration), so the
         // prompt_hash is reproducible across calls with the same snapshot.
-        let vault: Arc<dyn SecretVault> = Arc::new(crate::plaid::InMemorySecretVault::new());
-        let advisor = GeminiAdvisor::new(vault, "gemini-2.5-pro".to_owned());
         let snap = fixed_snapshot();
-        let a = advisor.render_prompt(&snap);
-        let b = advisor.render_prompt(&snap);
+        let a = GeminiAdvisor::render_prompt(&snap);
+        let b = GeminiAdvisor::render_prompt(&snap);
         assert_eq!(a, b);
         // The cited ground-truth figures appear verbatim in the prompt so the
         // model can cite them.
@@ -521,5 +555,21 @@ mod tests {
         assert_eq!(redact(msg, "SECRET123"), "request to ...?key=*** failed");
         // An empty secret is a no-op (the vault could not be reached at all).
         assert_eq!(redact(msg, ""), msg);
+    }
+
+    #[test]
+    fn summarize_gemini_error_extracts_json_truncates_raw_and_redacts_secret() {
+        let json_body = r#"{"error":{"code":404,"message":"Model not found for key SECRET999"}}"#;
+        assert_eq!(
+            summarize_gemini_error(json_body, "SECRET999"),
+            "Model not found for key ***"
+        );
+
+        // Non-JSON body truncates to 200 chars and still redacts secret.
+        let long_raw = format!("HTML error SECRET999 {}", "x".repeat(250));
+        let summary = summarize_gemini_error(&long_raw, "SECRET999");
+        assert!(!summary.contains("SECRET999"));
+        assert!(summary.contains("***"));
+        assert!(summary.chars().count() <= 200);
     }
 }

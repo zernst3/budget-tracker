@@ -17,6 +17,7 @@
 
 use async_trait::async_trait;
 use reqwest::Client;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use budget_domain::plaid_api::{
@@ -125,6 +126,169 @@ impl HttpPlaidApi {
             .await
             .map_err(|e| PlaidError::Api(format!("{path}: decode: {}", redact(&e))))
     }
+
+    /// Fetch exact investment holdings, securities, and brokerage cash accounts
+    /// via Plaid `/investments/holdings/get` (`BUDGET-MONEY-1`, read-only).
+    ///
+    /// # Errors
+    /// [`PlaidError::Api`] on transport, auth, or `ITEM_LOGIN_REQUIRED` errors.
+    pub async fn get_investments_holdings(
+        &self,
+        access_token: &str,
+    ) -> Result<PlaidInvestmentsHoldingsResponse, PlaidError> {
+        let body = AccessTokenOnlyBody { access_token };
+        self.post("/investments/holdings/get", body).await
+    }
+
+    /// Fetch real-time account balances via Plaid `/accounts/balance/get`
+    /// (`BUDGET-MONEY-1`, read-only).
+    ///
+    /// # Errors
+    /// [`PlaidError::Api`] on transport, auth, or `ITEM_LOGIN_REQUIRED` errors.
+    pub async fn get_accounts_balance(
+        &self,
+        access_token: &str,
+    ) -> Result<PlaidAccountsBalanceResponse, PlaidError> {
+        let body = AccessTokenOnlyBody { access_token };
+        self.post("/accounts/balance/get", body).await
+    }
+
+    /// Mint a synthetic Sandbox `public_token` via `/sandbox/public_token/create`.
+    ///
+    /// **Hard-guarded to [`PlaidEnvironment::Sandbox`]:** refuses to run against
+    /// Production so no code path can accidentally create a Production Item.
+    ///
+    /// # Errors
+    /// [`PlaidError::Api`] if called on Production or on any Plaid API error.
+    pub async fn sandbox_create_public_token(
+        &self,
+        institution_id: &str,
+        initial_products: &[&str],
+    ) -> Result<String, PlaidError> {
+        if self.environment != PlaidEnvironment::Sandbox {
+            return Err(PlaidError::Api(
+                "sandbox_create_public_token is forbidden outside PlaidEnvironment::Sandbox"
+                    .to_owned(),
+            ));
+        }
+        let body = SandboxPublicTokenBody {
+            institution_id,
+            initial_products,
+        };
+        let resp: SandboxPublicTokenResponse =
+            self.post("/sandbox/public_token/create", body).await?;
+        Ok(resp.public_token)
+    }
+
+    /// Returns `true` when `err` indicates Plaid's `ITEM_LOGIN_REQUIRED`,
+    /// signalling that the user should run Link **Update Mode** (0 extra Items)
+    /// rather than creating a new Item.
+    #[must_use]
+    pub fn is_item_login_required(err: &PlaidError) -> bool {
+        matches!(err, PlaidError::Api(msg) if msg.contains("ITEM_LOGIN_REQUIRED"))
+    }
+}
+
+/// Exact-Decimal balances for a Plaid account (`BUDGET-MONEY-1`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaidAccountBalances {
+    /// Available balance, if reported.
+    #[serde(default)]
+    pub available: Option<Decimal>,
+    /// Current balance, if reported.
+    #[serde(default)]
+    pub current: Option<Decimal>,
+    /// ISO-4217 currency code (e.g. `"USD"`).
+    #[serde(default)]
+    pub iso_currency_code: Option<String>,
+}
+
+/// Account metadata returned by `/accounts/balance/get` and `/investments/holdings/get`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaidHoldingAccount {
+    /// Plaid `account_id`.
+    pub account_id: String,
+    /// Display name.
+    pub name: String,
+    /// Official institution account name, if present.
+    #[serde(default)]
+    pub official_name: Option<String>,
+    /// Last 2–4 digits of the account number.
+    #[serde(default)]
+    pub mask: Option<String>,
+    /// Plaid account type (`"depository"`, `"credit"`, `"investment"`, etc.).
+    #[serde(rename = "type")]
+    pub account_type: String,
+    /// Plaid account subtype (`"checking"`, `"savings"`, `"brokerage"`, `"401k"`, etc.).
+    #[serde(default)]
+    pub subtype: Option<String>,
+    /// Current / available balances.
+    pub balances: PlaidAccountBalances,
+}
+
+/// One investment holding returned by `/investments/holdings/get` (`BUDGET-MONEY-1`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaidWireHolding {
+    /// Plaid `account_id` holding this position.
+    pub account_id: String,
+    /// Cross-reference into `securities`.
+    pub security_id: String,
+    /// Exact share/unit quantity.
+    pub quantity: Decimal,
+    /// Total cost basis across all shares, if reported by the institution.
+    #[serde(default)]
+    pub cost_basis: Option<Decimal>,
+    /// Last institution-reported price per unit.
+    pub institution_price: Decimal,
+    /// Institution-reported total value (`quantity * institution_price`).
+    pub institution_value: Decimal,
+    /// ISO-4217 currency code.
+    #[serde(default)]
+    pub iso_currency_code: Option<String>,
+}
+
+/// Security reference metadata returned by `/investments/holdings/get`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaidWireSecurity {
+    /// Plaid `security_id`.
+    pub security_id: String,
+    /// Ticker symbol (e.g. `"AAPL"`, `"VOO"`), `None` for some workplace CITs/funds.
+    #[serde(default)]
+    pub ticker_symbol: Option<String>,
+    /// Human security name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Security type (`"equity"`, `"etf"`, `"mutual fund"`, `"cash"`, etc.).
+    #[serde(rename = "type", default)]
+    pub security_type: Option<String>,
+    /// `true` for brokerage sweep cash / money-market cash equivalents.
+    #[serde(default)]
+    pub is_cash_equivalent: Option<bool>,
+    /// Previous close price, if available.
+    #[serde(default)]
+    pub close_price: Option<Decimal>,
+}
+
+/// Response envelope from Plaid `/investments/holdings/get`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaidInvestmentsHoldingsResponse {
+    /// Investment accounts belonging to this Item.
+    #[serde(default)]
+    pub accounts: Vec<PlaidHoldingAccount>,
+    /// All holdings across those accounts.
+    #[serde(default)]
+    pub holdings: Vec<PlaidWireHolding>,
+    /// Deduplicated security metadata referenced by `holdings`.
+    #[serde(default)]
+    pub securities: Vec<PlaidWireSecurity>,
+}
+
+/// Response envelope from Plaid `/accounts/balance/get`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaidAccountsBalanceResponse {
+    /// Accounts and their current/available balances.
+    #[serde(default)]
+    pub accounts: Vec<PlaidHoldingAccount>,
 }
 
 /// Strip any chance of a secret leaking via a reqwest error's URL/body echo.
@@ -180,6 +344,22 @@ struct TransactionsSyncBody<'a> {
     access_token: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     cursor: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AccessTokenOnlyBody<'a> {
+    access_token: &'a str,
+}
+
+#[derive(Serialize)]
+struct SandboxPublicTokenBody<'a> {
+    institution_id: &'a str,
+    initial_products: &'a [&'a str],
+}
+
+#[derive(Deserialize)]
+struct SandboxPublicTokenResponse {
+    public_token: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -316,5 +496,31 @@ mod tests {
         assert!(request.products.iter().all(|p| !p.moves_money()));
         assert!(request.products.contains(&PlaidProduct::Transactions));
         assert!(request.products.contains(&PlaidProduct::Accounts));
+    }
+
+    #[tokio::test]
+    async fn sandbox_public_token_refuses_production_environment() {
+        let prod = HttpPlaidApi::new(
+            Client::new(),
+            PlaidCredentials {
+                client_id: "test-client".to_owned(),
+                secret: "test-secret".to_owned(),
+            },
+            PlaidEnvironment::Production,
+        );
+        let res = prod
+            .sandbox_create_public_token("ins_109508", &["transactions"])
+            .await;
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn detects_item_login_required_error() {
+        let login_err = PlaidError::Api(
+            "/investments/holdings/get: 400 Bad Request: ITEM_ERROR/ITEM_LOGIN_REQUIRED".to_owned(),
+        );
+        assert!(HttpPlaidApi::is_item_login_required(&login_err));
+        let other = PlaidError::Api("/investments/holdings/get: 500".to_owned());
+        assert!(!HttpPlaidApi::is_item_login_required(&other));
     }
 }

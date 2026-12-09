@@ -209,6 +209,14 @@ impl ConfigDrivenIncomeExpectation {
 /// arms are complete; the unbuilt arms return
 /// [`ServiceError::UnsupportedIncome`] rather than `todo!()`/`panic!`.
 fn resolve_per_month(config: &PaycheckConfig) -> Result<Money, ServiceError> {
+    // Exact monthly override (e.g. $5,836.03 when semimonthly paychecks are
+    // unequal due to commuter benefits) takes precedence when positive.
+    if let Some(exact_monthly) = config.monthly_amount_override
+        && exact_monthly.is_positive()
+    {
+        return Ok(exact_monthly);
+    }
+
     // BUILT: hourly / variable degradation — a blank amount means no expectation
     // can be formed, so the net degrades to pure actual-tracking (SPEC §4.8).
     // Checked first: a blank amount is buildable irrespective of the nominal

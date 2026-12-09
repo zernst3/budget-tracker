@@ -201,7 +201,7 @@ impl CashBalanceSource for MemBalances {
 
 #[async_trait]
 impl CashBalanceRepository for MemBalances {
-    async fn upsert(&self, balance: &CashBalance) -> Result<(), RepositoryError> {
+    async fn upsert(&self, _user_id: UserId, balance: &CashBalance) -> Result<(), RepositoryError> {
         self.rows
             .lock()
             .map_err(|_| RepositoryError::Database("poisoned".into()))?
@@ -555,6 +555,8 @@ impl MarketDataProvider for FlatMarket {
                 source: "flat".to_owned(),
             },
             as_of: Utc::now(),
+            daily_change: None,
+            daily_change_pct: None,
         }))
     }
 }

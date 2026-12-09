@@ -165,6 +165,7 @@ fn build_categories(
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order,
+            effective_until: None,
         }
     };
 
@@ -333,6 +334,9 @@ fn build_transactions(
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,
@@ -355,6 +359,9 @@ fn build_transactions(
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
+            split_parent_id: None,
+            held_label: None,
             matched_transaction_id: None,
             comment: Some("Demo pre-seeded grocery trip".to_owned()),
             is_transfer: false,
@@ -395,6 +402,8 @@ fn build_accounts(
             account_type: AccountType::Checking,
             plaid_account_id: Some("mock-account-checking".to_owned()),
             plaid_item_id: Some(plaid_item_id),
+            institution_name: Some("Bank of America".to_owned()),
+            account_mask: Some("1234".to_owned()),
         },
         Account {
             id: AccountId::new(demo_id(uid, "account-credit")),
@@ -403,6 +412,8 @@ fn build_accounts(
             account_type: AccountType::Credit,
             plaid_account_id: Some("mock-account-credit".to_owned()),
             plaid_item_id: Some(plaid_item_id),
+            institution_name: Some("Bank of America".to_owned()),
+            account_mask: Some("5678".to_owned()),
         },
     ]
 }
@@ -499,6 +510,7 @@ async fn persist_all(database_url: &str, data: &DemoData) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
     let database_url = env::var("DATABASE_URL")
         .context("DATABASE_URL must be set (the local Postgres connection string)")?;
     let email =

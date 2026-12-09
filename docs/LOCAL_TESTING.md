@@ -199,8 +199,8 @@ Open `http://localhost:8080` in your browser.
 
 ### Adding an authenticator device (the `/account` screen)
 
-Once signed in, the **Account** nav link opens `/account`, which renders your
-CURRENT TOTP second factor as a **scannable QR code** plus the Base32 secret for
+Once signed in, the **Settings** nav link opens `/account`, which displays
+your Budget & Income settings above your CURRENT TOTP second factor as a **scannable QR code** plus the Base32 secret for
 manual entry. Point your phone authenticator app at it to add a device — this
 displays the existing secret (it does not rotate it), so your other devices keep
 working. This is the production-safe way to enroll a new authenticator: the
@@ -270,6 +270,10 @@ working. This is the production-safe way to enroll a new authenticator: the
       $-500.00 on the credit card account. Same `plaid_category`. This is the
       **card-side payment-credit leg** (an inflow that would wrongly offset
       expenses if not excluded).
+    - **added**: `mock-txn-0009-points-redemption` — "CASH BACK REWARD
+      REDEMPTION" $-25.00 on the credit card account, Plaid
+      `personal_finance_category.detailed = INCOME_OTHER_INCOME`. This is the
+      **D11 points-redemption-as-income** scenario (triaged in step 19a below).
 16. Verify the gas row is gone from the Ledger.
 17. Triage the coffee row (assign to a category, e.g. Dining).
 
@@ -307,6 +311,28 @@ working. This is the production-safe way to enroll a new authenticator: the
     credit card linked, the card-payment WITHDRAWAL on checking and the
     corresponding CREDIT on the card account are both excluded from budget math,
     so no double-count occurs.
+
+### D11 points / cashback redemption triage (rewards-as-income)
+
+19a. Page 3 also adds a **+$25 points-redemption credit** on the credit card
+     (`mock-txn-0009-points-redemption`, Plaid `INCOME_OTHER_INCOME`). In the
+     triage inbox it should:
+     - Appear as a **+$25 inflow** row (a card statement credit).
+     - Have the **"Count as income (points / cashback)"** treatment
+       **pre-selected** (the `suggested_income` flag; `SPEC §4.12` D11), with the
+       hint "Plaid: looks like points / cashback income". It is a suggestion only
+       — never auto-applied.
+19b. Confirm the **Count as income** treatment. It requires **no category** (the
+     `income_kind = New` flag removes the row from the inbox, not a category).
+19c. After confirming, verify:
+     - The row is **gone from the triage inbox** (left via `income_kind`, not a
+       category).
+     - The row is **visible in the Ledger** as an income inflow (not an expense).
+     - The **rolling Other balance rose by exactly $25** (envelope-summary
+       header): a redemption is unplanned income that nets into Other by the D5
+       formula, counted once. No category's spend changed.
+     - Try to mark an ordinary **expense** (a negative row) as income — it must be
+       **rejected** (income requires a positive inflow amount).
 
 ### Pull (steady state)
 
@@ -450,13 +476,68 @@ log in (Stage-1 Step 7), and open `http://localhost:8080/portfolio`.
     hallucinated path is covered by the `advisor_mock` integration test; the
     default local mock shows the happy path.)
 
-## Stage 3 — Live smoke test (your keys, real network) — when ready
+## Stage 2.5 — Local real Gemini Free Tier (`.env`, zero Azure cost)
 
-Unset `AI_MODE=mock` and provide, in the vault / config: `KEY_VAULT_URL`,
-secrets `gemini-api-key` (+ optional `finnhub-api-key`, `tiingo` key), and
-`GEMINI_MODEL_IDS` (defaults to `gemini-2.5-pro,gemini-2.5-flash`). Then a real
-Run Review calls Gemini, and prices/dividends resolve through Finnhub→Stooq /
-Tiingo→Yahoo. **Heads-up:** the first live call is where the Gemini wire shape
-(JSON-in-text and `usageMetadata` placement) gets confirmed — if it mis-parses,
-it surfaces safely as `MalformedOutput` (audited, never a crash) and is a ~1-line
-`wire.rs` fix. Flag it and it gets patched.
+Copy `.env.example` to `.env` (gitignored), set `AI_MODE=local`, and paste your
+free-tier `GEMINI_API_KEY` from https://aistudio.google.com/apikey. The binary
+loads `.env` automatically at startup and defaults `GEMINI_MODEL_IDS` to the
+verified free-tier models (`gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite`).
+Prices and dividends automatically fall back to keyless Stooq + Yahoo (or add
+optional `FINNHUB_API_KEY` / `TIINGO_API_KEY` in `.env`).
+
+`EnvSecretVault` is read-only and mechanically rejects any `plaid-*` secret
+names (`BUDGET-PLAID-TOKEN-VAULT-1`), so Plaid stays on `PLAID_MODE=mock` locally.
+
+### Local CSV Drop-Folders (no Plaid required)
+- **Bank & credit-card statements:** Drop `.csv` exports into `./imports/bank/`
+  (configurable via `CSV_IMPORT_DIR`) and click **Scan Bank CSV Folder** on
+  `/pending`. Rows are auto-deduplicated (`csv:<uuid-v5>`), scrubbed of bank,
+  card, and routing numbers before persistence or archiving, clamped to
+  `tracking_start_date`, pending rows skipped, and scrubbed copies archived to
+  `./imports/bank/processed/`.
+- **Gemini Pending Triage Auto-Fill:** Click **Auto-Fill with Gemini** on
+  `/pending` to pre-fill categories, treatments, and rationale hints across the
+  pending inbox (uses the high-quota `lite` model in `GEMINI_MODEL_IDS`, e.g.
+  `gemini-3.5-flash-lite`, or deterministic offline heuristics under
+  `AI_MODE=mock`). Ordinary charges default to **Pay directly**, card payments
+  suggest **Transfer**, cashback/points suggest **Count as income**, and large
+  non-rent purchases (`>= $500` or >1.5x a discretionary category budget) flag
+  **Pay from savings** (when a funded savings pool exists) or **Spread over
+  months**. Rent/mortgage payments are always kept on **Pay directly**. Nothing
+  is auto-submitted — review each row and click **Triage** to confirm.
+- **Natural-language Budget Assistant (on `/budget`):** Type plain-English
+  requests such as *"I'm buying a $3,000 piano keyboard, spread over 4 months"*,
+  *"Add a $450 placeholder on 2026-12-15"*, *"Create a Piano savings fund"*,
+  *"Put $400 into Piano fund"*, or *"Match placeholder to Sweetwater"*. Click
+  **Ask Assistant** to preview the exact validated proposal, then click
+  **Confirm & Apply** to execute through `FundService` / `ExpectedExpenseService`
+  and refresh the Ledger & Envelope Summary immediately.
+- **Budget & Income Settings (on `/account` -> `Settings` nav tab):** Enter
+  your **Expected Monthly Income** (2 equal semimonthly paychecks/month — updates
+  both the Ledger's **Income − Expenses** summary and month-end rollover
+  immediately without restarting the server) and configure every category's
+  monthly `$` budget + **"Assumed expense"** (`Fixed` placeholder) toggle. On
+  `/pending`, tag regular payroll deposits as **Paycheck (budgeted income)** so
+  they reconcile against your expected income without double-counting.
+- **Brokerage positions (3+ accounts):** Drop raw Fidelity/Vanguard/Schwab CSVs
+  into `./imports/portfolio/` (configurable via `PORTFOLIO_CSV_DIR`) and click
+  **Scan Portfolio CSV Folder** on `/portfolio`. Multi-account CSVs split by
+  `Account Name` automatically (or use the filename stem as account label), and
+  each account header includes an **Account DRIP** toggle.
+
+### Automatic Google Drive backups (local Postgres)
+Set `BACKUP_DIR` in `.env` to your macOS Google Drive sync folder (e.g.
+`~/Library/CloudStorage/GoogleDrive-<email>/My Drive/Backups/budget-tracker`)
+and run `./scripts/backup.sh` (or schedule it daily via `launchd`). It writes
+a compressed `pg_dump --format=custom` file and retains the latest 30 backups.
+
+---
+
+## Stage 3 — Production Azure Key Vault smoke test — when ready
+
+Unset `AI_MODE` (defaults to `AzureKeyVault`) and provide, in the vault / config:
+`KEY_VAULT_URL`, secrets `gemini-api-key` (+ optional `finnhub-api-key`,
+`tiingo-api-key`), and `GEMINI_MODEL_IDS` (defaults to
+`gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite`). Then a real Run
+Review calls Gemini through Azure Key Vault, and prices/dividends resolve
+through Finnhub→Stooq / Tiingo→Yahoo.

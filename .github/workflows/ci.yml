@@ -2,9 +2,8 @@ name: CI
 
 # Quality gates (fmt, clippy pedantic + unwrap/expect denied, tests) run on
 # every push and PR. The image build/push + deploy stages run only on push to
-# main and reference secrets/variables that may not exist yet (Zach provisions
-# them during the first interactive deploy, SPEC.md §12). CI is expected to be
-# red on the deploy stage until then.
+# main; the deploy stage is skipped until the Azure variables exist
+# (docs/DEPLOYMENT.md).
 
 on:
   push:
@@ -99,15 +98,22 @@ jobs:
     name: deploy to Azure Container Apps
     runs-on: ubuntu-latest
     needs: [build-and-push]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # The secrets below do NOT exist yet. Zach provisions Azure + sets these
-    # GitHub Actions secrets during the first interactive deploy (SPEC.md §12).
-    # This stage is expected to fail until then.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CONTAINER_APP_NAME != ''
+    # Keyless Azure login with OpenID Connect, the same as rust-portfolio and
+    # itinerary-app: GitHub issues a short-lived token that an Entra app's
+    # federated credential (subject repo:<owner>/<repo>:ref:refs/heads/main)
+    # trusts. No client secret is stored anywhere. The stage is skipped until
+    # the CONTAINER_APP_NAME repository variable exists (docs/DEPLOYMENT.md).
+    permissions:
+      id-token: write
+      contents: read
     steps:
-      - name: Azure login
+      - name: Azure login (OIDC)
         uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Deploy image to Container App
         uses: azure/cli@v2

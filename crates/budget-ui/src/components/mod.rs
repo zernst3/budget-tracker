@@ -10,12 +10,18 @@
 //!   reimplementing a nav header inline (`RUST-DIOXUS-14`). Styled via
 //!   `/app.css` (FE3).
 //!
+//! - [`key_columns`] — the phone-width "Key columns" switch
+//!   ([`KeyColumnsToggle`]) and its cross-tree context: collapses wide tables to
+//!   their essential columns.
+//!
 //! [`webauthn`] is not a visual primitive but the client-side `WebAuthn` ceremony
 //! bridge (`navigator.credentials` via `document::eval`, `RUST-DIOXUS-15`): the
 //! reusable, view-agnostic glue the login + budget views call to run the passkey
 //! register / authenticate ceremonies in the browser.
 
+pub mod key_columns;
 pub mod nav;
 pub mod webauthn;
 
+pub use key_columns::{KeyColumnsToggle, OPTIONAL_COL, use_key_columns};
 pub use nav::NavBar;

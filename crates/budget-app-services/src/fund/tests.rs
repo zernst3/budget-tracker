@@ -520,6 +520,7 @@ fn annual_fund_category(
         fund_balance: Money::ZERO,
         next_due_date: None,
         sort_order: 1,
+        effective_until: None,
     }
 }
 
@@ -867,6 +868,162 @@ async fn buffer_financed_requires_a_buffer_fund() {
     assert!(matches!(err, DomainError::Invariant(_)));
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // end-to-end triage+SQL-parity scenario reads clearest inline
+async fn existing_buffer_financed_purchase_is_not_recharged_against_its_category() {
+    // Triage-originated SpreadOverMonths (SPEC §7 / §4.9 D7): `TriageService::apply`
+    // sets `txn.category_id = Some(category_id)` BEFORE dispatching to the
+    // treatment (triage.rs's shared category-assignment step), then SpreadOverMonths
+    // hands that SAME `txn` to `prepare_existing_buffer_finance`. Unlike the
+    // brand-new-purchase path (`buffer_finance` -> `purchase_txn(.., None, ..)`,
+    // which builds its tracking row uncategorized from scratch), this
+    // existing-transaction path must explicitly CLEAR the category back to `None`
+    // or the already-assigned category survives onto the "zero-impact" tracking
+    // row. `CATEGORY_SPENT_SQL` has no separate buffer-financed exclusion — it
+    // relies entirely on `category_id IS NOT NULL` (see its doc comment: "The
+    // buffer-financed full-price tracking row is uncategorized ... and is
+    // therefore already excluded by construction"), so a left-over category_id
+    // silently re-charges the category the full price every month, even though
+    // `counts_in_month_expense_remaining` correctly excludes the row from the
+    // month net via the obligation's `transaction_id`.
+    let h = harness();
+
+    // Electronics: discretionary, budgeted $150/mo.
+    let electronics_id = CategoryId::generate();
+    {
+        let mut store = h.budgets.store.lock().unwrap();
+        store.categories.push(Category {
+            id: electronics_id,
+            budget_id: h.budget_id,
+            category_key: CategoryKey::generate(),
+            name: "Electronics".to_owned(),
+            amount: Money::from_major(150),
+            grp: CategoryGrp::Discretionary,
+            settle_type: None,
+            expected_bills: None,
+            is_rollover_bucket: false,
+            cadence: Cadence::Monthly,
+            period_months: None,
+            fund_balance: Money::ZERO,
+            next_due_date: None,
+            sort_order: 2,
+            effective_until: None,
+        });
+    }
+
+    let fund = buffer_fund(&h, Money::from_major(5_000), Money::from_major(5_000));
+    let fund_id = fund.id;
+    push_fund(&h, fund);
+
+    // The settled $2,400 Plaid charge, already assigned to Electronics by
+    // TriageService::apply's shared category-assignment step, exactly as it
+    // arrives at `prepare_existing_buffer_finance`.
+    let mut txn = Transaction {
+        id: TransactionId::generate(),
+        user_id: h.user_id,
+        month_id: h.month_id,
+        category_id: Some(electronics_id),
+        account_id: None,
+        date: ymd(2026, 6, 5),
+        amount: Money::from_major(-2_400),
+        description: "New laptop".to_owned(),
+        source: TransactionSource::Plaid,
+        plaid_transaction_id: Some("plaid-txn-1".to_owned()),
+        status: TransactionStatus::Settled,
+        income_kind: None,
+        is_rollover: false,
+        is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
+        matched_transaction_id: None,
+        comment: None,
+        is_transfer: false,
+        plaid_category: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    let txn_id = txn.id;
+
+    let (fund, obligation) = h
+        .service
+        .prepare_existing_buffer_finance(fund_id, &mut txn, 6, now())
+        .await
+        .expect("buffer finance an existing transaction");
+    h.transactions
+        .save(&txn, None)
+        .await
+        .expect("save tracking txn");
+    h.funds.save(&fund, None).await.expect("save fund");
+    h.funds
+        .save_obligation(&obligation, None)
+        .await
+        .expect("save obligation");
+
+    // Sanity: the buffer/obligation math itself is not what's broken here.
+    assert_eq!(fund.balance, Money::from_major(2_600));
+    assert_eq!(obligation.installment_amount, Money::from_major(400));
+
+    // THE BUG: the tracking row must come out of this call uncategorized, just
+    // like the brand-new-purchase path leaves it uncategorized from the start.
+    assert_eq!(
+        txn.category_id, None,
+        "a buffer-financed tracking row must be uncategorized (category_id IS NULL) \
+         or CATEGORY_SPENT_SQL re-charges its category the full price"
+    );
+
+    // Replicate CATEGORY_SPENT_SQL's predicate in-memory (this crate has no DB):
+    // status IN ('settled','expected') AND category_id IS NOT NULL AND
+    // matched_transaction_id IS NULL AND is_fund_draw = false AND
+    // is_transfer = false AND income_kind IS NULL, grouped by category_id. Every
+    // other predicate is already satisfied by this row; only `category_id IS NOT
+    // NULL` is load-bearing for this bug.
+    let counting_rows: Vec<Money> = h
+        .transactions
+        .all()
+        .into_iter()
+        .filter(|t| t.id == txn_id)
+        .filter(|t| {
+            matches!(
+                t.status,
+                TransactionStatus::Settled | TransactionStatus::Expected
+            )
+        })
+        .filter(|t| t.category_id == Some(electronics_id))
+        .filter(|t| t.matched_transaction_id.is_none())
+        .filter(|t| !t.is_fund_draw)
+        .filter(|t| !t.is_transfer)
+        .filter(|t| t.income_kind.is_none())
+        .map(|t| t.amount)
+        .collect();
+    // `CategorySpent::spent` (and this call's `counting_sum`) is `None` when no
+    // row survives the predicate, `Some(sum)` otherwise (presence-based, not
+    // defaulted away before the call) — same shape as the real per-category map.
+    let counting_sum = (!counting_rows.is_empty()).then(|| {
+        counting_rows
+            .into_iter()
+            .fold(Money::ZERO, |acc, a| acc + a)
+    });
+
+    let electronics = h
+        .budgets
+        .find_category(electronics_id)
+        .await
+        .unwrap()
+        .expect("electronics category exists");
+    let spent = budget_domain::predicates::envelope_category_spent(&electronics, counting_sum);
+    let remaining = electronics.amount + spent;
+
+    // Correct behavior: the row is excluded (category_id is None so it never
+    // enters the CATEGORY_SPENT_SQL group-by), so remaining stays at the full
+    // $150 budget. On the buggy code this is instead $150 + (-$2,400) = -$2,250.
+    assert_eq!(
+        remaining,
+        Money::from_major(150),
+        "Electronics must not be recharged the buffer-financed full price"
+    );
+}
+
 // ===========================================================================
 // 3. Sinking funds (SPEC §4.7)
 // ===========================================================================
@@ -941,6 +1098,9 @@ async fn tag_sinking_payout_draws_reserve_and_resets_clock_forward() {
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
+        split_parent_id: None,
+        held_label: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -1001,6 +1161,7 @@ async fn accrue_rejects_non_sinking_category() {
             fund_balance: Money::ZERO,
             next_due_date: None,
             sort_order: 5,
+            effective_until: None,
         });
     }
     let err = h

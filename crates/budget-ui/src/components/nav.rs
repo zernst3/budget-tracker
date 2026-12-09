@@ -68,10 +68,16 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
                     "Pending"
                 }
                 Link {
+                    to: Route::PortfolioReviewView {},
+                    class: "nav-bar__link",
+                    active_class: "active",
+                    "Portfolio"
+                }
+                Link {
                     to: Route::AccountView {},
                     class: "nav-bar__link",
                     active_class: "active",
-                    "Account"
+                    "Settings"
                 }
                 button {
                     class: "nav-bar__signout",

@@ -9,8 +9,8 @@
 //! One process serves three concerns (`RUST-DIOXUS-11`): SSR HTML, the hydrating
 //! wasm client bundle + static assets, and the server-function endpoints declared
 //! in `budget_ui::services` (`RUST-DIOXUS-9`). The router construction (DB
-//! connections, migrations-on-startup, `BUDGET_USER_EMAIL` resolution, AI_MODE /
-//! PLAID_MODE selection, the auth + state Extension layers) lives in
+//! connections, migrations-on-startup, `BUDGET_USER_EMAIL` resolution, `AI_MODE` /
+//! `PLAID_MODE` selection, the auth + state Extension layers) lives in
 //! `budget_ui::server`; this binary only resolves the bind address and serves.
 
 // Server entry: native binary with the custom Axum router + Dioxus SSR.
@@ -20,6 +20,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Load local `.env` if present (no-op in production where env vars come
+    // from the container runtime). Existing shell env vars take precedence.
+    let _ = dotenvy::dotenv();
+
     // Non-verbose logging (SPEC §8: stay under the Log Analytics free tier). The
     // RUST_LOG env var still overrides this default at runtime.
     tracing_subscriber::fmt()
@@ -41,13 +45,20 @@ async fn main() -> anyhow::Result<()> {
     //   `dx serve`'s proxy connects fine in dev.
     // - Otherwise (running the binary bare locally) fall back to
     //   `fullstack_address_or_localhost()`.
-    let address: std::net::SocketAddr = match std::env::var("PORT")
+    // - `LOCAL_LOGIN=1` (passwordless one-click sign-in) ALWAYS binds 127.0.0.1,
+    //   so no other device on the network can reach a login-free server.
+    let local_login =
+        budget_ui::server_state::local_login_from_env().map_err(|e| anyhow::anyhow!(e))?;
+    let mut address: std::net::SocketAddr = match std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
     {
         Some(port) => std::net::SocketAddr::from(([0, 0, 0, 0], port)),
         None => dioxus_cli_config::fullstack_address_or_localhost(),
     };
+    if local_login {
+        address.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
 
     let listener = tokio::net::TcpListener::bind(address)
         .await

@@ -46,11 +46,7 @@ use crate::server_state::{AppState, MonthViewState, PortfolioState, TriageState}
 /// Build an `image/png` response from compiled-in icon bytes (the PWA icons /
 /// favicon / install screenshot, served as static routes).
 fn png(bytes: &'static [u8]) -> axum::response::Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "image/png")],
-        bytes,
-    )
-        .into_response()
+    ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes).into_response()
 }
 
 /// Build the fully wired Axum router for the budget fullstack app.
@@ -62,6 +58,10 @@ fn png(bytes: &'static [u8]) -> axum::response::Response {
 /// routes (`RUST-DIOXUS-11`) and the auth layers mounted around them.
 ///
 /// The caller (`src/main.rs`) binds the listener and serves this router.
+///
+/// # Errors
+/// Returns an error when `DATABASE_URL` is unset, a database connection or
+/// migration fails, or any of the router layers cannot be constructed.
 //
 // The wiring is a linear sequence (connections -> migrations -> state -> router);
 // splitting it would scatter the one-shot startup wiring across helpers without
@@ -107,6 +107,18 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let uow_db = connect()
         .await
         .context("connecting to the database (uow)")?;
+    let paycheck_config_db = connect()
+        .await
+        .context("connecting to the database (paycheck config)")?;
+    let settings_uow_db = connect()
+        .await
+        .context("connecting to the database (settings uow)")?;
+    let backup_db = connect()
+        .await
+        .context("connecting to the database (backup fingerprint)")?;
+    let data_source_modes_db = connect()
+        .await
+        .context("connecting to the database (data source modes)")?;
 
     // Connections for the BACKEND-3 Pull / Pending / triage server functions. Each
     // repository + unit-of-work gets its own pool handle (the SeaORM `mock`-feature
@@ -120,6 +132,10 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let triage_fund_budgets_db = connect()
         .await
         .context("connecting to the database (triage fund budgets)")?;
+    // Month lookups for the triage carryover correction (BUDGET-ROLLOVER-INTEGRITY-1).
+    let triage_carryover_months_db = connect()
+        .await
+        .context("connecting to the database (triage carryover months)")?;
     let triage_fund_uow_db = connect()
         .await
         .context("connecting to the database (triage fund uow)")?;
@@ -169,6 +185,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let portfolio_drip_applications_db = connect()
         .await
         .context("connecting to the database (portfolio drip applications)")?;
+    let portfolio_settings_db = connect()
+        .await
+        .context("connecting to the database (portfolio account settings)")?;
 
     // Apply pending schema migrations before serving any traffic (idempotent).
     run_pending_migrations(&db)
@@ -200,17 +219,119 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let state = AppState::from_connections(db, credentials_db)
         .map_err(|e| anyhow::anyhow!("building the webauthn engine: {e}"))?;
 
+    // The two-step sign-in's emailed codes (`LOGIN_CODE_EMAILS` + `MAILGUN_DOMAIN`,
+    // or `LOGIN_CODE_DEV_FILE` locally). Misconfigured mail fails startup.
+    let challenges_db = connect()
+        .await
+        .context("connecting to the database (login codes)")?;
+    let signin_state = crate::server_state::signin::SigninState::from_env(challenges_db)
+        .map_err(|e| anyhow::anyhow!("configuring sign-in codes: {e}"))?;
+
+    // Resolve the single provisioned user once from `BUDGET_USER_EMAIL` (SPEC §9)
+    // so both `MonthViewState` (real `ConfigDrivenIncomeExpectation`, DRIFT
+    // MUST-FIX #1) and `PortfolioState` bind cleanly to it.
+    let single_user = match std::env::var("BUDGET_USER_EMAIL") {
+        Ok(email) if !email.trim().is_empty() => {
+            match state.users.find_by_email(email.trim()).await {
+                Ok(Some(user)) => Some(user),
+                Ok(None) => {
+                    tracing::warn!(
+                        "BUDGET_USER_EMAIL set but no matching user found (provision the user first)"
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("BUDGET_USER_EMAIL user lookup failed: {e}");
+                    None
+                }
+            }
+        }
+        _ => {
+            tracing::info!(
+                "BUDGET_USER_EMAIL not set: portfolio routes stay unmounted and month income \
+                 expectation falls back to UnwiredIncomeStub"
+            );
+            None
+        }
+    };
+
+    // Local passwordless sign-in resolves to the single user, or stays off.
+    let local_login_user =
+        if crate::server_state::local_login_from_env().map_err(|e| anyhow::anyhow!(e))? {
+            if single_user.is_none() {
+                tracing::warn!(
+                    "LOCAL_LOGIN=1 but BUDGET_USER_EMAIL did not resolve to a user: \
+                 one-click sign-in stays off"
+                );
+            }
+            single_user.as_ref().map(|u| u.id)
+        } else {
+            None
+        };
+
+    // Load the user's real `ConfigDrivenIncomeExpectation` from `paycheck_config`
+    // (DRIFT_REPORT MUST-FIX #1), falling back safely to `UnwiredIncomeStub` if
+    // no user or paycheck_config exists yet. Wrap in `LiveIncomeExpectation` so
+    // editing expected income in the Settings UI updates both Ledger and rollover
+    // immediately without a server restart.
+    let paycheck_repo: std::sync::Arc<dyn budget_domain::repositories::PaycheckConfigRepository> =
+        std::sync::Arc::new(
+            budget_infrastructure::PostgresPaycheckConfigRepository::new(paycheck_config_db),
+        );
+    let initial_income = crate::server_state::resolve_income_expectation(
+        single_user.as_ref().map(|u| u.id),
+        paycheck_repo.as_ref(),
+    )
+    .await;
+    let live_income = std::sync::Arc::new(crate::server_state::LiveIncomeExpectation::new(
+        initial_income,
+    ));
+    let income_expectation: std::sync::Arc<dyn budget_app_services::IncomeExpectation> =
+        std::sync::Arc::clone(&live_income)
+            as std::sync::Arc<dyn budget_app_services::IncomeExpectation>;
+    let settings_uow: std::sync::Arc<dyn budget_domain::uow::UowProvider> = std::sync::Arc::new(
+        budget_infrastructure::SeaOrmUowProvider::new(settings_uow_db),
+    );
+    let settings_state =
+        crate::server_state::SettingsState::new(paycheck_repo, live_income, settings_uow);
+
+    // Per-user Ledger / Portfolio Plaid on-off switches (migration m0015).
+    let data_source_state = crate::server_state::DataSourceState::new(std::sync::Arc::new(
+        budget_infrastructure::PostgresDataSourceModeRepository::new(data_source_modes_db),
+    ));
+
+    // Automated change-detected + manual dated Postgres backups (Google Drive folder).
+    let backup_state = crate::backup::BackupState::new(
+        backup_db,
+        crate::backup::BackupConfig::from_env(database_url.clone()),
+    );
+    std::sync::Arc::clone(&backup_state.manager).spawn_background_loop();
+
     // Month-view state: repos + lifecycle service for the B4 server functions.
-    let month_view_state =
-        MonthViewState::from_connections(months_db, budgets_db, txns_db, funds_db, uow_db);
+    let month_view_state = MonthViewState::from_connections_with_income(
+        months_db,
+        budgets_db,
+        txns_db,
+        funds_db,
+        uow_db,
+        income_expectation,
+    );
 
     // Triage state: the Pull (Plaid sync) + Pending-inbox + atomic-triage services
     // for the BACKEND-3 server functions. Plaid is wired only when the credentials +
     // Key Vault URL are present in the environment (otherwise Pull 503s, SPEC §6).
+    let triage_accounts_db = Database::connect(&database_url)
+        .await
+        .context("connecting accounts pool for triage")?;
+    let triage_accounts: std::sync::Arc<dyn budget_domain::repositories::PlaidItemRepository> =
+        std::sync::Arc::new(budget_infrastructure::PostgresPlaidItemRepository::new(
+            triage_accounts_db,
+        ));
     let triage_state = TriageState::from_connections(
         triage_txns_db,
         triage_funds_db,
         triage_fund_budgets_db,
+        triage_carryover_months_db,
         triage_fund_uow_db,
         triage_uow_db,
         triage_plaid_items_db,
@@ -220,58 +341,46 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         triage_plaid_engine_uow_db,
         triage_plaid_sync_uow_db,
     )
-    .map_err(|e| anyhow::anyhow!("building the triage/plaid state: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("building the triage/plaid state: {e}"))?
+    .with_accounts(triage_accounts);
 
-    // AI Portfolio Insights state (positions / cash / review). The cash-balance
-    // adapter is bound to the single app user (SPEC §9); the user is provisioned
-    // out-of-band, so resolve its id at startup from the `BUDGET_USER_EMAIL`
-    // config. If that is unset or the user does not exist yet, the portfolio
-    // Extension is NOT mounted (the portfolio routes then return the standard
-    // "state unavailable" 500, mirroring the Plaid-optional posture) — no other
-    // route is affected. The advisor / market / vault selection inside
-    // `from_connections` is driven by `AI_MODE` (mock vs real Gemini), mirroring
-    // `PLAID_MODE`.
-    let portfolio_state = match std::env::var("BUDGET_USER_EMAIL") {
-        Ok(email) if !email.trim().is_empty() => {
-            match state.users.find_by_email(email.trim()).await {
-                Ok(Some(user)) => match PortfolioState::from_connections(
-                    portfolio_positions_db,
-                    portfolio_balances_db,
-                    portfolio_review_runs_db,
-                    portfolio_review_uow_db,
-                    portfolio_dividend_cache_db,
-                    portfolio_drip_applications_db,
-                    user.id,
-                ) {
-                    Ok(ps) => Some(ps),
-                    Err(e) => {
-                        tracing::warn!(
-                            "AI Portfolio Insights not wired (AI real-path \
-                             prerequisites missing): {e}"
-                        );
-                        None
-                    }
-                },
-                Ok(None) => {
-                    tracing::warn!(
-                        "AI Portfolio Insights not wired: BUDGET_USER_EMAIL set but no \
-                         matching user (provision the user first)"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!("AI Portfolio Insights not wired (user lookup failed): {e}");
-                    None
-                }
+    // Live Finnhub WebSocket hub (free tier: up to 50 symbols, server-side so
+    // `FINNHUB_API_KEY` never touches the browser). Disabled under `AI_MODE=mock`
+    // or when `FINNHUB_API_KEY` is unset.
+    let live_quotes_hub = match (
+        std::env::var("AI_MODE").ok().as_deref(),
+        std::env::var("FINNHUB_API_KEY").ok(),
+    ) {
+        (Some("mock"), _) => crate::finnhub_ws::FinnhubLiveHub::disabled(),
+        (_, Some(key)) if !key.trim().is_empty() => {
+            crate::finnhub_ws::FinnhubLiveHub::spawn(key.trim().to_owned())
+        }
+        _ => crate::finnhub_ws::FinnhubLiveHub::disabled(),
+    };
+
+    // AI Portfolio Insights state (positions / cash / review). The advisor /
+    // market / vault selection inside `from_connections` is driven by `AI_MODE`
+    // (`mock` | `local` | default Azure Key Vault).
+    let portfolio_state = match single_user {
+        Some(user) => match PortfolioState::from_connections(
+            portfolio_positions_db,
+            portfolio_balances_db,
+            portfolio_review_runs_db,
+            portfolio_review_uow_db,
+            portfolio_dividend_cache_db,
+            portfolio_drip_applications_db,
+            user.id,
+        ) {
+            Ok(ps) => Some(
+                ps.with_settings_db(portfolio_settings_db)
+                    .with_live_quotes(std::sync::Arc::clone(&live_quotes_hub)),
+            ),
+            Err(e) => {
+                tracing::warn!("AI Portfolio Insights not wired (AI prerequisites missing): {e}");
+                None
             }
-        }
-        _ => {
-            tracing::info!(
-                "AI Portfolio Insights not wired: set BUDGET_USER_EMAIL to the \
-                 provisioned single-user email to enable the portfolio routes"
-            );
-            None
-        }
+        },
+        None => None,
     };
 
     // Build the Axum router: SSR + static client bundle + server-function
@@ -310,7 +419,13 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
             get(|| async {
                 (
                     [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../static/app.css"),
+                    // mobile.css is the phone-width layer; appended so it
+                    // wins the cascade over app.css on equal specificity.
+                    concat!(
+                        include_str!("../static/app.css"),
+                        "\n",
+                        include_str!("../static/mobile.css")
+                    ),
                 )
                     .into_response()
             }),
@@ -347,14 +462,34 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
             "/favicon.ico",
             get(|| async { png(include_bytes!("../static/icons/favicon-32x32.png")) }),
         )
+        // Authenticated SSE stream for live Finnhub WebSocket quote ticks.
+        .route(
+            "/api/quotes/stream",
+            get(crate::finnhub_ws::sse_quotes_handler),
+        )
+        // Quietly accept Dioxus's debug hot-reload probe (`/_dioxus`) when running
+        // the compiled debug binary directly so DevTools stays free of WS errors.
+        .route("/_dioxus", get(crate::finnhub_ws::noop_dev_ws))
         // Dioxus fullstack app: SSR HTML + client bundle + server functions
         .serve_dioxus_application(config, crate::App)
+        // Revalidate unversioned WASM/JS bundles on reload so browsers never
+        // stay pinned to a stale client bundle after a rebuild (ARCH-MIDDLEWARE-FIRST-1).
+        .layer(axum::middleware::from_fn(revalidate_wasm_assets))
+        // Body limit (ARCH-MIDDLEWARE-FIRST-1, ARCH-BOUNDARY-VALIDATION-1):
+        // Axum's 2 MiB default would silently reject multi-file CSV uploads
+        // up to our 10 MiB combined limit (+ JSON escaping overhead).
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         // Layer order: session layer first (populates `Session` extension),
-        // then state extensions. All three extensions are visible to server-
+        // then state extensions. All extensions are visible to server-
         // function handlers downstream.
+        .layer(Extension(live_quotes_hub))
+        .layer(Extension(backup_state))
+        .layer(Extension(settings_state))
+        .layer(Extension(data_source_state))
         .layer(Extension(triage_state))
         .layer(Extension(month_view_state))
         .layer(Extension(state))
+        .layer(Extension(signin_state))
         .layer(session_layer);
 
     // Mount the AI Portfolio Insights state only when it resolved (see above).
@@ -363,5 +498,63 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         None => router,
     };
 
+    // Local passwordless sign-in (`LOCAL_LOGIN=1`): mounted only when requested,
+    // not in a deployed container (startup error), and the single user resolved.
+    // `main.rs` binds 127.0.0.1 in this mode so only this computer can reach it.
+    let router = match local_login_user {
+        Some(user_id) => {
+            tracing::warn!(
+                "LOCAL_LOGIN=1 — passwordless one-click sign-in is ON for the single \
+                 user. Local use only; never set this in a deployment."
+            );
+            router.layer(Extension(crate::server_state::LocalLoginState { user_id }))
+        }
+        None => router,
+    };
+
     Ok(router)
+}
+
+/// Returns `true` for unversioned frontend assets that must revalidate on
+/// reload (`Cache-Control: no-cache`) so rebuilds take effect immediately.
+#[must_use]
+fn is_no_cache_asset_path(path: &str) -> bool {
+    path == "/app.css"
+        || path == "/service-worker.js"
+        || path.starts_with("/wasm/")
+        || path.starts_with("/assets/")
+}
+
+/// Ensure unversioned `/app.css`, `/service-worker.js`, `/wasm/*`, and
+/// `/assets/*` client assets always carry `Cache-Control: no-cache` in one
+/// middleware (`ARCH-MIDDLEWARE-FIRST-1`).
+async fn revalidate_wasm_assets(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let should_revalidate = is_no_cache_asset_path(req.uri().path());
+    let mut res = next.run(req).await;
+    if should_revalidate {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_cache_asset_path;
+
+    #[test]
+    fn no_cache_asset_matcher_covers_unversioned_shell_and_wasm_paths() {
+        assert!(is_no_cache_asset_path("/app.css"));
+        assert!(is_no_cache_asset_path("/service-worker.js"));
+        assert!(is_no_cache_asset_path("/wasm/budget-server.js"));
+        assert!(is_no_cache_asset_path("/wasm/budget-server_bg.wasm"));
+        assert!(is_no_cache_asset_path("/assets/app.css"));
+        assert!(!is_no_cache_asset_path("/budget"));
+        assert!(!is_no_cache_asset_path("/api/health"));
+    }
 }

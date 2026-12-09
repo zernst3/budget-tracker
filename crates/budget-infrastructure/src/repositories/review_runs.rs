@@ -153,9 +153,7 @@ mod tests {
             snapshot: get_json(am.snapshot),
             outcomes: get_json(am.outcomes),
             recommendations: get_json(am.recommendations),
-            terminal_state: review_runs_mapper::terminal_state_to_entity(
-                run.terminal_state.clone(),
-            ),
+            terminal_state: review_runs_mapper::terminal_state_to_entity(&run.terminal_state),
             prompt_tokens: None,
             completion_tokens: None,
             finish_reason: None,
