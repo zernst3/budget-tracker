@@ -15,29 +15,21 @@ Status as of 2026-12-09. The cost reasoning behind these choices is in `docs/AZU
 | Connection URLs in Key Vault `budgettrackerprodkv`: `database-url` (pooled, for the app) and `database-url-direct` (for the transfer) | Key Vault | byte-for-byte check against Neon's values |
 | Terraform: the retired Neon-on-Azure resource is gone; `DATABASE_URL` comes from the vault secret by URI; `AZURE_CLIENT_ID` is set | `infra/` | `terraform validate` |
 
-## Decision needed before `terraform apply`
+## Going live at budget.zachary-ernst.dev
 
-**Domain.** Passkeys (WebAuthn) and cookies need a stable host name, e.g. `budget.zachary-ernst.dev`: a CNAME and an `asuid` TXT record at Squarespace, then a managed certificate, the same way as itinerary-app.
+Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `PLAID_ENV`, `PLAID_TOKEN_REFS`. `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
 
-## Terraform still to add once the domain is set
+1. **The image exists in GHCR**: merge to `main` so CI pushes `ghcr.io/zernst3/budget-tracker:latest`, and make the package public (or set `ghcr_pull_token`).
+2. **Secrets in the vault** (values never printed; `database-url` and `database-url-direct` are already there): `plaid-client-id`, `plaid-secret`, `gemini-api-key`, `finnhub-api-key`.
+3. **`infra/terraform.tfvars`** (gitignored): `azure_subscription_id`, `azure_tenant_id`, `budget_user_email`; later `plaid_enabled = true`, `plaid_environment = "production"`, `plaid_token_refs`.
+4. **First apply**, then read the two DNS records: `terraform output dns_records` and `terraform output -raw custom_domain_verification_id`.
+5. **At Squarespace DNS** for zachary-ernst.dev add:
+   - CNAME `budget` → the app's `*.azurecontainerapps.io` FQDN
+   - TXT `asuid.budget` → the verification id
+6. **Second apply** with `custom_domain_dns_ready = true`. It runs `az containerapp hostname add` and `hostname bind --validation-method CNAME`, which issues the free managed certificate (a few minutes).
+7. Open https://budget.zachary-ernst.dev. Never sign in through the `*.azurecontainerapps.io` address: passkeys are bound to the domain.
 
-- The remaining container settings. Secrets come from Key Vault references, never as plain values:
-
-| Setting | Value |
-|---|---|
-| `DATABASE_URL` | Key Vault `database-url` (wired) |
-| `KEY_VAULT_URL` | the vault URI (wired) |
-| `AZURE_CLIENT_ID` | the app identity's client id (wired; without it Key Vault reads fail) |
-| `BUDGET_USER_EMAIL` | your account's email |
-| `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` | the domain / `https://` + the domain |
-| `PLAID_ENV`, `PLAID_TOKEN_REFS` | as in `.env` today |
-| `PLAID_CLIENT_ID`, `PLAID_SECRET` | Key Vault (`plaid-client-id`, `plaid-secret`, already declared) |
-| `AI_MODE`, `GEMINI_MODEL_IDS` | as in `.env` today |
-| `GEMINI_API_KEY`, `FINNHUB_API_KEY` | Key Vault (new secrets) |
-
-- Never set `LOCAL_LOGIN`, `TOTP_BYPASS`, `CSV_IMPORT_DIR`, `PORTFOLIO_CSV_DIR` or `BACKUP_DIR` in the cloud. The image already sets `SECURE_COOKIES=1`, `TZ=America/New_York` and `BACKUP_INTERVAL_SECS=0`.
-- Remove the unused `app-auth-secret` and the `integrations/github` provider; the app reads neither.
-- Optional: move state to a remote backend (the commented stub in `versions.tf`).
+Never set `LOCAL_LOGIN`, `TOTP_BYPASS`, `CSV_IMPORT_DIR`, `PORTFOLIO_CSV_DIR` or `BACKUP_DIR` in the cloud. The image already sets `SECURE_COOKIES=1`, `TZ=America/New_York` and `BACKUP_INTERVAL_SECS=0`. Optional later: move state to a remote backend (the commented stub in `versions.tf`).
 
 ## GitHub setup (once)
 

@@ -23,3 +23,27 @@ output "managed_identity_client_id" {
   value       = azurerm_user_assigned_identity.app.client_id
 }
 
+output "custom_domain_verification_id" {
+  description = "Value of the asuid TXT record (`terraform output -raw custom_domain_verification_id`)."
+  value       = azurerm_container_app.main.custom_domain_verification_id
+  sensitive   = true
+}
+
+output "dns_records" {
+  description = "The two records to add at the DNS host (Squarespace) before setting custom_domain_dns_ready = true."
+  value = {
+    cname = {
+      host  = split(".", var.custom_domain)[0]
+      value = azurerm_container_app.main.ingress[0].fqdn
+    }
+    txt = {
+      host  = "asuid.${split(".", var.custom_domain)[0]}"
+      value = "terraform output -raw custom_domain_verification_id"
+    }
+  }
+}
+
+output "app_url" {
+  description = "Where the app lives once the domain is bound."
+  value       = "https://${var.custom_domain}"
+}

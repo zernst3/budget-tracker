@@ -20,10 +20,6 @@ terraform {
       source  = "hashicorp/azurerm"
       version = "~> 4.0"
     }
-    github = {
-      source  = "integrations/github"
-      version = "~> 6.0"
-    }
   }
 
   # Remote-state backend stub. Uncomment and fill in once the state storage
@@ -46,10 +42,4 @@ provider "azurerm" {
 
   subscription_id = var.azure_subscription_id
   tenant_id       = var.azure_tenant_id
-}
-
-provider "github" {
-  # GITHUB_TOKEN env var or token = var.github_token.
-  token = var.github_token
-  owner = var.github_owner
 }

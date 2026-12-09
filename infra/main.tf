@@ -17,8 +17,9 @@
 #   + Log Analytics (free tier) -> Container Apps environment
 #   + User-assigned managed identity with Key Vault access (Get/List secrets)
 #
-# No secret values are committed or held in Terraform state for the database:
-# the Container App references the vault secret by its URI.
+# No secret values are committed or held in Terraform state: the database URL
+# and Plaid credentials are written to Key Vault out of band, and the Container
+# App references each by its vault URI.
 ###############################################################################
 
 locals {
@@ -101,34 +102,9 @@ resource "azurerm_role_assignment" "app_kv_reader" {
 # never sees or stores them. The Container App points at the secret by its
 # versionless URI and always resolves the latest version.
 locals {
-  database_url_secret_id = "${azurerm_key_vault.main.vault_uri}secrets/database-url"
-}
-
-resource "azurerm_key_vault_secret" "plaid_client_id" {
-  count        = var.plaid_client_id != "" ? 1 : 0
-  name         = "plaid-client-id"
-  value        = var.plaid_client_id
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
-}
-
-resource "azurerm_key_vault_secret" "plaid_secret" {
-  count        = var.plaid_secret != "" ? 1 : 0
-  name         = "plaid-secret"
-  value        = var.plaid_secret
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
-}
-
-resource "azurerm_key_vault_secret" "app_auth_secret" {
-  count        = var.app_auth_secret != "" ? 1 : 0
-  name         = "app-auth-secret"
-  value        = var.app_auth_secret
-  key_vault_id = azurerm_key_vault.main.id
-
-  depends_on = [azurerm_role_assignment.deployer_kv_admin]
+  database_url_secret_id    = "${azurerm_key_vault.main.vault_uri}secrets/database-url"
+  plaid_client_id_secret_id = "${azurerm_key_vault.main.vault_uri}secrets/plaid-client-id"
+  plaid_secret_secret_id    = "${azurerm_key_vault.main.vault_uri}secrets/plaid-secret"
 }
 
 # ---- Container Apps environment ---------------------------------------------
@@ -187,6 +163,19 @@ resource "azurerm_container_app" "main" {
     identity            = azurerm_user_assigned_identity.app.id
   }
 
+  # Plaid credentials, by vault URI, once var.plaid_enabled says they exist.
+  dynamic "secret" {
+    for_each = var.plaid_enabled ? {
+      "plaid-client-id" = local.plaid_client_id_secret_id
+      "plaid-secret"    = local.plaid_secret_secret_id
+    } : {}
+    content {
+      name                = secret.key
+      key_vault_secret_id = secret.value
+      identity            = azurerm_user_assigned_identity.app.id
+    }
+  }
+
   ingress {
     external_enabled = true
     target_port      = var.container_target_port
@@ -232,10 +221,97 @@ resource "azurerm_container_app" "main" {
         name  = "KEY_VAULT_URL"
         value = azurerm_key_vault.main.vault_uri
       }
+
+      # Single-user binding and sign-in. Passkeys are bound to the RP ID, so
+      # it is the custom domain from the first deploy, never the default
+      # *.azurecontainerapps.io name (that would orphan every passkey later).
+      env {
+        name  = "BUDGET_USER_EMAIL"
+        value = var.budget_user_email
+      }
+
+      env {
+        name  = "WEBAUTHN_RP_ID"
+        value = var.custom_domain
+      }
+
+      env {
+        name  = "WEBAUTHN_RP_ORIGIN"
+        value = "https://${var.custom_domain}"
+      }
+
+      env {
+        name  = "PLAID_ENV"
+        value = var.plaid_environment
+      }
+
+      dynamic "env" {
+        for_each = var.plaid_token_refs != "" ? [var.plaid_token_refs] : []
+        content {
+          name  = "PLAID_TOKEN_REFS"
+          value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.plaid_enabled ? {
+          PLAID_CLIENT_ID = "plaid-client-id"
+          PLAID_SECRET    = "plaid-secret"
+        } : {}
+        content {
+          name        = env.key
+          secret_name = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.gemini_model_ids != "" ? [var.gemini_model_ids] : []
+        content {
+          name  = "GEMINI_MODEL_IDS"
+          value = env.value
+        }
+      }
     }
+  }
+
+  # CI deploys new images (`az containerapp update --image`); Terraform owns
+  # everything else and must not roll the image back.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
   }
 
   depends_on = [
     azurerm_role_assignment.app_kv_reader,
   ]
+}
+
+# ---- Custom domain + free managed certificate ---------------------------------
+# Runs once DNS exists (var.custom_domain_dns_ready). Azure first verifies the
+# asuid TXT record (hostname add), then issues a managed certificate by CNAME
+# validation and binds it with SNI (hostname bind), the same two commands
+# rust-portfolio and itinerary-app were bound with. In azurerm the managed
+# certificate depends on the domain, and the domain's binding would depend on
+# the certificate, a cycle; the CLI does both in one step. The bound domain
+# shows up as the app's computed ingress.custom_domain, so plans stay clean.
+resource "terraform_data" "custom_domain" {
+  count = var.custom_domain_dns_ready ? 1 : 0
+
+  triggers_replace = [azurerm_container_app.main.id, var.custom_domain]
+
+  provisioner "local-exec" {
+    command     = <<-EOT
+      set -euo pipefail
+      az containerapp hostname add \
+        --resource-group '${azurerm_resource_group.main.name}' \
+        --name '${azurerm_container_app.main.name}' \
+        --hostname '${var.custom_domain}'
+      az containerapp hostname bind \
+        --resource-group '${azurerm_resource_group.main.name}' \
+        --name '${azurerm_container_app.main.name}' \
+        --environment '${azurerm_container_app_environment.main.name}' \
+        --hostname '${var.custom_domain}' \
+        --validation-method CNAME
+    EOT
+    interpreter = ["/bin/bash", "-c"]
+  }
 }
