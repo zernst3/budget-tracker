@@ -73,7 +73,7 @@ pub trait DataSourceModeRepository: Send + Sync {
     async fn get(&self, user_id: UserId) -> Result<DataSourceModes, RepositoryError>;
 
     /// Persist both switches for `user_id`. Switching the Ledger from CSV to
-    /// Plaid also stamps today's America/New_York date as the Ledger cutover
+    /// Plaid also stamps today's `America/New_York` date as the Ledger cutover
     /// ([`Self::ledger_plaid_since`], migration m0017); switching back keeps it.
     ///
     /// # Errors

@@ -13,8 +13,10 @@ fi
 echo "==> [1/4] cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
-echo "==> [2/4] cargo clippy (workspace, all-targets, -D warnings)"
-cargo clippy --workspace --all-targets ${OFFLINE_FLAG} -q -- -D warnings
+# Same flags as CI's clippy job (.github/workflows/ci.yml), so a passing gate
+# means a passing CI: pedantic lints and every feature, warnings denied.
+echo "==> [2/4] cargo clippy (workspace, all-targets, all-features, pedantic, -D warnings)"
+cargo clippy --workspace --all-targets --all-features ${OFFLINE_FLAG} -q -- -W clippy::pedantic -D warnings
 
 echo "==> [3/4] cargo test (workspace, quiet)"
 cargo test --workspace ${OFFLINE_FLAG} -q

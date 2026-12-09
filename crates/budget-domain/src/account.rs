@@ -154,7 +154,7 @@ fn preamble_lines(content: &str) -> Vec<&str> {
 
 /// Whether lowercase `hay` contains `term` as a word of its own: a letter may
 /// not touch either end of the match where the term itself starts or ends with
-/// a letter. Digits and punctuation may ("chase_4821", "chase4821"), so
+/// a letter. Digits and punctuation may (`chase_4821`, `chase4821`), so
 /// "purchase" never reads as "chase".
 fn contains_term(hay: &str, term: &str) -> bool {
     let starts_alpha = term.starts_with(|c: char| c.is_ascii_alphabetic());

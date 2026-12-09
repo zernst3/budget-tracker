@@ -2,7 +2,7 @@
 //! (`RUST-DOMAIN-1..7`, `BUDGET-MONEY-1`, `ARCH-EXACT-DECIMALS-1`,
 //! `ARCH-UTC-TIMESTAMPS-1`, `ARCH-REPO-PER-AGGREGATE-1`).
 //!
-//! Pure, WASM-clean business rules for Lunch Money API v2 and SnapTrade
+//! Pure, WASM-clean business rules for Lunch Money API v2 and `SnapTrade`
 //! connection monitoring, 5-day silent-stall detection, and exact-Decimal
 //! Morgan Stanley balance-drift alerting (> 1% or > $50).
 
@@ -55,7 +55,7 @@ impl From<Uuid> for ExternalSyncConnectionId {
 pub enum ExternalSyncProvider {
     /// Lunch Money API v2 (bank/card transactions + Plaid account health & balances).
     LunchMoney,
-    /// SnapTrade Personal API (brokerage holdings for Fidelity & Schwab).
+    /// `SnapTrade` Personal API (brokerage holdings for Fidelity & Schwab).
     SnapTrade,
 }
 

@@ -27,6 +27,11 @@ use crate::money::Money;
 use crate::predicates::counts_in_budget;
 
 /// A transaction record.
+///
+/// `is_rollover`, `is_fund_draw`, `is_carryover_correction` and `is_transfer`
+/// are independent flags, each mirroring its own column, not a state machine,
+/// so the `struct_excessive_bools` lint is allowed here.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transaction {
     /// Stable identity.
