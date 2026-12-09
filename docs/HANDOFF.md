@@ -40,6 +40,7 @@ PORT=8080 ~/.local/budget-tracker/server
 2. **Read-Only Key Vault Plaid Sync (Ready for Next Week's Tokens):**
    - **Switch day:** `docs/PLAID_SWITCH_RUNBOOK.md` (backup, same-day CSV + Paste Pending, `.env`, toggles, first-sync checklist, rollback). Pre-switch pending charges are handed to Plaid by the engine (`PLAID_SYNC_DESIGN.md` §2.10); leftovers are listed on `/pending` with **Remove**.
    - **Runbook:** `docs/PLAID_TOKEN_RUNBOOK.md` (Phase 1 Sandbox, Phase 2 Production 1-Item-per-institution starting with **Morgan Stanley first**, Phase 3 `ITEM_LOGIN_REQUIRED` **Update Mode** with 0 extra Items).
+   - **Cloud deploy:** `docs/DEPLOYMENT.md` (what is ready, decisions pending, `scripts/transfer-db.sh` switch-day steps). Cost study across rust-portfolio / itinerary-app / budget-tracker: `docs/AZURE_CONSOLIDATION.md`. The Neon-on-Azure database path is retired (March 2026).
    - **Azure Infrastructure Deployed (`infra/main.tf`, `3116706`):**
      - Resource Group: `budget-tracker-prod-rg` (`eastus`)
      - Key Vault: `budgettrackerprodkv` (`https://budgettrackerprodkv.vault.azure.net/`) — RBAC-enabled, **90-day soft-delete**, **purge protection enabled**.

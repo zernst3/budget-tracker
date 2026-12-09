@@ -1,3 +1,9 @@
+> **Retired (2026-12-09).** Microsoft retired the Neon Azure Native Integration on
+> March 13, 2026, and Neon deprecated its Azure regions on April 7, 2026, so the
+> `azapi_resource.neon` path below can no longer be created. The database host is
+> being re-decided; see `docs/AZURE_CONSOLIDATION.md` and `docs/DEPLOYMENT.md`.
+> This page is kept for history only.
+
 # Database deployment — Neon Serverless Postgres as an Azure Native resource
 
 The database is **Neon Serverless Postgres provisioned as an Azure Native ISV

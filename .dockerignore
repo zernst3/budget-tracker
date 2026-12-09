@@ -1,0 +1,21 @@
+# Never send secrets or local state into a Docker build context.
+.env
+.env.*
+!.env.example
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+!**/*.tfvars.example
+infra/.terraform/
+
+# Build output and local tooling: the image builds from source.
+target/
+**/target/
+.git/
+.github/
+# docs/: only the two guides the assistant compiles in (include_str!).
+docs/
+!docs/USER_GUIDE.md
+!docs/TECHNICAL_GUIDE.md
+.build-progress.md
+.portfolio-progress.md
