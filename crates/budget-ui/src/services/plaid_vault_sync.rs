@@ -9,7 +9,7 @@
 //!   (**Azure Key Vault** via `KEY_VAULT_URL` in production or local `az login`;
 //!   `EnvSecretVault` fallback allowed **only** when `PLAID_ENV=sandbox`) and
 //!   dropped immediately after the Plaid HTTPS call.
-//! - Raw tokens are NEVER logged, NEVER stored in PostgreSQL, and NEVER sent to
+//! - Raw tokens are NEVER logged, NEVER stored in `PostgreSQL`, and NEVER sent to
 //!   the browser.
 //! - When Plaid returns `ITEM_LOGIN_REQUIRED`, the institution is recorded in
 //!   `external_sync_connections` (`status = 'login_required'`) so the UI alerts
@@ -167,15 +167,14 @@ pub fn format_plaid_account_label(
     mask: Option<&str>,
 ) -> String {
     let clean_mask = mask.map(str::trim).filter(|m| !m.is_empty());
-    match clean_mask {
-        Some(m) => format!("{institution} ••••{m}"),
-        None => {
-            let trimmed_name = account_name.trim();
-            if trimmed_name.is_empty() {
-                institution.to_owned()
-            } else {
-                format!("{institution} — {trimmed_name}")
-            }
+    if let Some(m) = clean_mask {
+        format!("{institution} ••••{m}")
+    } else {
+        let trimmed_name = account_name.trim();
+        if trimmed_name.is_empty() {
+            institution.to_owned()
+        } else {
+            format!("{institution} — {trimmed_name}")
         }
     }
 }
@@ -251,7 +250,7 @@ pub fn derive_plaid_ticker(
             .collect();
     }
     if slug.is_empty() {
-        slug = "FUND".to_owned();
+        "FUND".clone_into(&mut slug);
     }
     Ticker::try_new(&slug).ok().map(|t| (t, true))
 }
@@ -308,6 +307,8 @@ pub async fn plaid_vault_sync_status() -> Result<PlaidVaultStatusDto, ServerFnEr
 /// or `500` on unexpected internal failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, ServerFnError> {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;

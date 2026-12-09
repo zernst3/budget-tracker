@@ -1,6 +1,6 @@
 //! m0017 — Plaid sync consolidation (`docs/PLAID_SYNC_DESIGN.md` §2.2, §2.7).
 //!
-//! - `users.ledger_plaid_since DATE NULL`: the America/New_York date the Ledger
+//! - `users.ledger_plaid_since DATE NULL`: the `America/New_York` date the Ledger
 //!   was last switched to Plaid mode. Plaid transactions dated before it are
 //!   skipped, so rows already imported from CSV are never imported twice at the
 //!   switch. `NULL` until the first switch.

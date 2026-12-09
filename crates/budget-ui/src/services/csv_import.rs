@@ -194,6 +194,10 @@ fn domain_error(e: &budget_domain::DomainError) -> dioxus::prelude::ServerFnErro
 /// batch is empty or exceeds size/count caps; HTTP 500 on persistence failures.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
+// `imported` is the row counter and `importer` is the service: distinct roles, so keep both names.
+#[allow(clippy::similar_names)]
 pub async fn upload_bank_csv(
     files: Vec<UploadedCsvFileDto>,
 ) -> Result<CsvScanResultDto, dioxus::prelude::ServerFnError> {
@@ -364,6 +368,10 @@ pub async fn upload_bank_csv(
 /// persistence failures.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
+// `imported` is the row counter and `importer` is the service: distinct roles, so keep both names.
+#[allow(clippy::similar_names)]
 pub async fn scan_bank_csv_folder() -> Result<CsvScanResultDto, dioxus::prelude::ServerFnError> {
     use std::path::PathBuf;
     use std::sync::Arc;

@@ -10,6 +10,7 @@
 //!    review -> Confirm.
 
 use dioxus::prelude::*;
+use std::fmt::Write as _;
 
 use crate::services::portfolio_intake::{
     BaselineProposalDto, TradeProposalDto, UploadedPortfolioCsvDto, apply_trade_confirmation,
@@ -202,11 +203,11 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
                         "Scanned {}: {} file(s), updated [{}] ({} total holdings).",
                         r.folder, r.files_processed, accts, r.total_positions
                     );
-                    if !r.errors.is_empty() {
-                        msg.push_str(&format!(" Errors: {}", r.errors.join(" | ")));
-                        message.set(Some(Err(msg)));
-                    } else {
+                    if r.errors.is_empty() {
                         message.set(Some(Ok(msg)));
+                    } else {
+                        let _ = write!(msg, " Errors: {}", r.errors.join(" | "));
+                        message.set(Some(Err(msg)));
                     }
                     pos.restart();
                     snap.restart();

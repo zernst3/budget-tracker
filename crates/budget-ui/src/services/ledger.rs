@@ -582,6 +582,8 @@ fn build_days_core(
 /// persistence failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn get_envelope_summary(
     year: i32,
     month: i32,
@@ -602,97 +604,94 @@ pub async fn get_envelope_summary(
         None => Money::ZERO,
     };
 
-    let (categories, month_txns, buffer_financed_ids, is_open) = match state
+    let (categories, month_txns, buffer_financed_ids, is_open) = if let Some(db_month) = state
         .months
         .find_by_year_month(user.id(), year, month)
         .await
         .map_err(|e| internal_error(&e))?
     {
-        Some(db_month) => {
-            // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
-            let (categories, raw_month_txns, prior_txns, buffer_financed_ids) = tokio::try_join!(
-                async {
-                    state
-                        .budgets
-                        .list_categories(db_month.budget_id)
-                        .await
-                        .map_err(|e| internal_error(&e))
-                },
-                async {
-                    state
-                        .transactions
-                        .list_for_month(db_month.id)
-                        .await
-                        .map_err(|e| internal_error(&e))
-                },
-                load_prior_month_txns(&state, user.id(), year, month),
-                async {
-                    state
-                        .funds
-                        .list_buffer_financed_transaction_ids(user.id())
-                        .await
-                        .map_err(|e| internal_error(&e))
-                },
-            )?;
-            let month_txns = apply_pending_month_boundary(raw_month_txns, prior_txns, year, month);
-            (
-                categories,
-                month_txns,
-                buffer_financed_ids,
-                db_month.status == MonthStatus::Open,
-            )
-        }
-        None => {
-            // Even before the next month row is initialized on the 1st, pending
-            // charges initiated on/after the prior month's last business day
-            // surface here (read-only; never eager-creates a future `months` row).
-            let prior_txns = load_prior_month_txns(&state, user.id(), year, month).await?;
-            let deferred = apply_pending_month_boundary(Vec::new(), prior_txns, year, month);
-            if deferred.is_empty() {
-                return Ok(EnvelopeSummaryDto {
-                    year,
-                    month,
-                    month_exists: false,
-                    is_open: false,
-                    categories: vec![],
-                    rolling_other: Money::ZERO,
-                    expected_income,
-                    budgeted_income_actual: Money::ZERO,
-                    new_income_actual: Money::ZERO,
-                    effective_income: expected_income,
-                    actual_spent: Money::ZERO,
-                    actual_remaining: expected_income,
-                    pending_expenses: Money::ZERO,
-                    month_expenses: Money::ZERO,
-                    income_minus_expenses: expected_income,
-                });
-            }
-            let (current_budget, buffer_financed_ids) = tokio::try_join!(
-                async {
-                    state
-                        .budgets
-                        .find_current(user.id())
-                        .await
-                        .map_err(|e| internal_error(&e))
-                },
-                async {
-                    state
-                        .funds
-                        .list_buffer_financed_transaction_ids(user.id())
-                        .await
-                        .map_err(|e| internal_error(&e))
-                },
-            )?;
-            let categories = match current_budget {
-                Some(b) => state
+        // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+        let (categories, raw_month_txns, prior_txns, buffer_financed_ids) = tokio::try_join!(
+            async {
+                state
                     .budgets
-                    .list_categories(b.id)
+                    .list_categories(db_month.budget_id)
                     .await
-                    .map_err(|e| internal_error(&e))?,
-                None => Vec::new(),
-            };
-            (categories, deferred, buffer_financed_ids, true)
+                    .map_err(|e| internal_error(&e))
+            },
+            async {
+                state
+                    .transactions
+                    .list_for_month(db_month.id)
+                    .await
+                    .map_err(|e| internal_error(&e))
+            },
+            load_prior_month_txns(&state, user.id(), year, month),
+            async {
+                state
+                    .funds
+                    .list_buffer_financed_transaction_ids(user.id())
+                    .await
+                    .map_err(|e| internal_error(&e))
+            },
+        )?;
+        let month_txns = apply_pending_month_boundary(raw_month_txns, prior_txns, year, month);
+        (
+            categories,
+            month_txns,
+            buffer_financed_ids,
+            db_month.status == MonthStatus::Open,
+        )
+    } else {
+        // Even before the next month row is initialized on the 1st, pending
+        // charges initiated on/after the prior month's last business day
+        // surface here (read-only; never eager-creates a future `months` row).
+        let prior_txns = load_prior_month_txns(&state, user.id(), year, month).await?;
+        let deferred = apply_pending_month_boundary(Vec::new(), prior_txns, year, month);
+        if deferred.is_empty() {
+            return Ok(EnvelopeSummaryDto {
+                year,
+                month,
+                month_exists: false,
+                is_open: false,
+                categories: vec![],
+                rolling_other: Money::ZERO,
+                expected_income,
+                budgeted_income_actual: Money::ZERO,
+                new_income_actual: Money::ZERO,
+                effective_income: expected_income,
+                actual_spent: Money::ZERO,
+                actual_remaining: expected_income,
+                pending_expenses: Money::ZERO,
+                month_expenses: Money::ZERO,
+                income_minus_expenses: expected_income,
+            });
         }
+        let (current_budget, buffer_financed_ids) = tokio::try_join!(
+            async {
+                state
+                    .budgets
+                    .find_current(user.id())
+                    .await
+                    .map_err(|e| internal_error(&e))
+            },
+            async {
+                state
+                    .funds
+                    .list_buffer_financed_transaction_ids(user.id())
+                    .await
+                    .map_err(|e| internal_error(&e))
+            },
+        )?;
+        let categories = match current_budget {
+            Some(b) => state
+                .budgets
+                .list_categories(b.id)
+                .await
+                .map_err(|e| internal_error(&e))?,
+            None => Vec::new(),
+        };
+        (categories, deferred, buffer_financed_ids, true)
     };
 
     let (spent_map, actual_spent_map) =

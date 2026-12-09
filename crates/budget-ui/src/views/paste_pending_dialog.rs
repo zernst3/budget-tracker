@@ -2,6 +2,7 @@
 //! order emails directly into the `/pending` Triage Inbox.
 
 use dioxus::prelude::*;
+use std::fmt::Write as _;
 
 use crate::services::{PastePendingResultDto, import_pasted_pending};
 
@@ -16,10 +17,11 @@ pub fn format_paste_pending_summary(res: &PastePendingResultDto) -> String {
         res.imported, res.model_used
     );
     if res.skipped_duplicates > 0 {
-        msg.push_str(&format!(
+        let _ = write!(
+            msg,
             "; {} already-pending duplicate(s) skipped",
             res.skipped_duplicates
-        ));
+        );
     }
     msg.push('.');
     msg

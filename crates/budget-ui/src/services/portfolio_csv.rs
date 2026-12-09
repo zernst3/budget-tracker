@@ -381,11 +381,16 @@ pub fn infer_account_type(account_label: &str, fallback: &str) -> String {
 /// Duplicate lots for the same `(account, ticker)` are summed with exact
 /// `Decimal` arithmetic (`BUDGET-MONEY-1`).
 #[must_use]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub fn parse_brokerage_csv(
     text: &str,
     default_account_label: &str,
     default_account_type: &str,
 ) -> Vec<ParsedAccountHoldings> {
+    // Account -> (Ticker -> (total_shares, cost_basis_all_present, total_cost_basis, total_market_value))
+    type LotAcc = (Decimal, bool, Decimal, Decimal);
+
     let text = text.trim_start_matches('\u{feff}');
     let all_lines: Vec<&str> = text.lines().collect();
 
@@ -409,8 +414,6 @@ pub fn parse_brokerage_csv(
         }
     }
 
-    // Account -> (Ticker -> (total_shares, cost_basis_all_present, total_cost_basis, total_market_value))
-    type LotAcc = (Decimal, bool, Decimal, Decimal);
     let mut by_account: BTreeMap<String, BTreeMap<String, LotAcc>> = BTreeMap::new();
     let mut cash_by_account: BTreeMap<String, Decimal> = BTreeMap::new();
     let mut skipped_by_account: BTreeMap<String, usize> = BTreeMap::new();

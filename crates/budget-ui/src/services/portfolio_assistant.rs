@@ -117,6 +117,8 @@ const TECHNICAL_GUIDE_DOC: &str = include_str!("../../../../docs/TECHNICAL_GUIDE
 
 /// Parse the raw JSON returned by Gemini into a [`PortfolioAssistantProposalDto`].
 #[cfg(feature = "server")]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 fn parse_proposal_json(
     raw_json: &str,
     model_used: String,
@@ -297,6 +299,8 @@ fn parse_proposal_json(
 /// unconfigured, or 500 on unexpected failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn propose_portfolio_action(
     prompt: String,
 ) -> Result<PortfolioAssistantProposalDto, ServerFnError> {
@@ -456,6 +460,8 @@ APP DOCUMENTATION:
 /// Returns 401 without session, 400 on invalid inputs, or 500 on DB failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn confirm_portfolio_action(
     actions: Vec<PortfolioActionDto>,
 ) -> Result<PortfolioAssistantConfirmDto, ServerFnError> {
@@ -718,14 +724,13 @@ pub async fn confirm_portfolio_action(
                     .positions_for_user(user.id())
                     .await
                     .ok()
-                    .map(|ps| {
+                    .is_some_and(|ps| {
                         let acct_ps: Vec<_> = ps
                             .into_iter()
                             .filter(|p| p.account_label == account_label)
                             .collect();
                         !acct_ps.is_empty() && acct_ps.iter().all(|p| p.drip_enabled)
-                    })
-                    .unwrap_or(false);
+                    });
                 let update = crate::services::portfolio_payroll::AccountConfigUpdateDto {
                     account_label: account_label.clone(),
                     api_managed: api,

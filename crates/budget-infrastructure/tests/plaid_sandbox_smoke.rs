@@ -45,6 +45,8 @@ fn env_or_file(file_map: &HashMap<String, String>, key: &str) -> Option<String> 
 
 #[tokio::test]
 #[ignore = "hits live https://sandbox.plaid.com using PLAID_CLIENT_ID / PLAID_SECRET from .env"]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 async fn sandbox_banking_and_investments_smoke_test() {
     let env_map = load_env_map();
 

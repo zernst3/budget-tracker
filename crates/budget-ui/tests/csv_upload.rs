@@ -431,6 +431,9 @@ struct TestHarness {
     txns: Arc<FakeTransactionRepo>,
 }
 
+// Test fixture wiring: one linear construction of fakes and services; splitting it would
+// scatter the setup without making it clearer.
+#[allow(clippy::too_many_lines)]
 fn build_harness() -> TestHarness {
     let user_id = UserId::generate();
     let cutover = NaiveDate::from_ymd_opt(2026, 12, 1).expect("date");

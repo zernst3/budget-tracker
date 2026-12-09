@@ -137,6 +137,9 @@ pub struct BackupSnapshotStatus {
     pub recent_files: Vec<BackupFileEntry>,
 }
 
+// Every field is a `last_*` observation from the most recent backup check; the shared
+// prefix is the meaning, not noise.
+#[allow(clippy::struct_field_names)]
 #[derive(Debug, Default, Clone)]
 struct BackupRuntimeState {
     last_fingerprint: Option<String>,
@@ -551,6 +554,9 @@ fn write_fingerprint_sidecar(dir: &Path, fingerprint: &str) -> Result<(), String
 
 /// List dated `budget-tracker-*.dump` files in `dir`, newest first.
 #[must_use]
+// The dumps are written by this app with a lowercase `.dump` extension, so the exact
+// (case-sensitive) match is intended.
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 pub fn list_recent_backup_files(dir: &Path, limit: usize) -> Vec<BackupFileEntry> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -588,6 +594,7 @@ pub fn list_recent_backup_files(dir: &Path, limit: usize) -> Vec<BackupFileEntry
 
 /// Remove oldest `budget-tracker-*.dump` files in `dir` beyond `keep_count`.
 /// Never removes `.last-backup-fingerprint` or unrelated files.
+#[must_use]
 pub fn prune_old_backups(dir: &Path, keep_count: usize) -> usize {
     if keep_count == 0 {
         return 0;

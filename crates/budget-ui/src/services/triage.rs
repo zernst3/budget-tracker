@@ -50,6 +50,8 @@ pub struct PullResultDto {
 /// One row in the triage inbox (`SPEC §7`): a settled, not-yet-categorized bank
 /// charge. Read-only here; the user assigns category + comment + treatment via
 /// [`triage_transaction`].
+// The bool flags are independent facts, not a state machine, so separate fields are clearest.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRowDto {
     /// Stable transaction id — the triage target.
@@ -533,6 +535,8 @@ pub async fn remove_pre_plaid_pending_charge(
 /// on persistence failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn import_pasted_pending(
     raw_text: String,
 ) -> Result<PastePendingResultDto, dioxus::prelude::ServerFnError> {
@@ -777,6 +781,8 @@ pub async fn list_funds() -> Result<Vec<FundDto>, dioxus::prelude::ServerFnError
 /// persistence failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn triage_transaction(
     request: TriageRequestDto,
 ) -> Result<TriageResultDto, dioxus::prelude::ServerFnError> {
@@ -958,6 +964,8 @@ pub async fn triage_transaction(
 /// HTTP 500 on persistence or decode failures.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn suggest_pending_triage()
 -> Result<AutoFillTriageResultDto, dioxus::prelude::ServerFnError> {
     use crate::server_state::{MonthViewState, PortfolioState, TriageState};
@@ -1085,9 +1093,9 @@ pub async fn suggest_pending_triage()
             .suggestions
             .into_iter()
             .map(|sug| {
-                let matched = matches.get(&sug.transaction_id).cloned();
+                let matched_id = matches.get(&sug.transaction_id).cloned();
                 let mut dto = suggestion_to_dto(sug);
-                dto.matched_pending_id = matched;
+                dto.matched_pending_id = matched_id;
                 dto
             })
             .collect(),
@@ -1263,6 +1271,8 @@ pub(crate) fn extract_learned_examples(
 /// Scrub pending descriptions and run either the offline heuristic or live
 /// Gemini triage suggester, returning validated suggestions + model id.
 #[cfg(feature = "server")]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 async fn run_triage_suggester(
     advisor_mode: &crate::server_state::PortfolioAdvisorMode,
     inbox: Vec<budget_app_services::PendingTransaction>,

@@ -22,7 +22,7 @@
 //!
 //! ## The one place the wire and domain vocabularies meet (§0.5)
 //!
-//! [`WireClaimSubject::kind`] is the snake_case discriminant string. The mapping
+//! [`WireClaimSubject::kind`] is the `snake_case` discriminant string. The mapping
 //! to [`ClaimSubject`] is pinned in [`wire_subject_to_domain`]:
 //! `"position"`/`"buffer"`/`"net_worth"`/`"cost_basis_gain"`. A drift between the
 //! fixture JSON, this constant, and the (Phase-6) `responseSchema` enum fails the
@@ -202,7 +202,7 @@ fn wire_rec_to_domain(w: WireRecommendation) -> Result<Recommendation, AdvisorEr
     let confidence = wire_confidence_to_domain(&w.confidence)?;
     let claims = w
         .claims
-        .into_iter()
+        .iter()
         .map(wire_claim_to_domain)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Recommendation {
@@ -226,7 +226,7 @@ fn wire_confidence_to_domain(raw: &str) -> Result<Confidence, AdvisorError> {
 }
 
 /// Map one wire claim to the domain [`Claim`].
-fn wire_claim_to_domain(w: WireClaim) -> Result<Claim, AdvisorError> {
+fn wire_claim_to_domain(w: &WireClaim) -> Result<Claim, AdvisorError> {
     let subject = wire_subject_to_domain(&w.subject)?;
     let cited_value = Money::try_parse("cited_value", &w.cited_value)
         .map_err(|e| AdvisorError::Parse(format!("cited_value parse failure: {e}")))?;

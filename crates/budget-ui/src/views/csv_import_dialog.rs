@@ -8,6 +8,7 @@
 //! deterministic deduplication run server-side via [`upload_bank_csv`].
 
 use dioxus::prelude::*;
+use std::fmt::Write as _;
 
 use crate::services::csv_import::MAX_UPLOAD_FILE_BYTES;
 use crate::services::{CsvScanResultDto, UploadedCsvFileDto, upload_bank_csv};
@@ -67,17 +68,14 @@ pub(crate) fn format_upload_summary(result: &CsvScanResultDto) -> Result<String,
         result.skipped_before_cutover,
     );
     if result.skipped_pending > 0 {
-        msg.push_str(&format!(", {} pending skipped", result.skipped_pending));
+        let _ = write!(msg, ", {} pending skipped", result.skipped_pending);
     }
-    msg.push_str(&format!(
-        "). {} awaiting triage.",
-        result.pending_inbox_size
-    ));
+    let _ = write!(msg, "). {} awaiting triage.", result.pending_inbox_size);
 
     if result.errors.is_empty() {
         Ok(msg)
     } else {
-        msg.push_str(&format!(" Notes: {}", result.errors.join(" | ")));
+        let _ = write!(msg, " Notes: {}", result.errors.join(" | "));
         Err(msg)
     }
 }

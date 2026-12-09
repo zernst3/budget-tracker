@@ -211,6 +211,8 @@ pub fn compute_baseline_diff(
 /// 401 without session; 400 if `files` is empty; 500 on unexpected DB errors.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn upload_portfolio_csv_batch(
     files: Vec<UploadedPortfolioCsvDto>,
 ) -> Result<PortfolioBatchUploadResultDto, ServerFnError> {
@@ -519,6 +521,8 @@ pub async fn propose_account_baseline(
 /// 401 without session; 400 on blank/oversized input; 429/503/500 on AI or DB failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn propose_trade_confirmation(
     account_label: String,
     account_type: String,
@@ -685,6 +689,8 @@ pub async fn propose_trade_confirmation(
 /// 401 without session; 400 on invalid ticker/decimal; 500 on persistence failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn apply_trade_confirmation(
     account_label: String,
     account_type: String,

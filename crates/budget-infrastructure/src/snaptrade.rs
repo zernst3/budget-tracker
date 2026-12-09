@@ -1,4 +1,4 @@
-//! SnapTrade Personal API client (`https://api.snaptrade.com/api/v1`) for
+//! `SnapTrade` Personal API client (`https://api.snaptrade.com/api/v1`) for
 //! automated per-ticker brokerage share counts (Fidelity & Schwab), with
 //! offline `SNAPTRADE_MODE=mock` fixtures (`BUDGET-MONEY-1`,
 //! `ORCH-NEW-PATH-TESTS-1`).
@@ -17,10 +17,10 @@ use serde::Deserialize;
 
 use budget_domain::{ExternalConnectionStatus, Money};
 
-/// Default SnapTrade REST API base URL.
+/// Default `SnapTrade` REST API base URL.
 pub const SNAPTRADE_API_BASE: &str = "https://api.snaptrade.com/api/v1";
 
-/// One equity/ETF holding fetched from SnapTrade for an account.
+/// One equity/ETF holding fetched from `SnapTrade` for an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapTradeHolding {
     /// Uppercase normalized ticker (`BRK-B` -> `BRK.B`).
@@ -31,7 +31,7 @@ pub struct SnapTradeHolding {
     pub cost_basis: Option<Money>,
 }
 
-/// One brokerage account + holdings + connection health returned by SnapTrade.
+/// One brokerage account + holdings + connection health returned by `SnapTrade`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapTradeAccountSnapshot {
     /// Stable external account id (`"st:<id>"`).
@@ -52,7 +52,7 @@ pub struct SnapTradeAccountSnapshot {
     pub error_message: Option<String>,
 }
 
-/// Combined SnapTrade sync payload.
+/// Combined `SnapTrade` sync payload.
 #[derive(Debug, Clone, Default)]
 pub struct SnapTradeSyncPayload {
     /// Per-account snapshots (healthy and degraded).
@@ -122,7 +122,7 @@ struct WireInnerSymbol {
     symbol: String,
 }
 
-/// SnapTrade Personal API client.
+/// `SnapTrade` Personal API client.
 pub struct SnapTradeClient {
     base_url: String,
     client_id: Option<String>,
@@ -159,6 +159,8 @@ impl SnapTradeClient {
     ///
     /// # Errors
     /// Returns a redacted error string when unconfigured or on HTTP failure.
+    // Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+    #[allow(clippy::too_many_lines)]
     pub async fn fetch_all(&self) -> Result<SnapTradeSyncPayload, String> {
         if self.mock_mode {
             return Ok(mock_snaptrade_payload());
@@ -295,7 +297,7 @@ impl SnapTradeClient {
     }
 }
 
-/// Pure decoder for SnapTrade `/accounts/{id}/positions/all` JSON.
+/// Pure decoder for `SnapTrade` `/accounts/{id}/positions/all` JSON.
 ///
 /// # Errors
 /// Returns an error string on invalid JSON.

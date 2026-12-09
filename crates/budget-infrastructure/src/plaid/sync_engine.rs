@@ -687,6 +687,8 @@ impl SeaOrmPlaidSyncEngine {
 
 #[async_trait]
 impl PlaidSyncEngine for SeaOrmPlaidSyncEngine {
+    // One linear fetch -> apply -> cursor sequence; splitting it would scatter the steps without making it clearer.
+    #[allow(clippy::too_many_lines)]
     async fn sync_item(
         &self,
         item_id: PlaidItemId,

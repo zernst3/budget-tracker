@@ -54,6 +54,8 @@ pub struct AnnualActualsDto {
 /// HTTP 500 on repository failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn get_annual_actuals(
     year: i32,
     inflation_pct: String,

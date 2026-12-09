@@ -9,8 +9,8 @@
 //! One process serves three concerns (`RUST-DIOXUS-11`): SSR HTML, the hydrating
 //! wasm client bundle + static assets, and the server-function endpoints declared
 //! in `budget_ui::services` (`RUST-DIOXUS-9`). The router construction (DB
-//! connections, migrations-on-startup, `BUDGET_USER_EMAIL` resolution, AI_MODE /
-//! PLAID_MODE selection, the auth + state Extension layers) lives in
+//! connections, migrations-on-startup, `BUDGET_USER_EMAIL` resolution, `AI_MODE` /
+//! `PLAID_MODE` selection, the auth + state Extension layers) lives in
 //! `budget_ui::server`; this binary only resolves the bind address and serves.
 
 // Server entry: native binary with the custom Axum router + Dioxus SSR.

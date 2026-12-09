@@ -36,6 +36,7 @@
 //! whole reconciliation firewall is proven against the mock (§Phase 5). The true
 //! live smoke test is a human step.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,7 +81,7 @@ impl GeminiAdvisor {
     #[must_use]
     pub fn new(vault: Arc<dyn SecretVault>, model_id: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_mins(1))
             .build()
             .unwrap_or_default();
         Self {
@@ -163,7 +164,7 @@ impl GeminiAdvisor {
     /// timestamps-of-now, no map iteration order). Positions render in their
     /// stored order; figures are exact decimal strings (`BUDGET-MONEY-1`).
     #[must_use]
-    fn render_prompt(&self, snapshot: &PortfolioSnapshot) -> String {
+    fn render_prompt(snapshot: &PortfolioSnapshot) -> String {
         let mut prompt = String::new();
         prompt.push_str(
             "You are a portfolio-review assistant. You are given a grounded \
@@ -180,22 +181,22 @@ impl GeminiAdvisor {
         );
 
         prompt.push_str("=== PORTFOLIO SNAPSHOT ===\n");
-        prompt.push_str(&format!(
-            "captured_at: {}\n",
-            snapshot.captured_at.to_rfc3339()
-        ));
-        prompt.push_str(&format!(
-            "net_worth.total: {}\n",
+        let _ = writeln!(prompt, "captured_at: {}", snapshot.captured_at.to_rfc3339());
+        let _ = writeln!(
+            prompt,
+            "net_worth.total: {}",
             snapshot.net_worth.total.as_decimal()
-        ));
-        prompt.push_str(&format!(
-            "total_invested: {}\n",
+        );
+        let _ = writeln!(
+            prompt,
+            "total_invested: {}",
             snapshot.total_invested.as_decimal()
-        ));
-        prompt.push_str(&format!(
-            "reserved_buffer_total: {}\n",
+        );
+        let _ = writeln!(
+            prompt,
+            "reserved_buffer_total: {}",
             snapshot.buffer_total.as_decimal()
-        ));
+        );
 
         prompt.push_str("\n-- positions --\n");
         for pp in &snapshot.positions {
@@ -211,24 +212,26 @@ impl GeminiAdvisor {
                 Some(PriceProvenance::Manual) => "manual".to_owned(),
                 None => "none".to_owned(),
             };
-            prompt.push_str(&format!(
+            let _ = writeln!(
+                prompt,
                 "  {ticker}: account={account} shares={shares} \
                  market_value={market_value} cost_basis={cost_basis} \
-                 price_source={source}\n",
+                 price_source={source}",
                 ticker = pp.position.ticker.as_str(),
                 account = pp.position.account_label,
                 shares = pp.position.shares,
-            ));
+            );
         }
 
         prompt.push_str("\n-- cash balances --\n");
         for cb in &snapshot.cash_balances {
-            prompt.push_str(&format!(
-                "  {label}: balance={balance} reserved={reserved}\n",
+            let _ = writeln!(
+                prompt,
+                "  {label}: balance={balance} reserved={reserved}",
                 label = cb.account_label,
                 balance = cb.balance.as_decimal(),
                 reserved = cb.reserved,
-            ));
+            );
         }
 
         // Phase 7: optional CONTEXT enrichment (Zach's resolved decision #2) —
@@ -290,7 +293,7 @@ impl InvestmentAdvisor for GeminiAdvisor {
             .map_err(|e| AdvisorError::SecretVault(e.to_string()))?;
 
         // 2. Render the prompt and hash it (over the EXACT bytes sent).
-        let rendered_prompt = self.render_prompt(snapshot);
+        let rendered_prompt = Self::render_prompt(snapshot);
         let prompt_hash = sha256_hex(&rendered_prompt);
 
         // 3. Build the structured-output request.
@@ -512,11 +515,9 @@ mod tests {
     fn render_prompt_is_deterministic_for_a_fixed_snapshot() {
         // The advisor renders a stable prompt (no now(), no map iteration), so the
         // prompt_hash is reproducible across calls with the same snapshot.
-        let vault: Arc<dyn SecretVault> = Arc::new(crate::plaid::InMemorySecretVault::new());
-        let advisor = GeminiAdvisor::new(vault, "gemini-2.5-pro".to_owned());
         let snap = fixed_snapshot();
-        let a = advisor.render_prompt(&snap);
-        let b = advisor.render_prompt(&snap);
+        let a = GeminiAdvisor::render_prompt(&snap);
+        let b = GeminiAdvisor::render_prompt(&snap);
         assert_eq!(a, b);
         // The cited ground-truth figures appear verbatim in the prompt so the
         // model can cite them.

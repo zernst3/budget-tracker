@@ -641,6 +641,8 @@ pub fn extract_bank_csv_ending_balance(csv_text: &str) -> Option<Money> {
 /// `account_tag` identifies the source file/account (e.g. `"chase_sapphire"`)
 /// so identical charges on different cards do not collide in deduplication.
 #[must_use]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub fn parse_bank_csv(csv_text: &str, account_tag: &str) -> BankCsvParseReport {
     let mut report = BankCsvParseReport::default();
     let mut lines = csv_text.lines().peekable();

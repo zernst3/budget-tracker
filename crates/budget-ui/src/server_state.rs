@@ -781,6 +781,8 @@ impl PortfolioState {
     /// Returns an error string if the real path is selected but `KEY_VAULT_URL` is
     /// missing/invalid or `GEMINI_MODEL_IDS` resolves to an empty list.
     #[allow(clippy::too_many_arguments)]
+    // Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+    #[allow(clippy::too_many_lines)]
     pub fn from_connections(
         positions_db: DatabaseConnection,
         balances_db: DatabaseConnection,
@@ -849,9 +851,8 @@ impl PortfolioState {
                 }
                 let vault: Arc<dyn SecretVault> = match mode {
                     SelectedAiMode::LocalEnv => {
-                        let has_key = std::env::var("GEMINI_API_KEY")
-                            .map(|v| !v.trim().is_empty())
-                            .unwrap_or(false);
+                        let has_key =
+                            std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
                         if !has_key {
                             return Err(
                                 "AI_MODE=local requires GEMINI_API_KEY to be set in .env or \
@@ -1100,7 +1101,7 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
-    /// Assemble from repository, shared live income expectation, and UoW provider.
+    /// Assemble from repository, shared live income expectation, and `UoW` provider.
     #[must_use]
     pub fn new(
         paychecks: Arc<dyn budget_domain::repositories::PaycheckConfigRepository>,
@@ -1266,7 +1267,7 @@ enum SelectedAiMode {
 
 fn parse_ai_mode(raw: Option<&str>) -> Result<SelectedAiMode, String> {
     match raw.map(str::trim) {
-        None | Some("") | Some("azure") => Ok(SelectedAiMode::AzureVault),
+        None | Some("" | "azure") => Ok(SelectedAiMode::AzureVault),
         Some("mock") => Ok(SelectedAiMode::Mock),
         Some("local") => Ok(SelectedAiMode::LocalEnv),
         Some(other) => Err(format!(

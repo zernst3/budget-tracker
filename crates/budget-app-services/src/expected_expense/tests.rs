@@ -86,6 +86,9 @@ impl MemTxnRepo {
     /// `BUDGET-NO-DOUBLE-CHARGE-1`). The production `TransactionRepository::
     /// month_net` SQL aggregate was deleted (`DRIFT_REPORT` MUST-FIX #2 /
     /// SHOULD-FIX #5); this oracle stands alone.
+    // In-memory test double for an async repository trait method (RUST-DOMAIN-5): the trait
+    // signature is async even though this fake never awaits.
+    #[allow(clippy::unused_async)]
     async fn month_net(&self, month_id: MonthId) -> Result<MonthNet, RepositoryError> {
         let g = self.txns.lock().map_err(poisoned)?;
         let net: Money = g

@@ -86,6 +86,8 @@ struct DayRow {
 /// `category` + `comment` are the two editable fields. `txn_id` is the stable
 /// server id used by the inline-edit server function; it is NOT a chorale column
 /// (read-only display columns + the two editors are the only visible cells).
+// The bool flags are independent facts, not a state machine, so separate fields are clearest.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, PartialEq)]
 struct TxnRow {
     /// Server transaction id (the inline-edit target). Not displayed.
@@ -1158,11 +1160,11 @@ fn plan_inline_edit(
     match column_id {
         "category" => {
             let cat_id = name_to_id.get(new_value)?.clone();
-            next_row.category = new_value.to_owned();
+            new_value.clone_into(&mut next_row.category);
             req.category_id = Some(cat_id);
         }
         "comment" => {
-            next_row.comment = new_value.to_owned();
+            new_value.clone_into(&mut next_row.comment);
             req.comment = Some(new_value.to_owned());
         }
         _ => return None,

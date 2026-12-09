@@ -351,10 +351,13 @@ impl MemTxnRepo {
     /// the production `TransactionRepository::month_net` SQL aggregate was
     /// deleted, `DRIFT_REPORT` MUST-FIX #2 / SHOULD-FIX #5). Does NOT call the
     /// production predicate. Inclusion: settled + expected
-    /// (`BUDGET-STATUS-DRIVES-INCLUSION-1`). is_fund_draw rows are excluded (D6
+    /// (`BUDGET-STATUS-DRIVES-INCLUSION-1`). `is_fund_draw` rows are excluded (D6
     /// Model A: already expensed at contribution time,
-    /// `BUDGET-NO-DOUBLE-CHARGE-1`). The opening rows seeded by OnboardingService
-    /// are is_fund_draw=false, so they COUNT here.
+    /// `BUDGET-NO-DOUBLE-CHARGE-1`). The opening rows seeded by `OnboardingService`
+    /// are `is_fund_draw=false`, so they COUNT here.
+    // In-memory test double for an async repository trait method (RUST-DOMAIN-5): the
+    // trait signature is async even though this fake never awaits.
+    #[allow(clippy::unused_async)]
     async fn month_net(&self, month_id: MonthId) -> Result<MonthNet, RepositoryError> {
         let g = self.txns.lock().map_err(poisoned)?;
         let net: Money = g

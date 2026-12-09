@@ -82,7 +82,7 @@ impl DripApplicationRepository for PostgresDripApplicationRepository {
             .await
             .map_err(map_db_err)?;
         rows.into_iter()
-            .map(|m| drip_applications_mapper::model_to_domain(m).map_err(map_read))
+            .map(|m| drip_applications_mapper::model_to_domain(&m).map_err(map_read))
             .collect()
     }
 }

@@ -89,6 +89,7 @@ pub const fn stored_setting(enabled: bool) -> &'static str {
 
 /// Create the [`KeyColumnsContext`] and, on the client, load the saved setting
 /// and follow the viewport width. Call once, in `App`.
+#[must_use]
 pub fn use_key_columns_provider() -> KeyColumnsContext {
     let enabled = use_signal(|| DEFAULT_ENABLED);
     let narrow = use_signal(|| false);

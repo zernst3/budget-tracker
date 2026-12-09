@@ -7,7 +7,7 @@
 //!   `is_pending == true`), normalized to exact `Money` (negative = expense,
 //!   positive = inflow) with stable `lm:<id>` dedup keys.
 //! - `GET /v2/plaid_accounts` — connected account balances and health status
-//!   (`active`, `relink`, `error`, `not_found`, `not_supported`) across BofA,
+//!   (`active`, `relink`, `error`, `not_found`, `not_supported`) across `BofA`,
 //!   Synchrony, Fidelity, Schwab, and Morgan Stanley Online.
 
 use std::str::FromStr;

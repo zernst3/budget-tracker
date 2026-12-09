@@ -2,7 +2,7 @@
 //!
 //! `review_runs` is the append-only audit log for AI Portfolio Insights
 //! (`docs/AI_FEATURE_DESIGN.md §0.4`, `SQL-AUDIT-COLUMNS-1`). This mapper bridges
-//! the SeaORM `Model` (with three `JSONB` payload columns) and the rich domain
+//! the `SeaORM` `Model` (with three `JSONB` payload columns) and the rich domain
 //! [`ReviewRun`] aggregate.
 //!
 //! ## The three JSONB payloads (the only non-trivial conversions)
@@ -65,7 +65,7 @@ pub fn terminal_state_to_domain(e: ReviewTerminalStateEntity) -> ReviewTerminalS
 
 /// Convert the domain terminal-state enum to the entity enum.
 #[must_use]
-pub fn terminal_state_to_entity(d: ReviewTerminalState) -> ReviewTerminalStateEntity {
+pub fn terminal_state_to_entity(d: &ReviewTerminalState) -> ReviewTerminalStateEntity {
     match d {
         ReviewTerminalState::Completed => ReviewTerminalStateEntity::Completed,
         ReviewTerminalState::NoVerifiableInsights => {
@@ -162,7 +162,7 @@ pub fn domain_to_active_model(v: &ReviewRun) -> Result<review_runs::ActiveModel,
         snapshot: Set(snapshot),
         outcomes: Set(outcomes),
         recommendations: Set(recommendations),
-        terminal_state: Set(terminal_state_to_entity(v.terminal_state.clone())),
+        terminal_state: Set(terminal_state_to_entity(&v.terminal_state)),
         prompt_tokens: Set(v.prompt_tokens),
         completion_tokens: Set(v.completion_tokens),
         finish_reason: Set(v.finish_reason.clone()),
@@ -257,7 +257,7 @@ mod tests {
             snapshot: get_json(am.snapshot),
             outcomes: get_json(am.outcomes),
             recommendations: get_json(am.recommendations),
-            terminal_state: terminal_state_to_entity(run.terminal_state.clone()),
+            terminal_state: terminal_state_to_entity(&run.terminal_state),
             prompt_tokens: run.prompt_tokens,
             completion_tokens: run.completion_tokens,
             finish_reason: run.finish_reason.clone(),
@@ -283,9 +283,8 @@ mod tests {
         // §0.4 LOCKED: outcomes is `[[0,{...}],...]`, not a bare positional array.
         let run = sample_run(Uuid::new_v4());
         let am = domain_to_active_model(&run).unwrap();
-        let outcomes_json = match am.outcomes {
-            Set(j) => j,
-            _ => panic!("expected Set"),
+        let Set(outcomes_json) = am.outcomes else {
+            panic!("expected Set")
         };
         // Top-level is an array; first element is itself a 2-element array whose
         // head is the integer index 0.
@@ -307,7 +306,7 @@ mod tests {
             ReviewTerminalState::EmptyPortfolio,
             ReviewTerminalState::MalformedOutput,
         ] {
-            let e = terminal_state_to_entity(d.clone());
+            let e = terminal_state_to_entity(&d);
             assert_eq!(terminal_state_to_domain(e), d);
         }
     }

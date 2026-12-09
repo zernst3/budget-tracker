@@ -12,6 +12,8 @@
 
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
+use std::fmt::Write as _;
 
 use budget_domain::Money;
 
@@ -477,6 +479,8 @@ pub(crate) async fn run_assistant_proposer(
 }
 
 #[cfg(feature = "server")]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 fn proposal_to_dto(
     proposal: budget_infrastructure::AssistantProposal,
     ctx: &budget_infrastructure::AssistantContext,
@@ -629,6 +633,8 @@ fn proposal_to_dto(
 }
 
 #[cfg(feature = "server")]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 async fn execute_confirmed_action(
     user_id: budget_domain::ids::UserId,
     tracking_start_date: chrono::NaiveDate,
@@ -829,7 +835,13 @@ async fn exec_create_placeholder(
         .map_err(|e| internal_error(&e.to_string()))?;
 
     let eff_date = budget_domain::effective_pending_month_date(parsed_date);
-    if eff_date != parsed_date {
+    if eff_date == parsed_date {
+        Ok(format!(
+            "Added pending expense '{desc}' (-${}) in {} on {parsed_date}.",
+            amount.as_decimal(),
+            cat.name
+        ))
+    } else {
         use chrono::Datelike;
         Ok(format!(
             "Added pending expense '{desc}' (-${}) in {} dated {parsed_date} — carried into {:04}-{:02} Pending because {parsed_date} is on/after the last business day of the month.",
@@ -837,12 +849,6 @@ async fn exec_create_placeholder(
             cat.name,
             eff_date.year(),
             eff_date.month()
-        ))
-    } else {
-        Ok(format!(
-            "Added pending expense '{desc}' (-${}) in {} on {parsed_date}.",
-            amount.as_decimal(),
-            cat.name
         ))
     }
 }
@@ -871,6 +877,8 @@ pub(crate) fn consume_existing_pending_dup(
 }
 
 #[cfg(feature = "server")]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 async fn exec_create_placeholders(
     user_id: budget_domain::ids::UserId,
     tracking_start_date: chrono::NaiveDate,
@@ -1004,12 +1012,13 @@ async fn exec_create_placeholders(
 
     let mut msg = format!("Added {added} pending transaction(s)");
     if skipped_dups > 0 {
-        msg.push_str(&format!(" ({skipped_dups} already pending skipped)"));
+        let _ = write!(msg, " ({skipped_dups} already pending skipped)");
     }
     if deferred_next_month > 0 {
-        msg.push_str(&format!(
+        let _ = write!(
+            msg,
             "; {deferred_next_month} carried into next month's Pending (last business day rule)"
-        ));
+        );
     }
     msg.push('.');
     Ok(msg)

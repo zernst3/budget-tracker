@@ -58,6 +58,10 @@ fn png(bytes: &'static [u8]) -> axum::response::Response {
 /// routes (`RUST-DIOXUS-11`) and the auth layers mounted around them.
 ///
 /// The caller (`src/main.rs`) binds the listener and serves this router.
+///
+/// # Errors
+/// Returns an error when `DATABASE_URL` is unset, a database connection or
+/// migration fails, or any of the router layers cannot be constructed.
 //
 // The wiring is a linear sequence (connections -> migrations -> state -> router);
 // splitting it would scatter the one-shot startup wiring across helpers without

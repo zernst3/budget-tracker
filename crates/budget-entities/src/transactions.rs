@@ -79,6 +79,8 @@ pub enum IncomeKind {
     New,
 }
 
+// One column per bool: the flags are independent table columns, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "transactions")]
 pub struct Model {

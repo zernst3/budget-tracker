@@ -36,7 +36,7 @@ use crate::MapperError;
 /// # Errors
 /// [`MapperError::InvalidStoredValue`] if the stored `ticker` or `source` fails
 /// validation.
-pub fn model_to_domain(m: dividend_events::Model) -> Result<DividendEvent, MapperError> {
+pub fn model_to_domain(m: &dividend_events::Model) -> Result<DividendEvent, MapperError> {
     let ticker = Ticker::try_new(&m.ticker).map_err(|e| MapperError::InvalidStoredValue {
         field: "ticker",
         reason: e.to_string(),
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn dividend_event_round_trips() {
         let m = sample_model("AAPL", "tiingo");
-        let domain = model_to_domain(m).unwrap_or_else(|_| unreachable!());
+        let domain = model_to_domain(&m).unwrap_or_else(|_| unreachable!());
         assert_eq!(domain.ticker.as_str(), "AAPL");
         assert_eq!(domain.source, DividendSourceKind::Tiingo);
         assert_eq!(domain.amount_per_share, Money::from_minor(25));
@@ -122,7 +122,7 @@ mod tests {
     fn invalid_stored_ticker_is_rejected() {
         let m = sample_model("AA1", "tiingo");
         assert!(matches!(
-            model_to_domain(m),
+            model_to_domain(&m),
             Err(MapperError::InvalidStoredValue {
                 field: "ticker",
                 ..
@@ -134,7 +134,7 @@ mod tests {
     fn invalid_stored_source_is_rejected() {
         let m = sample_model("AAPL", "alphavantage");
         assert!(matches!(
-            model_to_domain(m),
+            model_to_domain(&m),
             Err(MapperError::InvalidStoredValue {
                 field: "dividend_source",
                 ..

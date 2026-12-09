@@ -76,8 +76,8 @@ fn priced(
 }
 
 /// The canonical ground-truth snapshot (`§Phase 5` tests):
-/// AAPL $180×10=$1800, NVDA $500×5=$2500, total_invested $4300, buffer $5000,
-/// total_cash $6000, net_worth.total $10300.
+/// AAPL $180×10=$1800, NVDA $500×5=$2500, `total_invested` $4300, buffer $5000,
+/// `total_cash` $6000, `net_worth.total` $10300.
 fn base_snapshot() -> PortfolioSnapshot {
     PortfolioSnapshot {
         user_id: UserId::generate(),

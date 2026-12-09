@@ -22,6 +22,7 @@
 //!   exists) or `PayDirectly`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -214,7 +215,7 @@ impl GeminiTriageSuggester {
     #[must_use]
     pub fn new(vault: Arc<dyn SecretVault>, model_id: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_mins(1))
             .build()
             .unwrap_or_default();
         Self {
@@ -516,6 +517,8 @@ pub fn render_triage_prompt_with_history(
 /// pending batch, and (when non-empty) the user's OPEN pending charges so Gemini
 /// can say which open charge each closed row settles (`BUDGET-NO-DOUBLE-CHARGE-1`).
 #[must_use]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub fn render_triage_prompt_full(
     rows: &[TriagePromptRow],
     categories: &[TriagePromptCategory],
@@ -553,14 +556,15 @@ pub fn render_triage_prompt_full(
 
     out.push_str("=== CATEGORIES ===\n");
     for cat in categories {
-        out.push_str(&format!(
-            "- id={} name=\"{}\" fixed={} rollover={} monthly_budget={}\n",
+        let _ = writeln!(
+            out,
+            "- id={} name=\"{}\" fixed={} rollover={} monthly_budget={}",
             cat.id,
             sanitize_prompt_field(&cat.name),
             cat.is_fixed,
             cat.is_rollover,
             cat.monthly_budget.as_decimal()
-        ));
+        );
     }
 
     if !learned_examples.is_empty() {
@@ -571,13 +575,14 @@ pub fn render_triage_prompt_full(
                 .as_deref()
                 .map_or("(none)".to_owned(), sanitize_prompt_field);
             let cat_id_str = ex.category_id.as_deref().unwrap_or("none");
-            out.push_str(&format!(
-                "- merchant=\"{}\" -> category=\"{}\" (id={}) treatment={}\n",
+            let _ = writeln!(
+                out,
+                "- merchant=\"{}\" -> category=\"{}\" (id={}) treatment={}",
                 sanitize_prompt_field(&ex.description),
                 cat_str,
                 cat_id_str,
                 ex.treatment
-            ));
+            );
         }
     }
 
@@ -586,27 +591,29 @@ pub fn render_triage_prompt_full(
         out.push_str("(none)\n");
     } else {
         for fund in funds {
-            out.push_str(&format!(
-                "- id={} name=\"{}\" is_buffer={} balance={}\n",
+            let _ = writeln!(
+                out,
+                "- id={} name=\"{}\" is_buffer={} balance={}",
                 fund.id,
                 sanitize_prompt_field(&fund.name),
                 fund.is_buffer,
                 fund.balance.as_decimal()
-            ));
+            );
         }
     }
 
     out.push_str("\n=== PENDING TRANSACTIONS ===\n");
     for row in rows {
-        out.push_str(&format!(
-            "- transaction_id={} date={} amount={} description=\"{}\" hint_transfer={} hint_income={}\n",
+        let _ = writeln!(
+            out,
+            "- transaction_id={} date={} amount={} description=\"{}\" hint_transfer={} hint_income={}",
             row.id,
             row.date,
             row.amount.as_decimal(),
             sanitize_prompt_field(&row.description),
             row.suggested_transfer,
             row.suggested_income
-        ));
+        );
     }
 
     if !open_pending.is_empty() {
@@ -620,13 +627,14 @@ pub fn render_triage_prompt_full(
              matches at most one row; omit rows with no confident match.\n",
         );
         for p in open_pending {
-            out.push_str(&format!(
-                "- id={} date={} amount={} description=\"{}\"\n",
+            let _ = writeln!(
+                out,
+                "- id={} date={} amount={} description=\"{}\"",
                 p.id,
                 p.date,
                 p.amount.as_decimal(),
                 sanitize_prompt_field(&p.description)
-            ));
+            );
         }
     }
 
@@ -676,8 +684,7 @@ pub(crate) fn parse_triage_gemini_envelope(
         .into_iter()
         .filter(|part| !part.thought && !part.text.trim().is_empty())
         .map(|part| part.text)
-        .collect::<Vec<_>>()
-        .join("");
+        .collect::<String>();
 
     if text.trim().is_empty() {
         return Err(AdvisorError::Parse(

@@ -335,6 +335,8 @@ fn parse_opt_dec(raw: Option<&str>) -> Option<Decimal> {
 /// Deterministic offline heuristic parser used when `AI_MODE=mock` (and in
 /// zero-network unit tests).
 #[must_use]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub fn parse_trade_confirmation_heuristic(scrubbed_text: &str) -> TradeConfirmationProposal {
     let mut actions = Vec::new();
     let mut warnings = Vec::new();

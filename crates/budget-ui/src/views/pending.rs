@@ -59,6 +59,7 @@
 //! `Decimal`, no float). No `f64` appears in this module.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use dioxus::prelude::*;
 
@@ -271,19 +272,21 @@ pub fn PendingView() -> Element {
                         r.positions_upserted,
                     );
                     if r.transactions_matched_pre_plaid > 0 {
-                        summary.push_str(&format!(
+                        let _ = write!(
+                            summary,
                             " {} charge(s) entered before the switch to Plaid were matched to their Plaid transactions (counted once, your category kept).",
                             r.transactions_matched_pre_plaid
-                        ));
+                        );
                     }
                     if !r.login_required_institutions.is_empty() {
-                        summary.push_str(&format!(
+                        let _ = write!(
+                            summary,
                             " Re-auth needed (Update Mode, 0 extra Items): {}.",
                             r.login_required_institutions.join(", ")
-                        ));
+                        );
                     }
                     if !r.warnings.is_empty() {
-                        summary.push_str(&format!(" Notes: {}", r.warnings.join("; ")));
+                        let _ = write!(summary, " Notes: {}", r.warnings.join("; "));
                     }
                     if r.login_required_institutions.is_empty() {
                         pull_status_w.set(Some(Ok(summary)));
@@ -319,11 +322,11 @@ pub fn PendingView() -> Element {
                         r.skipped_before_cutover,
                         r.pending_inbox_size
                     );
-                    if !r.errors.is_empty() {
-                        msg.push_str(&format!(" Errors: {}", r.errors.join(" | ")));
-                        csv_status_w.set(Some(Err(msg)));
-                    } else {
+                    if r.errors.is_empty() {
                         csv_status_w.set(Some(Ok(msg)));
+                    } else {
+                        let _ = write!(msg, " Errors: {}", r.errors.join(" | "));
+                        csv_status_w.set(Some(Err(msg)));
                     }
                     refresh.set(refresh() + 1);
                 }
@@ -409,27 +412,23 @@ pub fn PendingView() -> Element {
                 if draft.submitting {
                     continue;
                 }
-                match validate_draft(draft) {
-                    Some((cat_id, treatment, comment)) => {
-                        draft.submitting = true;
-                        draft.error = None;
-                        ready.push((
-                            row.id.clone(),
-                            TriageRequestDto {
-                                transaction_id: row.id.clone(),
-                                category_id: cat_id,
-                                comment,
-                                treatment,
-                                settles_pending_id: settles_for_submit(row, draft),
-                            },
-                        ));
-                    }
-                    None => {
-                        draft.error = Some(
-                            "Choose a category (or fund / months) before triaging.".to_owned(),
-                        );
-                        incomplete += 1;
-                    }
+                if let Some((cat_id, treatment, comment)) = validate_draft(draft) {
+                    draft.submitting = true;
+                    draft.error = None;
+                    ready.push((
+                        row.id.clone(),
+                        TriageRequestDto {
+                            transaction_id: row.id.clone(),
+                            category_id: cat_id,
+                            comment,
+                            treatment,
+                            settles_pending_id: settles_for_submit(row, draft),
+                        },
+                    ));
+                } else {
+                    draft.error =
+                        Some("Choose a category (or fund / months) before triaging.".to_owned());
+                    incomplete += 1;
                 }
             }
         }
@@ -1233,7 +1232,7 @@ fn default_draft_for_row(row: &PendingRowDto, open_charges: &[OpenPendingChargeD
 /// Record the user's (or a suggestion's) pending-charge choice on a draft and copy
 /// that charge's category and note into the draft where the draft has none yet.
 fn apply_pending_choice(draft: &mut RowDraft, choice: &str, open_charges: &[OpenPendingChargeDto]) {
-    draft.settles_pending_id = choice.to_owned();
+    choice.clone_into(&mut draft.settles_pending_id);
     draft.settles_touched = true;
     draft.error = None;
     let Some(charge) = open_charges.iter().find(|c| c.id == choice) else {

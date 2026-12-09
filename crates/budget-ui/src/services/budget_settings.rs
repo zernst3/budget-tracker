@@ -652,7 +652,7 @@ fn income_dto_from_config(
         Some(per) if per.is_positive() => IncomeSettingDto {
             monthly_income: cfg
                 .and_then(|c| c.monthly_amount_override)
-                .filter(|m| m.is_positive())
+                .filter(budget_domain::Money::is_positive)
                 .unwrap_or(per + per),
             per_paycheck: per,
             configured: true,

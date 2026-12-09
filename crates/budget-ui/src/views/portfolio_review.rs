@@ -312,17 +312,17 @@ pub fn PortfolioReviewView() -> Element {
                                             if let Ok(fresh) = portfolio_snapshot().await {
                                                 cached_snapshot.set(Some(fresh));
                                             }
-                                            if !r.login_required_institutions.is_empty() {
-                                                reauth_notice.set(Some(format!(
-                                                    "Re-auth needed (Update Mode, 0 extra Items): {}. See docs/PLAID_TOKEN_RUNBOOK.md.",
-                                                    r.login_required_institutions.join(", ")
-                                                )));
-                                            } else {
+                                            if r.login_required_institutions.is_empty() {
                                                 reauth_notice.set(Some(format!(
                                                     "Plaid synced {} item(s): {} holding(s), {} cash balance(s).",
                                                     r.items_processed,
                                                     r.positions_upserted,
                                                     r.cash_balances_updated
+                                                )));
+                                            } else {
+                                                reauth_notice.set(Some(format!(
+                                                    "Re-auth needed (Update Mode, 0 extra Items): {}. See docs/PLAID_TOKEN_RUNBOOK.md.",
+                                                    r.login_required_institutions.join(", ")
                                                 )));
                                             }
                                         }
@@ -800,12 +800,10 @@ fn fmt_signed_change(dollars: Option<&str>, pct: Option<&str>) -> (String, &'sta
         return ("—".to_owned(), "");
     };
     let sign = if dec > Decimal::ZERO { "+" } else { "" };
-    let cls = if dec > Decimal::ZERO {
-        "amount amount--positive"
-    } else if dec < Decimal::ZERO {
-        "amount amount--negative"
-    } else {
-        "amount"
+    let cls = match dec.cmp(&Decimal::ZERO) {
+        std::cmp::Ordering::Greater => "amount amount--positive",
+        std::cmp::Ordering::Less => "amount amount--negative",
+        std::cmp::Ordering::Equal => "amount",
     };
     let formatted_d = if dec < Decimal::ZERO {
         format!("-${}", fmt_decimal_2dp(dec.abs()))

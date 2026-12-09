@@ -68,6 +68,8 @@ impl From<&PendingTransaction> for pending_match::MatchCandidate {
 /// One pending-inbox row (`SPEC §7`): a settled, not-yet-categorized bank charge
 /// awaiting triage. Carries exactly the fields the triage UI needs to present the
 /// choice.
+// The bool flags are independent facts, not a state machine, so separate fields are clearest.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTransaction {
     /// Stable transaction id — the triage target.
@@ -524,6 +526,8 @@ impl TriageService {
     /// failure.
     ///
     /// [`counts_in_month_expense_remaining`]: budget_domain::predicates::counts_in_month_expense_remaining
+    // Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+    #[allow(clippy::too_many_lines)]
     pub async fn triage(
         &self,
         input: TriageInput,

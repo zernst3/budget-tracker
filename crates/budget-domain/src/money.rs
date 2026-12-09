@@ -228,6 +228,8 @@ mod tests {
 
     #[test]
     fn from_minor_const_matches_from_minor_across_the_range() {
+        const ONE_CENT: Money = Money::from_minor_const(1);
+
         // The const constructor (for pinned tolerance constants) must equal the
         // runtime one for every i64, including the extremes and both signs.
         for cents in [
@@ -250,7 +252,6 @@ mod tests {
             );
         }
         // The pinned one-cent band, available as a genuine const.
-        const ONE_CENT: Money = Money::from_minor_const(1);
         assert_eq!(ONE_CENT, Money::from_minor(1));
     }
 

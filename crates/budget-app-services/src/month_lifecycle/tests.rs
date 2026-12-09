@@ -879,10 +879,10 @@ async fn rollover_refuses_when_income_exists_under_unwired_stub() {
 }
 
 /// Regression (BUG #8 / BUDGET-POINTS-INCOME-1): a NEW income row (the D11
-/// CountAsIncome triage result — points/cashback redemption) must NOT trip the
+/// `CountAsIncome` triage result — points/cashback redemption) must NOT trip the
 /// untrustworthy-income rollover guard, because NEW income is a pure additive
 /// inflow that is correct even under the zero-expectation stub (`actual - 0 =
-/// actual`). Only BUDGETED (paycheck) income, reconciled against expected_income,
+/// actual`). Only BUDGETED (paycheck) income, reconciled against `expected_income`,
 /// is distorted by the stub. Before the fix the guard summed ALL income, so a
 /// single points-redemption triage would permanently brick month lazy-init for a
 /// user whose paycheck wiring is not yet live.
@@ -990,7 +990,7 @@ async fn rollover_proceeds_under_unwired_stub_when_no_income_rows() {
 /// an income row (+$4,000, exactly the expected figure), and one ordinary
 /// expense (−$100), the deleted path would have returned +$4,400. The surviving
 /// `month_net_for` (which folds `counts_in_month_expense_remaining`) excludes the
-/// fund draw from expense_remaining and nets income through the
+/// fund draw from `expense_remaining` and nets income through the
 /// `(actual_income − expected_income)` term, yielding −$100.
 #[tokio::test]
 async fn month_net_for_excludes_fund_draws_and_income_single_path() {

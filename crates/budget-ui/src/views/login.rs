@@ -110,21 +110,18 @@ pub fn Login() -> Element {
             submitting.set(true);
             error.set(None);
             let position_u32 = u32::try_from(position).unwrap_or(u32::MAX);
-            match send_login_code(position_u32).await {
-                Ok(second) => {
-                    notice.set(match second.email {
-                        Some(CodeEmail::CoolingDown { retry_after_secs }) => Some(format!(
-                            "Please wait {retry_after_secs} seconds before sending another."
-                        )),
-                        _ => None,
-                    });
-                    code.set(String::new());
-                    step.set(Step::from_answer(second));
-                }
-                Err(_) => {
-                    step.set(Step::Identify);
-                    error.set(Some("That sign-in expired. Please start again.".to_owned()));
-                }
+            if let Ok(second) = send_login_code(position_u32).await {
+                notice.set(match second.email {
+                    Some(CodeEmail::CoolingDown { retry_after_secs }) => Some(format!(
+                        "Please wait {retry_after_secs} seconds before sending another."
+                    )),
+                    _ => None,
+                });
+                code.set(String::new());
+                step.set(Step::from_answer(second));
+            } else {
+                step.set(Step::Identify);
+                error.set(Some("That sign-in expired. Please start again.".to_owned()));
             }
             submitting.set(false);
         });
@@ -196,23 +193,20 @@ pub fn Login() -> Element {
             submitting.set(true);
             error.set(None);
             let typed = code.read().clone();
-            match finish_signin(typed).await {
-                Ok(()) => {
-                    nav.push(Route::LedgerView {});
-                }
-                Err(_) => {
-                    let tries = wrong_tries() + 1;
-                    wrong_tries.set(tries);
-                    code.set(String::new());
-                    if tries >= MAX_CODE_TRIES {
-                        step.set(Step::Identify);
-                        error.set(Some("Too many wrong codes. Sign in again.".to_owned()));
-                    } else {
-                        error.set(Some(
-                            "That code didn't work. It may have expired; you can send a new one."
-                                .to_owned(),
-                        ));
-                    }
+            if let Ok(()) = finish_signin(typed).await {
+                nav.push(Route::LedgerView {});
+            } else {
+                let tries = wrong_tries() + 1;
+                wrong_tries.set(tries);
+                code.set(String::new());
+                if tries >= MAX_CODE_TRIES {
+                    step.set(Step::Identify);
+                    error.set(Some("Too many wrong codes. Sign in again.".to_owned()));
+                } else {
+                    error.set(Some(
+                        "That code didn't work. It may have expired; you can send a new one."
+                            .to_owned(),
+                    ));
                 }
             }
             submitting.set(false);

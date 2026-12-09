@@ -879,7 +879,7 @@ mod tests {
             let encoded = serde_json::to_string(&variant);
             let decoded = encoded
                 .as_deref()
-                .map_err(|e| e.to_string())
+                .map_err(std::string::ToString::to_string)
                 .and_then(|s| serde_json::from_str::<Confidence>(s).map_err(|e| e.to_string()));
             assert_eq!(decoded, Ok(variant));
         }

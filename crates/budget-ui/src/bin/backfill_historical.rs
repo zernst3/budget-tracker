@@ -31,6 +31,9 @@ use budget_infrastructure::{
 use chrono::{Datelike, Utc};
 use sea_orm::Database;
 
+// One-shot CLI: argument parsing -> connect -> backfill -> report, in order; splitting it would
+// scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -145,17 +148,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             let norm = normalize_historical_category_name(&entry.category_name);
-            let cat_id = match cat_by_norm.get(&norm).copied() {
-                Some(id) => id,
-                None => {
-                    if warned_headers.insert(entry.category_name.clone()) {
-                        eprintln!(
-                            "WARN {year}-{month_num:02}: unmapped category '{}' -> Other",
-                            entry.category_name
-                        );
-                    }
-                    rollover_cat_id
+            let cat_id = if let Some(id) = cat_by_norm.get(&norm).copied() {
+                id
+            } else {
+                if warned_headers.insert(entry.category_name.clone()) {
+                    eprintln!(
+                        "WARN {year}-{month_num:02}: unmapped category '{}' -> Other",
+                        entry.category_name
+                    );
                 }
+                rollover_cat_id
             };
             to_save.push(Transaction {
                 id: TransactionId::generate(),

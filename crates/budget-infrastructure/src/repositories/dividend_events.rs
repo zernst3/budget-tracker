@@ -4,7 +4,7 @@
 //! A dividend is fetched once per ticker and shared across every position holding
 //! it. [`upsert_many`](DividendEventCache::upsert_many) is idempotent on the
 //! `(ticker, pay_date)` natural key (an `ON CONFLICT ... DO UPDATE` refreshing the
-//! amount/source/fetched_at), and [`find_since`](DividendEventCache::find_since)
+//! `amount/source/fetched_at`), and [`find_since`](DividendEventCache::find_since)
 //! returns the cached events with `pay_date > since`, chronological — the catch-up
 //! engine's read path. Each row maps through [`budget_mappers::dividend_events`]
 //! (fallible on a corrupt stored `ticker`/`source`, surfaced via [`map_read`]).
@@ -52,7 +52,7 @@ impl DividendEventCache for PostgresDividendEventCache {
             .await
             .map_err(map_db_err)?;
         rows.into_iter()
-            .map(|m| dividend_events_mapper::model_to_domain(m).map_err(map_read))
+            .map(|m| dividend_events_mapper::model_to_domain(&m).map_err(map_read))
             .collect()
     }
 

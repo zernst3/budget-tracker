@@ -11,7 +11,7 @@
 //! 1. **Baseline upload bump:** Uploading a fresh brokerage CSV calls
 //!    [`mark_account_baseline_synced`], advancing `last_applied_paycheck_date` to
 //!    today so past paychecks already reflected in the CSV are never re-applied.
-//! 2. **API superseding guard:** Once a brokerage API (SnapTrade) links an
+//! 2. **API superseding guard:** Once a brokerage API (`SnapTrade`) links an
 //!    account, [`mark_account_api_managed`] sets `api_managed = true` and
 //!    `auto_payroll_enabled = false`, disabling estimation permanently for that
 //!    account because API ground truth supersedes uploaded/estimated holdings.
@@ -76,7 +76,7 @@ pub struct BrokerageConnectionDto {
 /// Outcome of clicking **Re-authorize** on a brokerage connection alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReauthStartDto {
-    /// Hosted OAuth / SnapTrade Portal URL to open in a new tab, when configured.
+    /// Hosted OAuth / `SnapTrade` Portal URL to open in a new tab, when configured.
     pub auth_url: Option<String>,
     /// Human-readable status or setup instruction.
     pub message: String,
@@ -175,6 +175,8 @@ pub async fn get_payroll_contribution_settings()
 /// the account is `api_managed`, or 500 on persistence failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn save_payroll_contribution_setting(
     account_label: String,
     auto_payroll_enabled: bool,
@@ -314,6 +316,8 @@ pub async fn save_payroll_contribution_setting(
 /// 500/503 on database failure.
 #[allow(clippy::unused_async)]
 #[server]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub async fn save_portfolio_account_configs(
     configs: Vec<AccountConfigUpdateDto>,
 ) -> Result<Vec<PayrollContributionSettingDto>, ServerFnError> {
@@ -545,11 +549,11 @@ pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, 
     Ok(out)
 }
 
-/// Start a 1-click SnapTrade brokerage re-authorization flow for
+/// Start a 1-click `SnapTrade` brokerage re-authorization flow for
 /// `institution_name` (`BUDGET-AUTH-GATE-1`).
 ///
 /// When `SNAPTRADE_CLIENT_ID` and `SNAPTRADE_CONSUMER_KEY` are configured in
-/// `.env`, returns the SnapTrade Connection Portal URL to open in a new tab;
+/// `.env`, returns the `SnapTrade` Connection Portal URL to open in a new tab;
 /// otherwise returns a clear setup note explaining which env vars to add.
 ///
 /// # Errors
@@ -756,7 +760,7 @@ pub(crate) async fn mark_account_baseline_synced(
     }
 }
 
-/// Mark an account as API-managed (e.g. once linked to SnapTrade) so live API
+/// Mark an account as API-managed (e.g. once linked to `SnapTrade`) so live API
 /// holdings supersede CSV/estimated values and payroll estimation is disabled.
 #[cfg(feature = "server")]
 #[allow(dead_code)]
@@ -798,6 +802,8 @@ pub(crate) async fn mark_account_api_managed(
 /// Called both automatically after a `BudgetedIncome` paycheck is triaged and
 /// on-demand via the "Sync Paychecks" button on `/portfolio`.
 #[cfg(feature = "server")]
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn apply_pending_payroll_contributions_for_user(
     user_id: budget_domain::ids::UserId,
     month_view: &crate::server_state::MonthViewState,

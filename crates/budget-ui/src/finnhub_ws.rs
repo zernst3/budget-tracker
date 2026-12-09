@@ -37,7 +37,7 @@ pub struct LiveTick {
 }
 
 /// Whether `ts` falls inside the US regular trading session: Monday to Friday,
-/// 09:30 (inclusive) to 16:00 (exclusive) America/New_York.
+/// 09:30 (inclusive) to 16:00 (exclusive) `America/New_York`.
 ///
 /// Live trade prints outside this window (pre-market, after-hours, and trades
 /// reported late after the close) are not the price a brokerage values a holding
@@ -271,6 +271,8 @@ struct FinnhubWsTrade {
     t: i64,
 }
 
+// Linear, single-purpose sequence; splitting it would scatter the steps without making it clearer.
+#[allow(clippy::too_many_lines)]
 async fn run_finnhub_ws_loop(
     hub: Arc<FinnhubLiveHub>,
     api_key: String,
@@ -403,6 +405,10 @@ async fn run_simulated_tick_loop(hub: Arc<FinnhubLiveHub>) {
 
 /// Authenticated Server-Sent Events endpoint (`GET /api/quotes/stream`) that
 /// pushes throttled live-quote notifications to `/portfolio` (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// Returns [`StatusCode::INTERNAL_SERVER_ERROR`] when the session store cannot be
+/// read and [`StatusCode::UNAUTHORIZED`] when there is no signed-in user.
 pub async fn sse_quotes_handler(
     session: Session,
     Extension(hub): Extension<Arc<FinnhubLiveHub>>,
@@ -415,13 +421,13 @@ pub async fn sse_quotes_handler(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let stream = async_stream_ticks(hub);
+    let stream = async_stream_ticks(&hub);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
 }
 
 fn async_stream_ticks(
-    hub: Arc<FinnhubLiveHub>,
-) -> impl futures::Stream<Item = Result<Event, Infallible>> {
+    hub: &FinnhubLiveHub,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> + use<> {
     let rx = hub.subscribe_ticks();
     let is_live = hub.is_enabled();
     let min_gap = Duration::from_secs(1);
@@ -441,7 +447,7 @@ fn async_stream_ticks(
                     if let Some(prev) = last_sent {
                         let elapsed = prev.elapsed();
                         if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
+                            tokio::time::sleep(min_gap.saturating_sub(elapsed)).await;
                         }
                     }
                     while rx.try_recv().is_ok() {}
@@ -456,7 +462,7 @@ fn async_stream_ticks(
 
 /// Quiet handler for Dioxus's debug hot-reload WebSocket (`/_dioxus`) when
 /// running the standalone compiled `debug` server binary, eliminating red
-/// retry-spam errors in browser DevTools.
+/// retry-spam errors in browser `DevTools`.
 pub async fn noop_dev_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(|mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} })
 }

@@ -9,6 +9,7 @@
 //! user and executes only on explicit confirmation.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,7 +196,7 @@ impl GeminiBudgetAssistant {
     #[must_use]
     pub fn new(vault: Arc<dyn SecretVault>, model_id: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_mins(1))
             .build()
             .unwrap_or_default();
         Self {
@@ -409,16 +410,17 @@ pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> Str
     out.push_str(EMBEDDED_TECHNICAL_GUIDE);
     out.push('\n');
 
-    out.push_str(&format!("today: {}\n\n=== CATEGORIES ===\n", ctx.today));
+    let _ = writeln!(out, "today: {}\n\n=== CATEGORIES ===", ctx.today);
     for c in &ctx.categories {
-        out.push_str(&format!(
-            "- id={} name=\"{}\" fixed={} rollover={} monthly_budget={}\n",
+        let _ = writeln!(
+            out,
+            "- id={} name=\"{}\" fixed={} rollover={} monthly_budget={}",
             c.id,
             clean_field(&c.name),
             c.is_fixed,
             c.is_rollover,
             c.monthly_budget.as_decimal()
-        ));
+        );
     }
 
     if !ctx.learned_examples.is_empty() {
@@ -429,47 +431,51 @@ pub fn render_assistant_prompt(instruction: &str, ctx: &AssistantContext) -> Str
                 .as_deref()
                 .map_or("(none)".to_owned(), clean_field);
             let cat_id_str = ex.category_id.as_deref().unwrap_or("none");
-            out.push_str(&format!(
-                "- merchant=\"{}\" -> category=\"{}\" (id={}) treatment={}\n",
+            let _ = writeln!(
+                out,
+                "- merchant=\"{}\" -> category=\"{}\" (id={}) treatment={}",
                 clean_field(&ex.description),
                 cat_str,
                 cat_id_str,
                 ex.treatment
-            ));
+            );
         }
     }
 
     out.push_str("\n=== FUNDS ===\n");
     for f in &ctx.funds {
-        out.push_str(&format!(
-            "- id={} name=\"{}\" is_buffer={} balance={}\n",
+        let _ = writeln!(
+            out,
+            "- id={} name=\"{}\" is_buffer={} balance={}",
             f.id,
             clean_field(&f.name),
             f.is_buffer,
             f.balance.as_decimal()
-        ));
+        );
     }
 
     out.push_str("\n=== OPEN EXPECTED PLACEHOLDERS ===\n");
     for p in &ctx.open_placeholders {
-        out.push_str(&format!(
-            "- id={} date={} amount={} description=\"{}\"\n",
+        let _ = writeln!(
+            out,
+            "- id={} date={} amount={} description=\"{}\"",
             p.id,
             p.date,
             p.amount.as_decimal(),
             clean_field(&p.description)
-        ));
+        );
     }
 
     out.push_str("\n=== RECENT SETTLED TRANSACTIONS ===\n");
     for r in &ctx.recent_settled {
-        out.push_str(&format!(
-            "- id={} date={} amount={} description=\"{}\"\n",
+        let _ = writeln!(
+            out,
+            "- id={} date={} amount={} description=\"{}\"",
             r.id,
             r.date,
             r.amount.as_decimal(),
             clean_field(&r.description)
-        ));
+        );
     }
 
     out.push_str("\n=== USER INSTRUCTION ===\n");
@@ -510,8 +516,7 @@ pub(crate) fn parse_assistant_gemini_response(
         .into_iter()
         .filter(|part| !part.thought && !part.text.trim().is_empty())
         .map(|part| part.text)
-        .collect::<Vec<_>>()
-        .join("");
+        .collect::<String>();
 
     if text.trim().is_empty() {
         return Err(AdvisorError::Parse(
