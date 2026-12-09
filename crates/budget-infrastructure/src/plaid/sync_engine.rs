@@ -75,6 +75,8 @@ use budget_mappers::transactions as txn_mapper;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod pre_plaid;
+
 /// `SeaORM`/repository-backed [`PlaidSyncEngine`].
 pub struct SeaOrmPlaidSyncEngine {
     plaid: Arc<dyn PlaidApi>,
@@ -687,6 +689,23 @@ impl PlaidSyncEngine for SeaOrmPlaidSyncEngine {
             .fetch_update(access_token, start_cursor.as_deref())
             .await?;
         let update = consolidate_update(update);
+        // Charges entered before the switch (Paste Pending, a cutover-day CSV)
+        // are taken over by their Plaid twins rather than counted twice
+        // (docs/PLAID_SYNC_DESIGN.md §2.10). Planned on committed rows, before
+        // any write.
+        let pre_plaid = self
+            .applier
+            .pre_plaid_rows(user_id, tracking_start_date)
+            .await?;
+        let adoptions = self
+            .applier
+            .plan_adoptions(user_id, &update, &pre_plaid)
+            .await?;
+        let taken: HashSet<String> = adoptions
+            .iter()
+            .map(|a| a.plaid_transaction_id.clone())
+            .collect();
+        let update = pre_plaid::without_adopted(update, &taken);
         let applier = Arc::clone(&self.applier);
         let update_summary = self
             .uow
@@ -694,6 +713,13 @@ impl PlaidSyncEngine for SeaOrmPlaidSyncEngine {
                 Box::pin(async move {
                     let mut s = SyncSummary::default();
                     let mut changes: Vec<PageChange> = Vec::new();
+                    for adoption in &adoptions {
+                        applier
+                            .apply_adoption(adoption, uow, &mut changes)
+                            .await
+                            .map_err(plaid_err_to_repo)?;
+                        s.adopted += 1;
+                    }
                     for dto in &update.added {
                         match applier
                             .apply_added(user_id, dto, tracking_start_date, uow, &mut changes)

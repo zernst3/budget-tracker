@@ -33,6 +33,7 @@ pub mod ids;
 pub mod money;
 pub mod month;
 pub mod paycheck_config;
+pub mod pending_match;
 pub mod plaid_api;
 pub mod plaid_item;
 pub mod portfolio;

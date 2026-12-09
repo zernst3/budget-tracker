@@ -168,6 +168,25 @@ impl TransactionRepository for FakeTxnRepo {
             .cloned())
     }
 
+    async fn list_open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        Ok(self
+            .rows
+            .lock()
+            .map_err(poisoned)?
+            .iter()
+            .filter(|t| {
+                t.user_id == user_id
+                    && (t.status == TransactionStatus::Pending
+                        || (t.status == TransactionStatus::Expected
+                            && t.matched_transaction_id.is_none()))
+            })
+            .cloned()
+            .collect())
+    }
+
     async fn list_for_month(&self, month_id: MonthId) -> Result<Vec<Transaction>, RepositoryError> {
         Ok(self
             .rows

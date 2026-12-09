@@ -15,6 +15,7 @@ mod paste_pending_dialog;
 mod pending;
 mod portfolio_intake_panel;
 mod portfolio_review;
+mod pre_plaid_pending;
 
 pub use account::AccountView;
 pub use annual_actuals_card::AnnualActualsCard;

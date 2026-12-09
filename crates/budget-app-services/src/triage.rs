@@ -49,7 +49,20 @@ use budget_domain::uow::{UnitOfWork, UowProvider, UowProviderExt};
 
 use crate::fund::FundService;
 
-pub mod pending_match;
+pub use budget_domain::pending_match;
+
+pub mod pre_plaid;
+
+impl From<&PendingTransaction> for pending_match::MatchCandidate {
+    fn from(p: &PendingTransaction) -> Self {
+        Self {
+            id: p.id,
+            date: p.date,
+            amount: p.amount,
+            description: p.description.clone(),
+        }
+    }
+}
 
 /// One pending-inbox row (`SPEC §7`): a settled, not-yet-categorized bank charge
 /// awaiting triage. Carries exactly the fields the triage UI needs to present the

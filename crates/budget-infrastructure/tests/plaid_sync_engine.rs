@@ -167,6 +167,25 @@ impl TransactionRepository for FakeTxnRepo {
             .cloned())
     }
 
+    async fn list_open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        Ok(self
+            .rows
+            .lock()
+            .map_err(poisoned)?
+            .iter()
+            .filter(|t| {
+                t.user_id == user_id
+                    && (t.status == TransactionStatus::Pending
+                        || (t.status == TransactionStatus::Expected
+                            && t.matched_transaction_id.is_none()))
+            })
+            .cloned()
+            .collect())
+    }
+
     async fn list_for_month(&self, month_id: MonthId) -> Result<Vec<Transaction>, RepositoryError> {
         Ok(self
             .rows
@@ -1335,4 +1354,223 @@ async fn a_pending_removal_on_an_earlier_page_still_hands_its_row_to_the_settled
     assert_eq!(rows[0].category_id, pending.category_id, "category kept");
     assert_eq!(summary.removed, 0, "the old pending id no longer exists");
     assert_eq!(summary.modified, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Plaid hand-over (PLAID_SYNC_DESIGN §2.10)
+// ---------------------------------------------------------------------------
+
+/// A charge entered before the switch (CSV import or Paste Pending): manual,
+/// no Plaid id, no account, triaged by the user.
+fn legacy_row(
+    h: &Harness,
+    status: TransactionStatus,
+    d: NaiveDate,
+    amount: Decimal,
+    description: &str,
+) -> Transaction {
+    let now = Utc::now();
+    let month_id = h
+        .months
+        .months
+        .iter()
+        .find(|m| m.year == 2026 && m.month == 6)
+        .unwrap()
+        .id;
+    let row = Transaction {
+        id: TransactionId::generate(),
+        user_id: h.user_id,
+        month_id,
+        category_id: Some(CategoryId::generate()),
+        account_id: None,
+        date: d,
+        amount: budget_domain::Money::from_decimal(-amount),
+        description: description.to_owned(),
+        source: budget_domain::enums::TransactionSource::Manual,
+        plaid_transaction_id: None,
+        status,
+        income_kind: None,
+        is_rollover: false,
+        is_fund_draw: false,
+        is_carryover_correction: false,
+        matched_transaction_id: None,
+        comment: Some("entered before Plaid".to_owned()),
+        is_transfer: false,
+        plaid_category: None,
+        created_at: now - chrono::Duration::days(2),
+        updated_at: now,
+    };
+    h.txns.rows.lock().unwrap().push(row.clone());
+    row
+}
+
+fn named(mut t: PlaidTransaction, name: &str) -> PlaidTransaction {
+    name.clone_into(&mut t.name);
+    t
+}
+
+/// A pre-switch pending charge whose Plaid twin is dated BEFORE the cutover
+/// (and so would be skipped by the cutover guard) is still closed by it: one
+/// row, the user's category kept, and the later settlement takes it over in turn.
+#[tokio::test]
+async fn a_pre_switch_pending_charge_is_closed_by_its_plaid_twin_and_counted_once() {
+    let pending_twin = named(
+        plaid_txn("p-legacy", Decimal::new(1927, 2), date(2026, 6, 4), true),
+        "SQ SHARDA OFFICE SUPP",
+    );
+    let h = harness_with(vec![page(vec![pending_twin], vec![], vec![])], None);
+    let legacy = legacy_row(
+        &h,
+        TransactionStatus::Pending,
+        date(2026, 6, 4),
+        Decimal::new(1927, 2),
+        "SQ SHARDA OFFICE SUPP",
+    );
+
+    let summary = h
+        .engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 5), // the cutover is AFTER the twin's date
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.adopted, 1);
+    assert_eq!(summary.added, 0, "not a second row");
+    {
+        let rows = h.txns.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1, "counted once");
+        let row = &rows[0];
+        assert_eq!(row.id, legacy.id, "the same row, so links survive");
+        assert_eq!(row.plaid_transaction_id.as_deref(), Some("p-legacy"));
+        assert_eq!(row.category_id, legacy.category_id, "category kept");
+        assert_eq!(row.comment.as_deref(), Some("entered before Plaid"));
+        assert_eq!(row.amount.as_decimal(), Decimal::new(-1927, 2));
+    }
+
+    // It now settles like any Plaid pending charge.
+    let mut settled = named(
+        plaid_txn("s-legacy", Decimal::new(1927, 2), date(2026, 6, 6), false),
+        "SQ SHARDA OFFICE SUPP",
+    );
+    settled.pending_transaction_id = Some("p-legacy".to_owned());
+    let recorder = Arc::new(RecordingCorrector::default());
+    later_sync(
+        &h,
+        vec![page(vec![settled], vec![], vec!["p-legacy"])],
+        &recorder,
+    )
+    .sync_item(
+        PlaidItemId::generate(),
+        h.user_id,
+        "tok",
+        date(2026, 6, 5),
+        date(2026, 6, 8),
+    )
+    .await
+    .unwrap();
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1, "still counted once after settling");
+    assert_eq!(rows[0].id, legacy.id);
+    assert_eq!(rows[0].status, TransactionStatus::Settled);
+    assert_eq!(rows[0].plaid_transaction_id.as_deref(), Some("s-legacy"));
+    assert_eq!(rows[0].category_id, legacy.category_id);
+}
+
+/// A settled CSV row dated on the cutover day is taken over by the settled
+/// Plaid charge only when the merchant words overlap; a same-amount charge from
+/// a different merchant lands as its own row.
+#[tokio::test]
+async fn a_cutover_day_csv_row_is_taken_over_only_by_the_same_merchant() {
+    let same = named(
+        plaid_txn("s-food", Decimal::new(5750, 2), date(2026, 6, 5), false),
+        "FOODTOWN #123",
+    );
+    let other = named(
+        plaid_txn("s-gas", Decimal::new(6000, 2), date(2026, 6, 5), false),
+        "SHELL OIL 5544",
+    );
+    let h = harness_with(vec![page(vec![same, other], vec![], vec![])], None);
+    let food = legacy_row(
+        &h,
+        TransactionStatus::Settled,
+        date(2026, 6, 5),
+        Decimal::new(5750, 2),
+        "FOODTOWN",
+    );
+    let teacher = legacy_row(
+        &h,
+        TransactionStatus::Settled,
+        date(2026, 6, 5),
+        Decimal::new(6000, 2),
+        "SINGING TEACHER",
+    );
+
+    let summary = h
+        .engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 5),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.adopted, 1);
+    assert_eq!(summary.added, 1, "the gas charge is new");
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(rows.len(), 3);
+    let food_now = rows.iter().find(|t| t.id == food.id).unwrap();
+    assert_eq!(food_now.plaid_transaction_id.as_deref(), Some("s-food"));
+    assert_eq!(food_now.category_id, food.category_id);
+    let teacher_now = rows.iter().find(|t| t.id == teacher.id).unwrap();
+    assert_eq!(
+        teacher_now.plaid_transaction_id, None,
+        "cash paid by hand is not merged with a card charge of the same amount"
+    );
+}
+
+/// A Plaid charge that does not plausibly match (different amount, no shared
+/// words) leaves the pre-switch pending row open for the user to remove.
+#[tokio::test]
+async fn a_weak_match_adopts_nothing() {
+    let h = harness_with(
+        vec![page(
+            vec![named(
+                plaid_txn("p-x", Decimal::new(4400, 2), date(2026, 6, 6), true),
+                "NETFLIX.COM",
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    let legacy = legacy_row(
+        &h,
+        TransactionStatus::Pending,
+        date(2026, 6, 5),
+        Decimal::new(12500, 2),
+        "USPS PO BOXES ONLINE",
+    );
+    let summary = h
+        .engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 5),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.adopted, 0);
+    assert_eq!(summary.added, 1);
+    let rows = h.txns.rows.lock().unwrap();
+    let still = rows.iter().find(|t| t.id == legacy.id).unwrap();
+    assert_eq!(still.status, TransactionStatus::Pending);
+    assert_eq!(still.plaid_transaction_id, None);
 }

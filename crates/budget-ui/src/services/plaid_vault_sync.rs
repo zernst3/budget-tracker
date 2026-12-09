@@ -44,6 +44,9 @@ pub struct PlaidVaultSyncResultDto {
     pub transactions_updated: usize,
     /// Number of transactions Plaid removed (e.g. cancelled pending charges).
     pub transactions_removed: usize,
+    /// Number of charges entered before the switch to Plaid (Paste Pending, a
+    /// cutover-day CSV) that a Plaid transaction took over in place.
+    pub transactions_matched_pre_plaid: usize,
     /// Number of transactions skipped as dated before the cutover
     /// (`tracking_start_date`, or the day the Ledger switched to Plaid).
     pub transactions_skipped_cutover: usize,
@@ -447,6 +450,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
         transactions_imported: 0,
         transactions_updated: 0,
         transactions_removed: 0,
+        transactions_matched_pre_plaid: 0,
         transactions_skipped_cutover: 0,
         cash_balances_updated: 0,
         investment_accounts_synced: 0,
@@ -644,6 +648,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                         result.transactions_imported += summary.added;
                         result.transactions_updated += summary.modified;
                         result.transactions_removed += summary.removed;
+                        result.transactions_matched_pre_plaid += summary.adopted;
                         result.transactions_skipped_cutover += summary.skipped_pre_genesis;
                     }
                     Err(e) if HttpPlaidApi::is_item_login_required(&e) => {

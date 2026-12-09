@@ -170,6 +170,26 @@ The first Plaid sync must land on the accounts the CSVs already created, or ever
 
 The match is saved (`plaid_account_id`, `plaid_item_id` on the account row), so later syncs use rule 1. Cash balances and holdings reuse the existing label by the same rule so the Portfolio shows one account, not a CSV copy and a Plaid copy.
 
+### 2.10 Pending charges entered before the switch
+
+At the switch, the ledger may hold pending charges that Plaid will report again: rows from Paste Pending (and any pending row a CSV produced) are manual, carry no Plaid id and usually no account. Without a hand-over, each would count twice: once as the manual row and once as Plaid's transaction.
+
+**Hand-over (every sync, in the engine).** Before writing a sync's rows, the engine lists the user's *pre-Plaid charges*:
+
+- open pending rows with no Plaid id that are not carryover rows or fund draws (`Transaction::is_pre_plaid_pending`), and
+- settled manual rows dated **on** the cutover day (a CSV imported the morning of the switch).
+
+It then pairs Plaid transactions that are new to the ledger (not stored, and not settling a pending row Plaid already owns) with them:
+
+- A pending row is paired by the triage matcher (`budget_domain::pending_match`, moved from app-services so the engine can use it under `ARCH-STRICT-LAYERING-1`): one to one, minimum score, Plaid's date from 5 days before to 14 days after the row.
+- A settled cutover-day row needs a settled Plaid transaction with the exact amount, within a day, and overlapping merchant words. A hand-entered cash row must not merge with a card charge of the same amount.
+
+A paired Plaid transaction **takes over the row** (same id, Plaid's raw facts, the user's category, comment and treatment kept, as in §2.3's pending-to-settled take-over) instead of being inserted, and it is exempt from the cutover guard: a pre-switch pending charge whose Plaid twin is dated before `ledger_plaid_since` still closes. The take-over is reported to the carryover check like any other rewrite. `SyncSummary::adopted` counts them; the sync message shows the count.
+
+**Leftovers.** A pre-Plaid pending row that no Plaid transaction claims (a hold cancelled before the switch, or a card not linked) stays open. These rows have no account, so the app cannot tell the two cases apart and never deletes them on its own. In Ledger Plaid mode `/pending` lists them under "Pending charges from before the switch to Plaid", each with **Remove**. Removal is refused for anything but a pre-Plaid pending row (Plaid's own pending rows are settled or removed by Plaid only), and posts a carryover correction when the row's month already rolled over (`TriageService::remove_pre_plaid_pending`).
+
+**Gap.** A charge in neither the last CSV nor Paste Pending, dated by Plaid before the cutover, is skipped by the guard and imported by nobody. The switch runbook (`docs/PLAID_SWITCH_RUNBOOK.md`) closes it by procedure: import the CSV and paste pending charges on the switch day itself.
+
 ---
 
 ## 3. Decisions for sign-off

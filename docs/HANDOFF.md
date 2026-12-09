@@ -38,6 +38,7 @@ PORT=8080 ~/.local/budget-tracker/server
    - **Multi-bank CSV import** (Fidelity 401(k) CITs + S&P 500 proxy, Charles Schwab, Morgan Stanley, Bank of America checking/savings ending balance extraction).
 
 2. **Read-Only Key Vault Plaid Sync (Ready for Next Week's Tokens):**
+   - **Switch day:** `docs/PLAID_SWITCH_RUNBOOK.md` (backup, same-day CSV + Paste Pending, `.env`, toggles, first-sync checklist, rollback). Pre-switch pending charges are handed to Plaid by the engine (`PLAID_SYNC_DESIGN.md` §2.10); leftovers are listed on `/pending` with **Remove**.
    - **Runbook:** `docs/PLAID_TOKEN_RUNBOOK.md` (Phase 1 Sandbox, Phase 2 Production 1-Item-per-institution starting with **Morgan Stanley first**, Phase 3 `ITEM_LOGIN_REQUIRED` **Update Mode** with 0 extra Items).
    - **Azure Infrastructure Deployed (`infra/main.tf`, `3116706`):**
      - Resource Group: `budget-tracker-prod-rg` (`eastus`)

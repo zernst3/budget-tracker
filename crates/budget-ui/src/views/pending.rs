@@ -75,6 +75,7 @@ use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
 use crate::views::data_source_toggle::{DataSourceSurface, DataSourceToggle};
 use crate::views::ledger::fmt_currency;
 use crate::views::paste_pending_dialog::{PastePendingDialog, format_paste_pending_summary};
+use crate::views::pre_plaid_pending::PrePlaidPending;
 
 // ---------------------------------------------------------------------------
 // Per-row draft state
@@ -263,6 +264,12 @@ pub fn PendingView() -> Element {
                         r.investment_accounts_synced,
                         r.positions_upserted,
                     );
+                    if r.transactions_matched_pre_plaid > 0 {
+                        summary.push_str(&format!(
+                            " {} charge(s) entered before the switch to Plaid were matched to their Plaid transactions (counted once, your category kept).",
+                            r.transactions_matched_pre_plaid
+                        ));
+                    }
                     if !r.login_required_institutions.is_empty() {
                         summary.push_str(&format!(
                             " Re-auth needed (Update Mode, 0 extra Items): {}.",
@@ -594,6 +601,14 @@ pub fn PendingView() -> Element {
                         st.set(Some(Ok(format_paste_pending_summary(&res))));
                         refresh.set(refresh() + 1);
                     },
+                }
+
+                // -- Plaid mode: charges from before the switch, still waiting --
+                if !csv_mode {
+                    PrePlaidPending {
+                        refresh_key: refresh(),
+                        on_changed: move |()| refresh.set(refresh() + 1),
+                    }
                 }
 
                 // -- The inbox --

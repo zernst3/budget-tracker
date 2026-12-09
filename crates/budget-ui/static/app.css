@@ -698,6 +698,23 @@ body {
   color: #b91c1c;
 }
 
+.pre-plaid {
+  margin: 0.5rem 0 1.5rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid #f6e05e;
+  border-radius: 8px;
+  background: #fffff0;
+}
+
+.pre-plaid__title {
+  font-size: 1rem;
+  margin: 0 0 0.35rem;
+}
+
+.pre-plaid__remove {
+  margin-left: auto;
+}
+
 .inbox {
   display: flex;
   flex-direction: column;

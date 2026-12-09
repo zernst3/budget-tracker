@@ -1,5 +1,9 @@
-//! Deterministic closed -> open pending-charge matcher for `/pending` triage
-//! (CSV / Local mode, `BUDGET-NO-DOUBLE-CHARGE-1`).
+//! Deterministic closed -> open pending-charge matcher (`BUDGET-NO-DOUBLE-CHARGE-1`).
+//!
+//! Pure (no I/O), so it lives in the domain: `/pending` triage uses it to suggest
+//! which open charge a closed CSV row settles (CSV / Local mode), and the Plaid
+//! sync engine uses it to hand charges entered before the switch to Plaid over to
+//! their Plaid transactions (`docs/PLAID_SYNC_DESIGN.md` §2.10).
 //!
 //! When a closed (`Settled`) row arrives from a bank/card CSV, the same purchase
 //! often already sits in the ledger as an open charge: a `Pending` row added via
@@ -8,9 +12,9 @@
 //! twice. This module proposes, for every closed inbox row, the open charge it most
 //! plausibly settles, so the UI can pre-select it for the user to confirm.
 //!
-//! SUGGESTION ONLY: nothing here mutates data. The actual settle/link happens in
-//! [`crate::triage::TriageService::triage`] when the user submits with a selected
-//! pending charge.
+//! Nothing here mutates data. In triage the result is a suggestion the user
+//! confirms (`budget_app_services::triage::TriageService::triage` does the settle);
+//! the Plaid engine applies its own matches inside the sync's unit of work.
 //!
 //! ## Scoring (pure, no I/O)
 //!
@@ -33,8 +37,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use budget_domain::ids::TransactionId;
-use budget_domain::money::Money;
+use crate::ids::TransactionId;
+use crate::money::Money;
 
 /// How many days BEFORE the closed row's date an open charge may be dated (bank
 /// settlement lag, plus a weekend / holiday cushion).
@@ -69,24 +73,13 @@ pub struct MatchCandidate {
     pub description: String,
 }
 
-impl From<&budget_domain::transaction::Transaction> for MatchCandidate {
-    fn from(t: &budget_domain::transaction::Transaction) -> Self {
+impl From<&crate::transaction::Transaction> for MatchCandidate {
+    fn from(t: &crate::transaction::Transaction) -> Self {
         Self {
             id: t.id,
             date: t.date,
             amount: t.amount,
             description: t.description.clone(),
-        }
-    }
-}
-
-impl From<&crate::triage::PendingTransaction> for MatchCandidate {
-    fn from(p: &crate::triage::PendingTransaction) -> Self {
-        Self {
-            id: p.id,
-            date: p.date,
-            amount: p.amount,
-            description: p.description.clone(),
         }
     }
 }

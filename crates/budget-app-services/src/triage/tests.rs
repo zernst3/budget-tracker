@@ -27,6 +27,8 @@
 #![allow(clippy::expect_used)]
 #![allow(clippy::panic)]
 
+mod pre_plaid;
+
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 

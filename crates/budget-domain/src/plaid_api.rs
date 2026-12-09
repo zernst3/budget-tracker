@@ -293,6 +293,10 @@ pub struct SyncSummary {
     pub skipped_pre_genesis: usize,
     /// Transactions re-reconciled in the rolling 30-day window (`SPEC §6`).
     pub reconciled: usize,
+    /// Charges entered before the switch to Plaid (Paste Pending, a cutover-day
+    /// CSV) that a Plaid transaction took over in place
+    /// (`docs/PLAID_SYNC_DESIGN.md` §2.10).
+    pub adopted: usize,
 }
 
 impl SyncSummary {
@@ -303,6 +307,7 @@ impl SyncSummary {
         self.removed += other.removed;
         self.skipped_pre_genesis += other.skipped_pre_genesis;
         self.reconciled += other.reconciled;
+        self.adopted += other.adopted;
     }
 }
 

@@ -151,6 +151,18 @@ impl Transaction {
         self.is_rollover || self.is_carryover_correction
     }
 
+    /// `true` for a pending charge entered outside Plaid (Paste Pending, a CSV
+    /// pending row): pending, no Plaid id, not a system row. After the Ledger
+    /// switches to Plaid, a sync hands each one to its Plaid transaction when one
+    /// matches (`docs/PLAID_SYNC_DESIGN.md` §2.10); the user removes the rest.
+    #[must_use]
+    pub const fn is_pre_plaid_pending(&self) -> bool {
+        matches!(self.status, TransactionStatus::Pending)
+            && self.plaid_transaction_id.is_none()
+            && !self.is_carryover()
+            && !self.is_fund_draw
+    }
+
     /// `true` once the user has decided what this row is: a category, the
     /// transfer flag, or an income kind. The exact inverse of triage-inbox
     /// membership (`SPEC §7`), which lists rows with none of the three. Bank syncs
@@ -177,5 +189,67 @@ impl Transaction {
     #[must_use]
     pub const fn is_matched_placeholder(&self) -> bool {
         matches!(self.status, TransactionStatus::Expected) && self.matched_transaction_id.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn pasted_pending() -> Transaction {
+        let now = Utc::now();
+        Transaction {
+            id: TransactionId::generate(),
+            user_id: UserId::generate(),
+            month_id: MonthId::generate(),
+            category_id: Some(CategoryId::generate()),
+            account_id: None,
+            date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            amount: Money::from_minor(-1_927),
+            description: "SQ SHARDA OFFICE SUPP".to_owned(),
+            source: TransactionSource::Manual,
+            plaid_transaction_id: None,
+            status: TransactionStatus::Pending,
+            income_kind: None,
+            is_rollover: false,
+            is_fund_draw: false,
+            is_carryover_correction: false,
+            matched_transaction_id: None,
+            comment: None,
+            is_transfer: false,
+            plaid_category: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn only_a_pending_charge_entered_outside_plaid_is_pre_plaid() {
+        assert!(pasted_pending().is_pre_plaid_pending());
+
+        let mut plaid = pasted_pending();
+        plaid.plaid_transaction_id = Some("p-1".to_owned());
+        assert!(!plaid.is_pre_plaid_pending(), "Plaid's own pending charge");
+
+        let mut settled = pasted_pending();
+        settled.status = TransactionStatus::Settled;
+        assert!(!settled.is_pre_plaid_pending());
+
+        let mut expected = pasted_pending();
+        expected.status = TransactionStatus::Expected;
+        assert!(
+            !expected.is_pre_plaid_pending(),
+            "a placeholder, not a charge"
+        );
+
+        let mut correction = pasted_pending();
+        correction.is_carryover_correction = true;
+        assert!(!correction.is_pre_plaid_pending());
+
+        let mut draw = pasted_pending();
+        draw.is_fund_draw = true;
+        assert!(!draw.is_pre_plaid_pending());
     }
 }

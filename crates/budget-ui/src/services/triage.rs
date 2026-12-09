@@ -428,6 +428,94 @@ pub async fn list_open_pending_charges()
         .collect())
 }
 
+/// The authenticated user's pending charges entered before the switch to Plaid
+/// (Paste Pending, CSV) that no Plaid transaction has taken over yet, oldest
+/// first (`docs/PLAID_SYNC_DESIGN.md` §2.10). Empty in CSV / Local mode, where
+/// these are ordinary open charges settled at triage.
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn list_pre_plaid_pending_charges()
+-> Result<Vec<OpenPendingChargeDto>, dioxus::prelude::ServerFnError> {
+    use crate::server_state::TriageState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    if !crate::services::data_source::load_modes(user.id())
+        .await?
+        .ledger_plaid
+    {
+        return Ok(Vec::new());
+    }
+    let state = TriageState::extract().await?;
+    let rows = state
+        .triage
+        .pre_plaid_pending(user.id())
+        .await
+        .map_err(|e| domain_error(&e))?;
+    Ok(rows
+        .into_iter()
+        .map(|t| OpenPendingChargeDto {
+            id: t.id.to_string(),
+            date: t.date.to_string(),
+            amount: t.amount,
+            description: t.description,
+            status: "pending".to_owned(),
+            category_id: t.category_id.map(|c| c.to_string()),
+            comment: t.comment,
+        })
+        .collect())
+}
+
+/// Remove one pending charge entered before the switch to Plaid that never
+/// posted (a cancelled hold, or a card Plaid does not cover). Posts the carryover
+/// correction its month needs when that month already rolled over. Plaid's own
+/// pending charges are never removed by hand.
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 400 on a malformed id, an unknown row,
+/// or a row that is not a pre-Plaid pending charge; HTTP 500 on persistence
+/// failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn remove_pre_plaid_pending_charge(
+    transaction_id: String,
+) -> Result<(), dioxus::prelude::ServerFnError> {
+    use budget_domain::ids::TransactionId;
+
+    use crate::server_state::TriageState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let id = uuid::Uuid::parse_str(transaction_id.trim())
+        .map(TransactionId::new)
+        .map_err(|_| bad_request("malformed transaction_id"))?;
+    let state = TriageState::extract().await?;
+    // A correction lands in the current month; make sure it exists (lazy,
+    // idempotent, the same call triage makes).
+    let now = chrono::Utc::now();
+    if let Ok(month_view) = crate::server_state::MonthViewState::extract().await {
+        month_view
+            .lifecycle
+            .ensure_current_month(user.id(), now)
+            .await
+            .map_err(|e| domain_error(&e))?;
+    }
+    state
+        .triage
+        .remove_pre_plaid_pending(user.id(), id, now)
+        .await
+        .map_err(|e| match e {
+            budget_domain::DomainError::IllegalState(msg) => bad_request(&msg),
+            budget_domain::DomainError::Repository(budget_domain::RepositoryError::NotFound) => {
+                bad_request("transaction not found")
+            }
+            other => domain_error(&other),
+        })
+}
+
 /// Parse raw pasted Bank of America / Synchrony pending tables or order emails
 /// via Gemini (with 503 retry + model fallback) and insert each extracted row
 /// into the `/pending` triage inbox as `status = Pending, category_id = None`
