@@ -28,6 +28,7 @@ use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 
 use budget_domain::account::Account;
+use budget_domain::carryover::{CarryoverCorrector, RowChange};
 use budget_domain::enums::{MonthStatus, TransactionStatus};
 use budget_domain::ids::{AccountId, BudgetId, MonthId, PlaidItemId, TransactionId, UserId};
 use budget_domain::month::Month;
@@ -409,6 +410,43 @@ impl PlaidItemRepository for FakePlaidItemRepo {
 }
 
 // ---------------------------------------------------------------------------
+// Carryover port fake: records every change set, returns a preset correction
+// ---------------------------------------------------------------------------
+
+/// One recorded change: `(kind, stored plaid id, saved plaid id)`.
+type RecordedChange = (&'static str, Option<String>, Option<String>);
+
+#[derive(Default)]
+struct RecordingCorrector {
+    calls: Mutex<Vec<Vec<RecordedChange>>>,
+    correction: Mutex<Option<Transaction>>,
+}
+
+#[async_trait]
+impl CarryoverCorrector for RecordingCorrector {
+    async fn correction_for(
+        &self,
+        changes: &[RowChange<'_>],
+        _reason: &str,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<Option<Transaction>, budget_domain::DomainError> {
+        let recorded = changes
+            .iter()
+            .map(|c| match c {
+                RowChange::Rewritten { before, after, .. } => (
+                    "rewritten",
+                    before.plaid_transaction_id.clone(),
+                    after.plaid_transaction_id.clone(),
+                ),
+                RowChange::Deleted(row) => ("deleted", row.plaid_transaction_id.clone(), None),
+            })
+            .collect();
+        self.calls.lock().unwrap().push(recorded);
+        Ok(self.correction.lock().unwrap().clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Builders
 // ---------------------------------------------------------------------------
 
@@ -445,15 +483,18 @@ fn plaid_txn(id: &str, amount: Decimal, d: NaiveDate, pending: bool) -> PlaidTra
 struct Harness {
     engine: SeaOrmPlaidSyncEngine,
     txns: Arc<FakeTxnRepo>,
+    /// Shared with every later sync, so a row's month keeps its id.
+    months: Arc<FakeMonthRepo>,
     user_id: UserId,
+    carryover: Arc<RecordingCorrector>,
 }
 
 fn harness_with(pages: Vec<PlaidSyncPage>, reconcile: Option<PlaidSyncPage>) -> Harness {
     let user_id = UserId::generate();
     // Months for May + June 2026 so post-genesis rows resolve.
-    let months = FakeMonthRepo {
+    let months = Arc::new(FakeMonthRepo {
         months: vec![month_row(user_id, 2026, 5), month_row(user_id, 2026, 6)],
-    };
+    });
     let plaid = Arc::new(MockPlaidApi {
         pages: Mutex::new(pages),
         reconcile_page: Mutex::new(reconcile),
@@ -462,17 +503,21 @@ fn harness_with(pages: Vec<PlaidSyncPage>, reconcile: Option<PlaidSyncPage>) -> 
     let txns = Arc::new(FakeTxnRepo::default());
     let items = Arc::new(FakePlaidItemRepo::default());
     let uow = Arc::new(FakeUowProvider);
+    let carryover = Arc::new(RecordingCorrector::default());
     let engine = SeaOrmPlaidSyncEngine::new(
         plaid,
         Arc::<FakeTxnRepo>::clone(&txns),
-        Arc::new(months),
+        Arc::<FakeMonthRepo>::clone(&months),
         items,
         uow,
+        Arc::<RecordingCorrector>::clone(&carryover),
     );
     Harness {
         engine,
         txns,
+        months,
         user_id,
+        carryover,
     }
 }
 
@@ -654,6 +699,7 @@ async fn pending_to_settled_modified_removes_superseded_pending_row() {
         Arc::new(months),
         items,
         uow,
+        Arc::new(RecordingCorrector::default()),
     );
     engine2
         .sync_item(item, h.user_id, "tok", date(2026, 6, 1), date(2026, 6, 8))
@@ -720,6 +766,7 @@ async fn removed_deletes_the_row() {
         Arc::new(months),
         Arc::new(FakePlaidItemRepo::default()),
         Arc::new(FakeUowProvider),
+        Arc::new(RecordingCorrector::default()),
     );
     let summary = engine2
         .sync_item(item, h.user_id, "tok", date(2026, 6, 1), date(2026, 6, 8))
@@ -848,6 +895,7 @@ fn matched_placeholder(user_id: UserId, matched: TransactionId) -> Transaction {
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: Some(matched),
         comment: None,
         is_transfer: false,
@@ -918,6 +966,7 @@ async fn removed_after_match_restores_the_placeholder_via_stored_link() {
         Arc::new(months),
         Arc::new(FakePlaidItemRepo::default()),
         Arc::new(FakeUowProvider),
+        Arc::new(RecordingCorrector::default()),
     );
     let summary = engine2
         .sync_item(item, h.user_id, "tok", date(2026, 6, 1), date(2026, 6, 8))
@@ -942,4 +991,348 @@ async fn removed_after_match_restores_the_placeholder_via_stored_link() {
         !placeholder.is_matched_placeholder(),
         "the placeholder reserves budget again after un-match"
     );
+}
+
+// ---------------------------------------------------------------------------
+// docs/PLAID_SYNC_DESIGN.md §2.3 / §2.4: raw facts only, decisions kept,
+// pending rows taken over, carryover corrections posted with the page.
+// ---------------------------------------------------------------------------
+
+/// A second engine over `h`'s store (a later sync), reporting to `recorder`.
+fn later_sync(
+    h: &Harness,
+    pages: Vec<PlaidSyncPage>,
+    recorder: &Arc<RecordingCorrector>,
+) -> SeaOrmPlaidSyncEngine {
+    SeaOrmPlaidSyncEngine::new(
+        Arc::new(MockPlaidApi {
+            pages: Mutex::new(pages),
+            reconcile_page: Mutex::new(None),
+            sync_calls: Mutex::new(0),
+        }),
+        Arc::<FakeTxnRepo>::clone(&h.txns),
+        Arc::<FakeMonthRepo>::clone(&h.months),
+        Arc::new(FakePlaidItemRepo::default()),
+        Arc::new(FakeUowProvider),
+        Arc::<RecordingCorrector>::clone(recorder),
+    )
+}
+
+fn page(
+    added: Vec<PlaidTransaction>,
+    modified: Vec<PlaidTransaction>,
+    removed: Vec<&str>,
+) -> PlaidSyncPage {
+    PlaidSyncPage {
+        added,
+        modified,
+        removed: removed.into_iter().map(str::to_owned).collect(),
+        accounts: vec![],
+        next_cursor: "c".to_owned(),
+        has_more: false,
+    }
+}
+
+/// Mark the only stored row as triaged by the user, created at `created_at`.
+fn triage_only_row(h: &Harness, comment: &str, created_at: chrono::DateTime<Utc>) -> Transaction {
+    let mut rows = h.txns.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    rows[0].category_id = Some(CategoryId::generate());
+    rows[0].comment = Some(comment.to_owned());
+    rows[0].created_at = created_at;
+    rows[0].clone()
+}
+
+#[tokio::test]
+async fn a_settled_charge_takes_over_its_triaged_pending_row() {
+    let h = harness_with(
+        vec![page(
+            vec![plaid_txn(
+                "p-1",
+                Decimal::new(2930, 2),
+                date(2026, 6, 5),
+                true,
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    let created = Utc::now() - chrono::Duration::days(3);
+    let pending = triage_only_row(&h, "sushi with Sam", created);
+
+    // Plaid settles it under a NEW id with a tip, linking back to p-1, and
+    // removes the pending id in the same page.
+    let mut settled = plaid_txn("s-1", Decimal::new(3450, 2), date(2026, 6, 7), false);
+    settled.pending_transaction_id = Some("p-1".to_owned());
+    let recorder = Arc::new(RecordingCorrector::default());
+    let summary = later_sync(
+        &h,
+        vec![page(vec![settled], vec![], vec!["p-1"])],
+        &recorder,
+    )
+    .sync_item(
+        PlaidItemId::generate(),
+        h.user_id,
+        "tok",
+        date(2026, 6, 1),
+        date(2026, 6, 8),
+    )
+    .await
+    .unwrap();
+
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1, "one charge, counted once");
+    let row = &rows[0];
+    assert_eq!(row.id, pending.id, "the same row, so every link survives");
+    assert_eq!(row.plaid_transaction_id.as_deref(), Some("s-1"));
+    assert_eq!(row.status, TransactionStatus::Settled);
+    assert_eq!(
+        row.amount.as_decimal(),
+        Decimal::new(-3450, 2),
+        "settled amount, signed once"
+    );
+    assert_eq!(row.date, date(2026, 6, 7));
+    assert_eq!(
+        row.category_id, pending.category_id,
+        "the user's category is kept"
+    );
+    assert_eq!(row.comment.as_deref(), Some("sushi with Sam"));
+    assert_eq!(
+        row.created_at, created,
+        "created_at is kept for the freeze check"
+    );
+    assert_eq!(summary.added, 0);
+    assert_eq!(summary.modified, 1);
+    assert_eq!(summary.removed, 0, "the old pending id no longer exists");
+    assert_eq!(
+        *recorder.calls.lock().unwrap(),
+        vec![vec![(
+            "rewritten",
+            Some("p-1".to_owned()),
+            Some("s-1".to_owned())
+        )]],
+        "the take-over is reported for the carryover check"
+    );
+}
+
+#[tokio::test]
+async fn a_bank_correction_updates_raw_facts_and_keeps_every_decision() {
+    let h = harness_with(
+        vec![page(
+            vec![plaid_txn(
+                "m-1",
+                Decimal::new(8000, 2),
+                date(2026, 6, 3),
+                false,
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    let created = Utc::now() - chrono::Duration::days(5);
+    {
+        let mut rows = h.txns.rows.lock().unwrap();
+        rows[0].is_transfer = true;
+        rows[0].income_kind = None;
+        rows[0].comment = Some("card payment".to_owned());
+        rows[0].created_at = created;
+    }
+
+    let recorder = Arc::new(RecordingCorrector::default());
+    let corrected = plaid_txn("m-1", Decimal::new(8250, 2), date(2026, 6, 3), false);
+    later_sync(&h, vec![page(vec![], vec![corrected], vec![])], &recorder)
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(
+        rows[0].amount.as_decimal(),
+        Decimal::new(-8250, 2),
+        "the bank's new amount"
+    );
+    assert!(rows[0].is_transfer, "the transfer decision is kept");
+    assert_eq!(rows[0].comment.as_deref(), Some("card payment"));
+    assert_eq!(rows[0].created_at, created);
+    assert_eq!(recorder.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unchanged_reconcile_row_asks_for_no_correction() {
+    let row = plaid_txn("u-1", Decimal::new(1200, 2), date(2026, 6, 4), false);
+    let h = harness_with(vec![page(vec![row.clone()], vec![], vec![])], None);
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+
+    let recorder = Arc::new(RecordingCorrector::default());
+    later_sync(&h, vec![page(vec![], vec![row], vec![])], &recorder)
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert!(
+        recorder.calls.lock().unwrap().is_empty(),
+        "nothing moved, so the carryover check is skipped"
+    );
+}
+
+#[tokio::test]
+async fn the_carryover_correction_is_saved_with_its_page() {
+    let h = harness_with(
+        vec![page(
+            vec![plaid_txn(
+                "x-1",
+                Decimal::new(4000, 2),
+                date(2026, 5, 28),
+                true,
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 5, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    assert!(
+        h.carryover.calls.lock().unwrap().is_empty(),
+        "brand-new rows never ask for a carryover correction"
+    );
+    let mut correction = h.txns.rows.lock().unwrap()[0].clone();
+    correction.id = TransactionId::generate();
+    correction.plaid_transaction_id = None;
+    correction.description = "Prior-month carryover correction".to_owned();
+    correction.is_carryover_correction = true;
+
+    let recorder = Arc::new(RecordingCorrector::default());
+    *recorder.correction.lock().unwrap() = Some(correction.clone());
+    // Plaid cancels the pending charge.
+    let summary = later_sync(&h, vec![page(vec![], vec![], vec!["x-1"])], &recorder)
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 5, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(summary.removed, 1);
+    assert_eq!(
+        *recorder.calls.lock().unwrap(),
+        vec![vec![("deleted", Some("x-1".to_owned()), None)]]
+    );
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the cancelled charge is gone, the correction saved"
+    );
+    assert_eq!(rows[0].id, correction.id);
+    assert!(rows[0].is_carryover_correction);
+}
+
+#[tokio::test]
+async fn a_pending_removal_on_an_earlier_page_still_hands_its_row_to_the_settled_charge() {
+    // Plaid only promises the pending `removed` and the settled `added` land in
+    // the same update, not the same page. The whole update is applied at once,
+    // so the triaged pending row survives to be taken over.
+    let h = harness_with(
+        vec![page(
+            vec![plaid_txn(
+                "p-1",
+                Decimal::new(2930, 2),
+                date(2026, 6, 5),
+                true,
+            )],
+            vec![],
+            vec![],
+        )],
+        None,
+    );
+    h.engine
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+    let pending = triage_only_row(&h, "sushi with Sam", Utc::now() - chrono::Duration::days(3));
+
+    let mut first = page(vec![], vec![], vec!["p-1"]);
+    first.has_more = true;
+    let mut settled = plaid_txn("s-1", Decimal::new(3450, 2), date(2026, 6, 7), false);
+    settled.pending_transaction_id = Some("p-1".to_owned());
+    let second = page(vec![settled], vec![], vec![]);
+    let recorder = Arc::new(RecordingCorrector::default());
+    let summary = later_sync(&h, vec![first, second], &recorder)
+        .sync_item(
+            PlaidItemId::generate(),
+            h.user_id,
+            "tok",
+            date(2026, 6, 1),
+            date(2026, 6, 8),
+        )
+        .await
+        .unwrap();
+
+    let rows = h.txns.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1, "one charge, counted once");
+    assert_eq!(rows[0].id, pending.id, "the pending row was taken over");
+    assert_eq!(rows[0].plaid_transaction_id.as_deref(), Some("s-1"));
+    assert_eq!(rows[0].category_id, pending.category_id, "category kept");
+    assert_eq!(summary.removed, 0, "the old pending id no longer exists");
+    assert_eq!(summary.modified, 1);
 }

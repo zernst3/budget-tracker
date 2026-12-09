@@ -172,6 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 income_kind: None,
                 is_rollover: false,
                 is_fund_draw: false,
+                is_carryover_correction: false,
                 matched_transaction_id: None,
                 comment: Some("Backfilled from historical spreadsheet".to_owned()),
                 is_transfer: false,

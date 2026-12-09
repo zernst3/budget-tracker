@@ -375,6 +375,7 @@ impl TriageState {
         transactions_db: DatabaseConnection,
         funds_db: DatabaseConnection,
         fund_budgets_db: DatabaseConnection,
+        carryover_months_db: DatabaseConnection,
         fund_uow_db: DatabaseConnection,
         triage_uow_db: DatabaseConnection,
         plaid_items_db: DatabaseConnection,
@@ -384,14 +385,14 @@ impl TriageState {
         plaid_engine_uow_db: DatabaseConnection,
         plaid_sync_uow_db: DatabaseConnection,
     ) -> Result<Self, String> {
-        use budget_app_services::{FundService, TriageService};
+        use budget_app_services::{CarryoverService, FundService, TriageService};
         use budget_domain::repositories::{
-            BudgetRepository, FundRepository, TransactionRepository,
+            BudgetRepository, FundRepository, MonthRepository, TransactionRepository,
         };
         use budget_domain::uow::UowProvider;
         use budget_infrastructure::{
-            PostgresBudgetRepository, PostgresFundRepository, PostgresTransactionRepository,
-            SeaOrmUowProvider,
+            PostgresBudgetRepository, PostgresFundRepository, PostgresMonthRepository,
+            PostgresTransactionRepository, SeaOrmUowProvider,
         };
 
         // FundService (the money-math home the triage treatments reuse).
@@ -404,8 +405,16 @@ impl TriageState {
         let fund_service = Arc::new(FundService::new(
             Arc::clone(&funds),
             Arc::clone(&fund_txns),
-            fund_budgets,
+            Arc::clone(&fund_budgets),
             fund_uow,
+        ));
+        // Carryover corrections for triage that touches an already-rolled month.
+        let carryover_months: Arc<dyn MonthRepository> =
+            Arc::new(PostgresMonthRepository::new(carryover_months_db));
+        let carryover = Arc::new(CarryoverService::new(
+            carryover_months,
+            Arc::clone(&fund_txns),
+            fund_budgets,
         ));
 
         // The triage service's own transaction repo + unit of work (its atomic
@@ -413,10 +422,15 @@ impl TriageState {
         let triage_txns: Arc<dyn TransactionRepository> =
             Arc::new(PostgresTransactionRepository::new(plaid_txns_db));
         let triage_uow: Arc<dyn UowProvider> = Arc::new(SeaOrmUowProvider::new(triage_uow_db));
+        // The Plaid sync engine reaches the same corrections through the domain
+        // port (`ARCH-STRICT-LAYERING-1`, docs/PLAID_SYNC_DESIGN.md §2.4).
+        let carryover_corrector: Arc<dyn budget_domain::carryover::CarryoverCorrector> =
+            Arc::clone(&carryover) as Arc<dyn budget_domain::carryover::CarryoverCorrector>;
         let triage = Arc::new(TriageService::new(
             Arc::clone(&triage_txns),
             Arc::clone(&fund_service),
             triage_uow,
+            carryover,
         ));
 
         // Plaid is wired only when configured.
@@ -427,6 +441,7 @@ impl TriageState {
             plaid_engine_uow_db,
             plaid_sync_uow_db,
             triage_txns,
+            carryover_corrector,
         )?;
 
         Ok(Self::new(triage, plaid))
@@ -457,6 +472,7 @@ impl TriageState {
         plaid_engine_uow_db: DatabaseConnection,
         plaid_sync_uow_db: DatabaseConnection,
         plaid_txns: Arc<dyn budget_domain::repositories::TransactionRepository>,
+        carryover: Arc<dyn budget_domain::carryover::CarryoverCorrector>,
     ) -> Result<Option<Arc<budget_app_services::PlaidSyncService>>, String> {
         use budget_app_services::PlaidSyncService;
         use budget_domain::auth::SecretVault;
@@ -486,17 +502,17 @@ impl TriageState {
                 Arc::new(InMemorySecretVault::new()),
             )
         } else {
-            let (Ok(client_id), Ok(secret), Ok(vault_url)) = (
-                std::env::var("PLAID_CLIENT_ID"),
-                std::env::var("PLAID_SECRET"),
-                std::env::var("KEY_VAULT_URL"),
-            ) else {
-                // Not configured: the Pull server function will 503. The inbox +
-                // triage still operate over existing rows.
+            let non_empty = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+            let (Some(client_id), Some(secret)) =
+                (non_empty("PLAID_CLIENT_ID"), non_empty("PLAID_SECRET"))
+            else {
+                // Not configured: Sync Plaid will 503. The inbox + triage still
+                // operate over existing rows.
                 return Ok(None);
             };
 
-            let environment = if std::env::var("PLAID_ENV").as_deref() == Ok("production") {
+            let is_production = std::env::var("PLAID_ENV").as_deref() == Ok("production");
+            let environment = if is_production {
                 PlaidEnvironment::Production
             } else {
                 PlaidEnvironment::Sandbox
@@ -505,8 +521,20 @@ impl TriageState {
                 PlaidCredentials { client_id, secret },
                 environment,
             ));
-            let vault: Arc<dyn SecretVault> =
-                Arc::new(AzureKeyVault::new(&vault_url).map_err(|e| e.to_string())?);
+            // The same vault choice as the Sync Plaid server fn
+            // (`docs/PLAID_TOKEN_RUNBOOK.md`): Azure Key Vault when configured;
+            // otherwise, outside production only, tokens from local env vars.
+            // Production without a Key Vault stays unwired
+            // (`BUDGET-PLAID-TOKEN-VAULT-1`).
+            let vault: Arc<dyn SecretVault> = match non_empty("KEY_VAULT_URL") {
+                Some(vault_url) => {
+                    Arc::new(AzureKeyVault::new(&vault_url).map_err(|e| e.to_string())?)
+                }
+                None if !is_production => {
+                    Arc::new(budget_infrastructure::auth::EnvSecretVault::from_env())
+                }
+                None => return Ok(None),
+            };
             (api, vault)
         };
 
@@ -528,6 +556,7 @@ impl TriageState {
             Arc::clone(&plaid_months),
             Arc::clone(&plaid_items),
             engine_uow,
+            carryover,
         ));
 
         Ok(Some(Arc::new(PlaidSyncService::new(
@@ -1125,6 +1154,102 @@ impl SettingsState {
     }
 }
 
+/// Server state for the per-user data-source modes (Ledger / Portfolio Plaid
+/// on-off switches, migration m0015).
+#[derive(Clone)]
+pub struct DataSourceState {
+    /// Persistence for the two switches on the `users` row.
+    pub modes: Arc<dyn budget_domain::repositories::DataSourceModeRepository>,
+}
+
+impl DataSourceState {
+    /// Assemble from the repository.
+    #[must_use]
+    pub fn new(modes: Arc<dyn budget_domain::repositories::DataSourceModeRepository>) -> Self {
+        Self { modes }
+    }
+
+    /// Try to extract `DataSourceState`, returning `None` when not mounted (e.g. in
+    /// isolated integration tests that mount only the triage / month-view states).
+    pub async fn try_extract() -> Option<Self> {
+        use dioxus::fullstack::FullstackContext;
+        use dioxus::fullstack::axum::Extension;
+
+        FullstackContext::extract::<Extension<Self>, _>()
+            .await
+            .ok()
+            .map(|Extension(state)| state)
+    }
+}
+
+/// Env var that turns on local passwordless sign-in (`LOCAL_LOGIN=1`).
+pub const LOCAL_LOGIN_ENV: &str = "LOCAL_LOGIN";
+/// Env var Azure Container Apps sets in every deployed container. Its presence
+/// means "deployed": local passwordless sign-in is refused there outright.
+pub const DEPLOYED_CONTAINER_ENV: &str = "CONTAINER_APP_NAME";
+
+/// Decide whether local passwordless sign-in is on, from the raw env values.
+///
+/// On only for an explicit `LOCAL_LOGIN=1` / `true`. Requesting it inside a
+/// deployed container (`CONTAINER_APP_NAME` set) is a startup error, so a stray
+/// env var can never open a deployed instance.
+///
+/// # Errors
+/// A message when `LOCAL_LOGIN` is requested in a deployed container.
+pub fn resolve_local_login(
+    local_login: Option<&str>,
+    deployed_container: Option<&str>,
+) -> Result<bool, String> {
+    let requested = matches!(
+        local_login
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true")
+    );
+    let deployed = deployed_container.is_some_and(|v| !v.trim().is_empty());
+    if requested && deployed {
+        return Err(format!(
+            "{LOCAL_LOGIN_ENV} is set inside a deployed container ({DEPLOYED_CONTAINER_ENV}); \
+             passwordless sign-in is local-only. Remove {LOCAL_LOGIN_ENV} from the deployment."
+        ));
+    }
+    Ok(requested)
+}
+
+/// [`resolve_local_login`] over the process environment.
+///
+/// # Errors
+/// See [`resolve_local_login`].
+pub fn local_login_from_env() -> Result<bool, String> {
+    resolve_local_login(
+        std::env::var(LOCAL_LOGIN_ENV).ok().as_deref(),
+        std::env::var(DEPLOYED_CONTAINER_ENV).ok().as_deref(),
+    )
+}
+
+/// Local passwordless sign-in (`LOCAL_LOGIN=1`): the single provisioned user may
+/// start a session with one click, no password or TOTP. Mounted ONLY when the
+/// mode is on and `BUDGET_USER_EMAIL` resolved to a user; the server binds to
+/// `127.0.0.1` in this mode (see `main.rs`), so only this computer can reach it.
+#[derive(Clone)]
+pub struct LocalLoginState {
+    /// The single user a local sign-in authenticates as.
+    pub user_id: budget_domain::ids::UserId,
+}
+
+impl LocalLoginState {
+    /// Try to extract `LocalLoginState`; `None` when local sign-in is off.
+    pub async fn try_extract() -> Option<Self> {
+        use dioxus::fullstack::FullstackContext;
+        use dioxus::fullstack::axum::Extension;
+
+        FullstackContext::extract::<Extension<Self>, _>()
+            .await
+            .ok()
+            .map(|Extension(state)| state)
+    }
+}
+
 /// Pure `AI_MODE` parser so local/mock/production routing is unit-tested
 /// without mutating process env (`ORCH-NEW-PATH-TESTS-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1157,6 +1282,19 @@ mod tests {
     use budget_domain::paycheck_config::PaycheckConfig;
     use budget_domain::repositories::PaycheckConfigRepository;
     use budget_domain::uow::UnitOfWork;
+
+    #[test]
+    fn local_login_is_opt_in_and_refused_in_a_deployed_container() {
+        assert_eq!(resolve_local_login(None, None), Ok(false));
+        assert_eq!(resolve_local_login(Some("0"), None), Ok(false));
+        assert_eq!(resolve_local_login(Some("yes"), None), Ok(false));
+        assert_eq!(resolve_local_login(Some("1"), None), Ok(true));
+        assert_eq!(resolve_local_login(Some(" TRUE "), Some("  ")), Ok(true));
+        // Not requested: a deployed container is fine.
+        assert_eq!(resolve_local_login(None, Some("budget-tracker")), Ok(false));
+        // Requested inside a deployed container: startup error, never silently on.
+        assert!(resolve_local_login(Some("1"), Some("budget-tracker")).is_err());
+    }
 
     struct FakePaycheckRepo(Option<PaycheckConfig>);
 

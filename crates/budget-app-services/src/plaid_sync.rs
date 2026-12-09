@@ -22,6 +22,12 @@
 //!    call time and delegate the cursor sync + rolling 30-day reconcile to the
 //!    engine. The genesis cutover guard (`BUDGET-CUTOVER-1`) is honored inside the
 //!    engine, keyed on the user's `tracking_start_date`.
+//! 4. **`register_vault_token` + `sync_vault_item`** — the read-only Key Vault
+//!    flow the **Sync Plaid** button uses (`docs/PLAID_TOKEN_RUNBOOK.md`,
+//!    `docs/PLAID_SYNC_DESIGN.md` §2.2): tokens are minted outside the app and
+//!    named in `PLAID_TOKEN_REFS`. Each is registered as a local `plaid_items` row
+//!    (the cursor's home; nothing is created at Plaid), then synced through the
+//!    same engine.
 
 use std::sync::Arc;
 
@@ -199,6 +205,75 @@ impl PlaidSyncService {
             summary.merge(item_summary);
         }
         Ok(summary)
+    }
+}
+
+impl PlaidSyncService {
+    /// Register a pre-linked institution whose access token lives in the vault
+    /// under `secret_name` (`docs/PLAID_SYNC_DESIGN.md` §2.2), returning its local
+    /// `plaid_items` row: the existing row for `(user_id, secret_name)` when there
+    /// is one (keeping its cursor), else a new one. This creates nothing at Plaid,
+    /// consumes no Plaid Item, and stores only the secret NAME, never the token
+    /// (`BUDGET-PLAID-TOKEN-VAULT-1`).
+    ///
+    /// # Errors
+    /// [`PlaidError::Mapping`] for an invalid secret name;
+    /// [`PlaidError::Repository`] on any persistence failure.
+    pub async fn register_vault_token(
+        &self,
+        user_id: UserId,
+        institution_name: &str,
+        secret_name: &str,
+    ) -> Result<PlaidItem, PlaidError> {
+        let access_token_ref =
+            AccessTokenRef::try_new(secret_name).map_err(|e| PlaidError::Mapping(e.to_string()))?;
+        let existing = self
+            .plaid_items
+            .list_for_user(user_id)
+            .await?
+            .into_iter()
+            .find(|item| item.access_token_ref == access_token_ref);
+        if let Some(item) = existing {
+            return Ok(item);
+        }
+        let item = PlaidItem {
+            id: budget_domain::ids::PlaidItemId::generate(),
+            user_id,
+            institution_name: institution_name.to_owned(),
+            access_token_ref,
+            sync_cursor: None,
+            last_synced_at: None,
+            created_at: Utc::now(),
+        };
+        self.plaid_items.save(&item, None).await?;
+        Ok(item)
+    }
+
+    /// Sync one registered item's transactions: read its token from the vault at
+    /// call time, then run the engine's cursor sync + rolling reconcile from the
+    /// stored cursor. Rows dated before `cutover` are skipped (`BUDGET-CUTOVER-1`;
+    /// the caller passes the later of `tracking_start_date` and the Ledger's
+    /// switch-to-Plaid date, `docs/PLAID_SYNC_DESIGN.md` §2.7).
+    ///
+    /// # Errors
+    /// [`PlaidError`] on any vault, Plaid, mapping, or persistence failure.
+    pub async fn sync_vault_item(
+        &self,
+        item: &PlaidItem,
+        cutover: NaiveDate,
+        today: NaiveDate,
+    ) -> Result<SyncSummary, PlaidError> {
+        let access_token = self
+            .vault
+            .get_secret(item.access_token_ref.as_str())
+            .await
+            .map_err(|e| PlaidError::SecretVault(e.to_string()))?;
+        let summary = self
+            .engine
+            .sync_item(item.id, item.user_id, &access_token, cutover, today)
+            .await;
+        drop(access_token);
+        summary
     }
 }
 

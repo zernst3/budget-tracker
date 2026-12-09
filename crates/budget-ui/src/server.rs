@@ -112,6 +112,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let backup_db = connect()
         .await
         .context("connecting to the database (backup fingerprint)")?;
+    let data_source_modes_db = connect()
+        .await
+        .context("connecting to the database (data source modes)")?;
 
     // Connections for the BACKEND-3 Pull / Pending / triage server functions. Each
     // repository + unit-of-work gets its own pool handle (the SeaORM `mock`-feature
@@ -125,6 +128,10 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let triage_fund_budgets_db = connect()
         .await
         .context("connecting to the database (triage fund budgets)")?;
+    // Month lookups for the triage carryover correction (BUDGET-ROLLOVER-INTEGRITY-1).
+    let triage_carryover_months_db = connect()
+        .await
+        .context("connecting to the database (triage carryover months)")?;
     let triage_fund_uow_db = connect()
         .await
         .context("connecting to the database (triage fund uow)")?;
@@ -236,6 +243,20 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         }
     };
 
+    // Local passwordless sign-in resolves to the single user, or stays off.
+    let local_login_user =
+        if crate::server_state::local_login_from_env().map_err(|e| anyhow::anyhow!(e))? {
+            if single_user.is_none() {
+                tracing::warn!(
+                    "LOCAL_LOGIN=1 but BUDGET_USER_EMAIL did not resolve to a user: \
+                 one-click sign-in stays off"
+                );
+            }
+            single_user.as_ref().map(|u| u.id)
+        } else {
+            None
+        };
+
     // Load the user's real `ConfigDrivenIncomeExpectation` from `paycheck_config`
     // (DRIFT_REPORT MUST-FIX #1), falling back safely to `UnwiredIncomeStub` if
     // no user or paycheck_config exists yet. Wrap in `LiveIncomeExpectation` so
@@ -261,6 +282,11 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     );
     let settings_state =
         crate::server_state::SettingsState::new(paycheck_repo, live_income, settings_uow);
+
+    // Per-user Ledger / Portfolio Plaid on-off switches (migration m0015).
+    let data_source_state = crate::server_state::DataSourceState::new(std::sync::Arc::new(
+        budget_infrastructure::PostgresDataSourceModeRepository::new(data_source_modes_db),
+    ));
 
     // Automated change-detected + manual dated Postgres backups (Google Drive folder).
     let backup_state = crate::backup::BackupState::new(
@@ -293,6 +319,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         triage_txns_db,
         triage_funds_db,
         triage_fund_budgets_db,
+        triage_carryover_months_db,
         triage_fund_uow_db,
         triage_uow_db,
         triage_plaid_items_db,
@@ -440,6 +467,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .layer(Extension(live_quotes_hub))
         .layer(Extension(backup_state))
         .layer(Extension(settings_state))
+        .layer(Extension(data_source_state))
         .layer(Extension(triage_state))
         .layer(Extension(month_view_state))
         .layer(Extension(state))
@@ -448,6 +476,20 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     // Mount the AI Portfolio Insights state only when it resolved (see above).
     let router = match portfolio_state {
         Some(ps) => router.layer(Extension(ps)),
+        None => router,
+    };
+
+    // Local passwordless sign-in (`LOCAL_LOGIN=1`): mounted only when requested,
+    // not in a deployed container (startup error), and the single user resolved.
+    // `main.rs` binds 127.0.0.1 in this mode so only this computer can reach it.
+    let router = match local_login_user {
+        Some(user_id) => {
+            tracing::warn!(
+                "LOCAL_LOGIN=1 — passwordless one-click sign-in is ON for the single \
+                 user. Local use only; never set this in a deployment."
+            );
+            router.layer(Extension(crate::server_state::LocalLoginState { user_id }))
+        }
         None => router,
     };
 

@@ -1361,6 +1361,23 @@ pub async fn upload_account_positions(
         });
     }
 
+    if crate::services::portfolio_payroll::effective_api_managed_labels(
+        state.settings_db.as_deref(),
+        user.id(),
+    )
+    .await
+    .map_err(internal_error)?
+    .contains(&clean_account_label)
+    {
+        return Err(ServerFnError::ServerError {
+            message: crate::services::portfolio_payroll::plaid_owned_account_message(
+                &clean_account_label,
+            ),
+            code: 409,
+            details: None,
+        });
+    }
+
     state
         .position_source
         .upsert_account(
@@ -1507,6 +1524,13 @@ pub async fn scan_portfolio_csv_folder() -> Result<PortfolioCsvScanDto, ServerFn
         .collect();
     csv_files.sort();
 
+    let plaid_owned = crate::services::portfolio_payroll::effective_api_managed_labels(
+        state.settings_db.as_deref(),
+        user.id(),
+    )
+    .await
+    .map_err(internal_error)?;
+
     let processed_dir = dir.join("processed");
     let mut files_processed: usize = 0;
     let mut accounts_updated: Vec<String> = Vec::new();
@@ -1551,6 +1575,14 @@ pub async fn scan_portfolio_csv_folder() -> Result<PortfolioCsvScanDto, ServerFn
             // Never run upsert_account (which sweeps absent tickers) on a
             // partially-failed group, so a malformed row can never delete a holding.
             if !group_valid || domain_positions.is_empty() {
+                continue;
+            }
+            if plaid_owned.contains(&group.account_label) {
+                errors.push(
+                    crate::services::portfolio_payroll::plaid_owned_account_message(
+                        &group.account_label,
+                    ),
+                );
                 continue;
             }
             match state

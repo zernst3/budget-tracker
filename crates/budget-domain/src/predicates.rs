@@ -420,6 +420,7 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1: default false — not a transfer.

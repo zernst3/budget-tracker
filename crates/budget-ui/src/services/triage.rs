@@ -81,6 +81,35 @@ pub struct PendingRowDto {
     /// `true` when this inbox row is an unposted `Pending` bank charge (vs a
     /// closed `Settled` transaction), so `/pending` can badge it clearly.
     pub is_pending: bool,
+    /// CSV / Local mode only: the id of the open pending charge (from
+    /// [`list_open_pending_charges`]) this closed row most likely settles, found by
+    /// the deterministic matcher (same amount / merchant / nearby date). SUGGESTION
+    /// ONLY — the UI pre-selects it and the user confirms on Triage
+    /// (`BUDGET-NO-DOUBLE-CHARGE-1`). Always `None` for a row that is itself pending.
+    #[serde(default)]
+    pub suggested_pending_match_id: Option<String>,
+}
+
+/// One OPEN charge already in the ledger that a closed inbox row may settle at
+/// triage (CSV / Local mode): a `Pending` row (Paste Pending, the Budget Assistant,
+/// or an earlier CSV) or an unmatched `Expected` placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenPendingChargeDto {
+    /// Stable transaction id — the `settles_pending_id` target.
+    pub id: String,
+    /// Date (ISO `YYYY-MM-DD`).
+    pub date: String,
+    /// Signed amount (`Money`; negative = expense).
+    pub amount: Money,
+    /// Merchant / order description.
+    pub description: String,
+    /// `"pending"` or `"expected"`.
+    pub status: String,
+    /// The category already assigned to the open charge, if any — the UI copies it
+    /// onto the closed row's draft when the user picks this charge.
+    pub category_id: Option<String>,
+    /// The note already on the open charge, if any (copied the same way).
+    pub comment: Option<String>,
 }
 
 /// Summary returned after extracting and importing pasted bank/email pending
@@ -172,6 +201,13 @@ pub struct TriageRequestDto {
     pub comment: Option<String>,
     /// The single treatment to apply.
     pub treatment: TreatmentDto,
+    /// CSV / Local mode only: the open pending charge (an id from
+    /// [`list_open_pending_charges`]) this closed row settles. The charge is removed
+    /// (or, for an `Expected` placeholder, linked) in the same unit of work so the
+    /// purchase counts exactly once (`BUDGET-NO-DOUBLE-CHARGE-1`). Rejected with 409
+    /// in Ledger Plaid mode.
+    #[serde(default)]
+    pub settles_pending_id: Option<String>,
 }
 
 /// The result of a successful triage (`SPEC §7`).
@@ -200,6 +236,10 @@ pub struct TriageSuggestionDto {
     pub comment: Option<String>,
     /// Short rationale displayed beside the row to explain the suggestion.
     pub reason: Option<String>,
+    /// The open pending charge this closed row most likely settles (Gemini's
+    /// validated match, else the deterministic matcher's). SUGGESTION ONLY.
+    #[serde(default)]
+    pub matched_pending_id: Option<String>,
 }
 
 /// The response of [`suggest_pending_triage`]: validated suggestions for the
@@ -239,6 +279,16 @@ pub async fn pull() -> Result<PullResultDto, dioxus::prelude::ServerFnError> {
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
+    if !crate::services::data_source::load_modes(user.id())
+        .await?
+        .ledger_plaid
+    {
+        return Err(dioxus::prelude::ServerFnError::ServerError {
+            message: "Ledger is in CSV / Local mode; switch the Ledger data source to Plaid to pull bank transactions.".to_owned(),
+            code: 409,
+            details: None,
+        });
+    }
     let state = TriageState::extract().await?;
 
     let Some(plaid) = state.plaid.clone() else {
@@ -294,11 +344,18 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
     let user = require_authed_user().await?;
     let state = TriageState::extract().await?;
 
-    let rows = state
-        .triage
-        .pending_inbox(user.id())
-        .await
-        .map_err(|e| domain_error(&e))?;
+    // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
+    let (rows, open_charges) = tokio::try_join!(
+        async {
+            state
+                .triage
+                .pending_inbox(user.id())
+                .await
+                .map_err(|e| domain_error(&e))
+        },
+        load_open_pending_for_csv_mode(user.id(), &state),
+    )?;
+    let suggested_matches = suggest_matches_for_inbox(&rows, &open_charges);
 
     let account_labels: std::collections::HashMap<budget_domain::ids::AccountId, String> =
         match &state.accounts {
@@ -330,6 +387,43 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
             // SPEC §4.12: likewise pass the income suggestion through (never auto-applied).
             suggested_income: p.suggested_income,
             is_pending: p.is_pending,
+            suggested_pending_match_id: suggested_matches.get(&p.id).map(ToString::to_string),
+        })
+        .collect())
+}
+
+/// The authenticated user's OPEN pending charges — the candidates a closed inbox
+/// row may settle at triage (`BUDGET-NO-DOUBLE-CHARGE-1`). Empty in Ledger Plaid
+/// mode, where Plaid settles pending charges itself.
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn list_open_pending_charges()
+-> Result<Vec<OpenPendingChargeDto>, dioxus::prelude::ServerFnError> {
+    use budget_domain::enums::TransactionStatus;
+
+    use crate::server_state::TriageState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = TriageState::extract().await?;
+    let open = load_open_pending_for_csv_mode(user.id(), &state).await?;
+    Ok(open
+        .into_iter()
+        .map(|t| OpenPendingChargeDto {
+            id: t.id.to_string(),
+            date: t.date.to_string(),
+            amount: t.amount,
+            description: t.description,
+            status: if t.status == TransactionStatus::Expected {
+                "expected".to_owned()
+            } else {
+                "pending".to_owned()
+            },
+            category_id: t.category_id.map(|c| c.to_string()),
+            comment: t.comment,
         })
         .collect())
 }
@@ -367,6 +461,7 @@ pub async fn import_pasted_pending(
     const MAX_PASTE_CHARS: usize = 8_000;
 
     let user = require_authed_user().await?;
+    crate::services::data_source::require_ledger_csv_mode(user.id(), "Paste Pending").await?;
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
         return Err(bad_request("paste at least one pending transaction"));
@@ -497,6 +592,7 @@ pub async fn import_pasted_pending(
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment: clean_comment,
             is_transfer: false,
@@ -641,11 +737,25 @@ pub async fn triage_transaction(
         ));
     }
 
+    // CSV / Local mode only: the open charge this closed row settles.
+    let settles_pending_id = match request.settles_pending_id.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            crate::services::data_source::require_ledger_csv_mode(
+                user.id(),
+                "Matching a closed charge to a pending charge",
+            )
+            .await?;
+            Some(TransactionId::new(parse_uuid(raw, "settles_pending_id")?))
+        }
+        _ => None,
+    };
+
     let input = TriageInput {
         transaction_id,
         category_id,
         comment: request.comment,
         treatment,
+        settles_pending_id,
     };
 
     // Defense in depth (SPEC §9.1): confirm the transaction belongs to the
@@ -694,10 +804,24 @@ pub async fn triage_transaction(
         }
     }
 
+    // A triage that touches an already-rolled month posts its carryover correction
+    // in the current month, so make sure that month exists (lazy, idempotent —
+    // the same call the Ledger makes on load). Best-effort: when the month-view
+    // state is not mounted (isolated tests), the service reports a clear error
+    // only if a correction is actually needed.
+    let now = chrono::Utc::now();
+    if let Ok(month_view) = crate::server_state::MonthViewState::extract().await {
+        month_view
+            .lifecycle
+            .ensure_current_month(user.id(), now)
+            .await
+            .map_err(|e| domain_error(&e))?;
+    }
+
     let is_budgeted_income = matches!(input.treatment, Treatment::BudgetedIncome);
     let outcome = state
         .triage
-        .triage(input, chrono::Utc::now())
+        .triage(input, now)
         .await
         .map_err(|e| domain_error(&e))?;
 
@@ -758,7 +882,7 @@ pub async fn suggest_pending_triage()
     })?;
 
     // Independent reads run concurrently (ARCH-PARALLEL-INDEPENDENT-1).
-    let (inbox, funds, current_budget) = tokio::try_join!(
+    let (inbox, funds, current_budget, open_charges) = tokio::try_join!(
         async {
             triage
                 .triage
@@ -798,6 +922,7 @@ pub async fn suggest_pending_triage()
                     })
             }
         },
+        load_open_pending_for_csv_mode(user.id(), &triage),
     )?;
 
     let total_pending = u32::try_from(inbox.len()).unwrap_or(u32::MAX);
@@ -829,17 +954,48 @@ pub async fn suggest_pending_triage()
     let learned_examples =
         collect_learned_merchant_examples(user.id(), &categories, &month_view).await;
 
-    let (suggestions, model_used) = run_triage_suggester(
+    // Deterministic matches are the fallback for any closed row Gemini leaves
+    // unmatched (and the only source under AI_MODE=mock).
+    let deterministic_matches = suggest_matches_for_inbox(&inbox, &open_charges);
+    let closed_ids: std::collections::HashSet<String> = inbox
+        .iter()
+        .filter(|p| !p.is_pending)
+        .map(|p| p.id.to_string())
+        .collect();
+    let open_prompt: Vec<budget_infrastructure::TriagePromptOpenPending> = open_charges
+        .iter()
+        .map(|t| budget_infrastructure::TriagePromptOpenPending {
+            id: t.id.to_string(),
+            date: t.date.to_string(),
+            amount: t.amount,
+            // Never send account/card digits off-host.
+            description: budget_app_services::strip_sensitive_account_info(&t.description),
+        })
+        .collect();
+
+    let (batch, model_used) = run_triage_suggester(
         &portfolio.advisor_mode,
         inbox,
         categories,
         funds,
         &learned_examples,
+        open_prompt,
     )
     .await?;
 
+    let matches =
+        merge_pending_matches(&batch.pending_matches, &deterministic_matches, &closed_ids);
     Ok(AutoFillTriageResultDto {
-        suggestions: suggestions.into_iter().map(suggestion_to_dto).collect(),
+        suggestions: batch
+            .suggestions
+            .into_iter()
+            .map(|sug| {
+                let matched = matches.get(&sug.transaction_id).cloned();
+                let mut dto = suggestion_to_dto(sug);
+                dto.matched_pending_id = matched;
+                dto
+            })
+            .collect(),
         model_used,
         total_pending,
     })
@@ -953,7 +1109,7 @@ pub(crate) fn extract_learned_examples(
         .iter()
         .filter(|t| {
             t.status == TransactionStatus::Settled
-                && !t.is_rollover
+                && !t.is_carryover()
                 && !t.description.starts_with("Opening ")
         })
         .collect();
@@ -1018,7 +1174,8 @@ async fn run_triage_suggester(
     categories: Vec<budget_domain::Category>,
     funds: Vec<budget_domain::Fund>,
     learned_examples: &[budget_infrastructure::TriageLearnedExample],
-) -> Result<(Vec<budget_infrastructure::TriageSuggestion>, String), dioxus::prelude::ServerFnError>
+    open_pending: Vec<budget_infrastructure::TriagePromptOpenPending>,
+) -> Result<(budget_infrastructure::TriageSuggestionBatch, String), dioxus::prelude::ServerFnError>
 {
     use std::sync::Arc;
 
@@ -1069,12 +1226,16 @@ async fn run_triage_suggester(
 
     match advisor_mode {
         PortfolioAdvisorMode::Mock => Ok((
-            suggest_triage_heuristic_with_history(
-                &prompt_rows,
-                &prompt_cats,
-                &prompt_funds,
-                learned_examples,
-            ),
+            budget_infrastructure::TriageSuggestionBatch {
+                suggestions: suggest_triage_heuristic_with_history(
+                    &prompt_rows,
+                    &prompt_cats,
+                    &prompt_funds,
+                    learned_examples,
+                ),
+                // The deterministic matcher supplies matches in mock mode.
+                pending_matches: Vec::new(),
+            },
             "mock-heuristic".to_owned(),
         )),
         PortfolioAdvisorMode::Real { vault } => {
@@ -1092,11 +1253,12 @@ async fn run_triage_suggester(
             for model_id in candidates {
                 let suggester = GeminiTriageSuggester::new(Arc::clone(vault), model_id.clone());
                 match suggester
-                    .suggest_with_history(
+                    .suggest_with_pending(
                         &prompt_rows,
                         &prompt_cats,
                         &prompt_funds,
                         learned_examples,
+                        &open_pending,
                     )
                     .await
                 {
@@ -1217,7 +1379,88 @@ fn suggestion_to_dto(s: budget_infrastructure::TriageSuggestion) -> TriageSugges
         treatment,
         comment: s.comment,
         reason: s.reason,
+        matched_pending_id: None,
     }
+}
+
+/// Open pending charges for the CSV / Local-mode matcher; empty in Ledger Plaid
+/// mode (Plaid's `drop_superseded_pending` settles pending charges itself).
+#[cfg(feature = "server")]
+async fn load_open_pending_for_csv_mode(
+    user_id: budget_domain::ids::UserId,
+    state: &crate::server_state::TriageState,
+) -> Result<Vec<budget_domain::Transaction>, dioxus::prelude::ServerFnError> {
+    let modes = crate::services::data_source::load_modes(user_id).await?;
+    if !modes.ledger_csv_workarounds_allowed() {
+        return Ok(Vec::new());
+    }
+    state
+        .triage
+        .open_pending_charges(user_id)
+        .await
+        .map_err(|e| domain_error(&e))
+}
+
+/// Deterministic closed-row -> open-charge suggestions for the inbox (rows that
+/// are themselves pending never settle anything).
+#[cfg(feature = "server")]
+pub(crate) fn suggest_matches_for_inbox(
+    inbox: &[budget_app_services::PendingTransaction],
+    open_charges: &[budget_domain::Transaction],
+) -> std::collections::HashMap<budget_domain::ids::TransactionId, budget_domain::ids::TransactionId>
+{
+    use budget_app_services::triage::pending_match::{MatchCandidate, suggest_pending_matches};
+
+    if open_charges.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let closed: Vec<MatchCandidate> = inbox
+        .iter()
+        .filter(|p| !p.is_pending)
+        .map(MatchCandidate::from)
+        .collect();
+    let open: Vec<MatchCandidate> = open_charges.iter().map(MatchCandidate::from).collect();
+    suggest_pending_matches(&closed, &open)
+}
+
+/// Merge Gemini's validated matches with the deterministic ones: Gemini wins for
+/// the rows it matched, the deterministic matcher fills the rest, only closed rows
+/// are kept, and no open charge is ever claimed twice.
+#[cfg(feature = "server")]
+pub(crate) fn merge_pending_matches(
+    gemini: &[budget_infrastructure::TriagePendingMatch],
+    deterministic: &std::collections::HashMap<
+        budget_domain::ids::TransactionId,
+        budget_domain::ids::TransactionId,
+    >,
+    closed_ids: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut used_open: HashSet<String> = HashSet::new();
+    for m in gemini {
+        if closed_ids.contains(&m.transaction_id)
+            && !out.contains_key(&m.transaction_id)
+            && used_open.insert(m.matched_pending_id.clone())
+        {
+            out.insert(m.transaction_id.clone(), m.matched_pending_id.clone());
+        }
+    }
+    let mut fallback: Vec<(String, String)> = deterministic
+        .iter()
+        .map(|(c, o)| (c.to_string(), o.to_string()))
+        .collect();
+    fallback.sort();
+    for (closed, open) in fallback {
+        if closed_ids.contains(&closed)
+            && !out.contains_key(&closed)
+            && used_open.insert(open.clone())
+        {
+            out.insert(closed, open);
+        }
+    }
+    out
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -1313,6 +1556,41 @@ mod tests {
     }
 
     #[test]
+    fn merge_pending_matches_prefers_gemini_then_fills_from_deterministic_one_to_one() {
+        use std::collections::{HashMap, HashSet};
+
+        use budget_domain::ids::TransactionId;
+        use budget_infrastructure::TriagePendingMatch;
+
+        let (c1, c2, c3) = (
+            TransactionId::generate(),
+            TransactionId::generate(),
+            TransactionId::generate(),
+        );
+        let (p1, p2) = (TransactionId::generate(), TransactionId::generate());
+        let closed: HashSet<String> = [c1, c2].iter().map(ToString::to_string).collect();
+        let gemini = vec![
+            TriagePendingMatch {
+                transaction_id: c1.to_string(),
+                matched_pending_id: p2.to_string(),
+            },
+            // c3 is a pending row itself: never allowed to settle anything.
+            TriagePendingMatch {
+                transaction_id: c3.to_string(),
+                matched_pending_id: p1.to_string(),
+            },
+        ];
+        let mut deterministic = HashMap::new();
+        deterministic.insert(c1, p1); // overridden by Gemini for c1
+        deterministic.insert(c2, p2); // p2 already claimed by Gemini -> dropped
+
+        let merged = merge_pending_matches(&gemini, &deterministic, &closed);
+        assert_eq!(merged.get(&c1.to_string()), Some(&p2.to_string()));
+        assert!(!merged.contains_key(&c2.to_string()));
+        assert!(!merged.contains_key(&c3.to_string()));
+    }
+
+    #[test]
     fn extract_learned_examples_prefers_latest_manual_edit_for_same_merchant() {
         use std::collections::HashMap;
 
@@ -1346,6 +1624,7 @@ mod tests {
             is_transfer: false,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             income_kind: None,
             plaid_transaction_id: None,
             matched_transaction_id: None,

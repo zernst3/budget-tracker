@@ -47,16 +47,17 @@ use budget_domain::ids::{
     BudgetId, CategoryId, FundId, MonthId, RepaymentObligationId, TransactionId, UserId,
 };
 use budget_domain::money::Money;
+use budget_domain::month::Month;
 use budget_domain::repayment_obligation::RepaymentObligation;
 use budget_domain::repositories::{
-    BudgetRepository, FundRepository, TransactionRepository, UserRepository,
+    BudgetRepository, FundRepository, MonthRepository, TransactionRepository, UserRepository,
 };
 use budget_domain::transaction::Transaction;
 use budget_domain::uow::{UnitOfWork, UowFuture, UowProvider};
 use budget_domain::user::User;
 use budget_domain::validated::Email;
 
-use budget_app_services::{AuthService, FundService, TriageService};
+use budget_app_services::{AuthService, CarryoverService, FundService, TriageService};
 use budget_infrastructure::WebauthnService;
 use budget_infrastructure::auth::{Argon2idHasher, Rfc6238TotpService};
 use budget_ui::server_state::{AppState, TriageState};
@@ -313,6 +314,45 @@ impl TransactionRepository for FakeTransactionRepo {
 }
 
 // Unused by triage directly, but `FundService::new` requires one.
+/// No months: this test never reaches the carryover step (it fails on fund
+/// ownership first), so every lookup is empty.
+struct NoMonths;
+
+#[async_trait]
+impl MonthRepository for NoMonths {
+    async fn find_by_id(&self, _id: MonthId) -> Result<Option<Month>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_year_month(
+        &self,
+        _user_id: UserId,
+        _year: i32,
+        _month: i32,
+    ) -> Result<Option<Month>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_latest(&self, _user_id: UserId) -> Result<Option<Month>, RepositoryError> {
+        Ok(None)
+    }
+    async fn list_for_user(&self, _user_id: UserId) -> Result<Vec<Month>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn create_if_absent(
+        &self,
+        month: &Month,
+        _uow: Option<&dyn UnitOfWork>,
+    ) -> Result<Month, RepositoryError> {
+        Ok(month.clone())
+    }
+    async fn save(
+        &self,
+        _month: &Month,
+        _uow: Option<&dyn UnitOfWork>,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
 struct FakeBudgetRepo;
 
 #[async_trait]
@@ -455,6 +495,7 @@ fn settled_uncategorized(user_id: UserId, amount: Money) -> Transaction {
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -538,10 +579,16 @@ async fn triage_transaction_rejects_a_fund_id_not_owned_by_the_caller() {
         budgets_repo as Arc<dyn BudgetRepository>,
         Arc::new(FakeUowProvider) as Arc<dyn UowProvider>,
     ));
+    let carryover = Arc::new(CarryoverService::new(
+        Arc::new(NoMonths) as Arc<dyn MonthRepository>,
+        Arc::clone(&transactions_repo) as Arc<dyn TransactionRepository>,
+        Arc::new(FakeBudgetRepo) as Arc<dyn BudgetRepository>,
+    ));
     let triage_service = Arc::new(TriageService::new(
         Arc::clone(&transactions_repo) as Arc<dyn TransactionRepository>,
         Arc::clone(&fund_service),
         Arc::new(FakeUowProvider) as Arc<dyn UowProvider>,
+        carryover,
     ));
     let triage_state = TriageState::new(triage_service, None);
 
@@ -564,6 +611,7 @@ async fn triage_transaction_rejects_a_fund_id_not_owned_by_the_caller() {
         treatment: TreatmentDto::PayFromSavings {
             fund_id: fund_a_id.to_string(),
         },
+        settles_pending_id: None,
     };
 
     let result = run_triage_with(app, triage_state, session, request).await;

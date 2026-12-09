@@ -233,6 +233,13 @@ pub async fn upload_portfolio_csv_batch(
     let state = PortfolioState::extract().await?;
     let now = Utc::now();
     let today = now.date_naive();
+    // Accounts Plaid owns while Portfolio Plaid mode is ON are never overwritten.
+    let plaid_owned = crate::services::portfolio_payroll::effective_api_managed_labels(
+        state.settings_db.as_deref(),
+        user.id(),
+    )
+    .await
+    .map_err(internal_error)?;
 
     let mut files_processed = 0usize;
     let mut accounts_updated: Vec<String> = Vec::new();
@@ -352,6 +359,12 @@ pub async fn upload_portfolio_csv_batch(
             }
 
             if row_err || domain_positions.is_empty() {
+                continue;
+            }
+            if plaid_owned.contains(&final_label) {
+                errors.push(
+                    crate::services::portfolio_payroll::plaid_owned_account_message(&final_label),
+                );
                 continue;
             }
 
@@ -702,6 +715,20 @@ pub async fn apply_trade_confirmation(
     };
 
     let state = PortfolioState::extract().await?;
+    if crate::services::portfolio_payroll::effective_api_managed_labels(
+        state.settings_db.as_deref(),
+        user.id(),
+    )
+    .await
+    .map_err(internal_error)?
+    .contains(&clean_label)
+    {
+        return Err(ServerFnError::ServerError {
+            message: crate::services::portfolio_payroll::plaid_owned_account_message(&clean_label),
+            code: 409,
+            details: None,
+        });
+    }
     let (all_positions, all_balances) = tokio::try_join!(
         state.position_source.positions_for_user(user.id()),
         state.balance_source.balances_for_user(user.id()),

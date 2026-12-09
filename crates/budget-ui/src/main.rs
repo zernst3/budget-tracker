@@ -45,13 +45,20 @@ async fn main() -> anyhow::Result<()> {
     //   `dx serve`'s proxy connects fine in dev.
     // - Otherwise (running the binary bare locally) fall back to
     //   `fullstack_address_or_localhost()`.
-    let address: std::net::SocketAddr = match std::env::var("PORT")
+    // - `LOCAL_LOGIN=1` (passwordless one-click sign-in) ALWAYS binds 127.0.0.1,
+    //   so no other device on the network can reach a login-free server.
+    let local_login =
+        budget_ui::server_state::local_login_from_env().map_err(|e| anyhow::anyhow!(e))?;
+    let mut address: std::net::SocketAddr = match std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
     {
         Some(port) => std::net::SocketAddr::from(([0, 0, 0, 0], port)),
         None => dioxus_cli_config::fullstack_address_or_localhost(),
     };
+    if local_login {
+        address.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
 
     let listener = tokio::net::TcpListener::bind(address)
         .await

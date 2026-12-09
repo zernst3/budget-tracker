@@ -112,6 +112,11 @@ pub struct Model {
     /// A). The money was already expensed at contribution time; the draw is excluded
     /// from the month expense-remaining sum.
     pub is_fund_draw: bool,
+    /// True for a system carryover correction (migration m0016,
+    /// `BUDGET-ROLLOVER-INTEGRITY-1`): posted in the current month when a change
+    /// lands in a month whose net was already carried forward, so a charge counts
+    /// exactly once. Never user-editable.
+    pub is_carryover_correction: bool,
     /// The real transaction that settled this `expected` placeholder
     /// (`SPEC §4.10` / `§12`, `BUDGET-SETTLE-ON-MATCH-1`). Set ONLY on an
     /// `expected` placeholder row; NULL on every other row. Self-referential FK

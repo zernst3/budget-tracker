@@ -472,7 +472,7 @@ fn build_days_core(
     for t in txns {
         let is_income = t.is_income();
         let counts =
-            counts_in_month_expense_remaining(t, &[], buffer_financed_txn_ids) && !t.is_rollover;
+            counts_in_month_expense_remaining(t, &[], buffer_financed_txn_ids) && !t.is_carryover();
         let row_counts_in_budget = t.counts_in_budget() && !t.is_matched_placeholder();
 
         let status = match t.status {
@@ -491,7 +491,7 @@ fn build_days_core(
             description: t.description.clone(),
             comment: t.comment.clone(),
             status: status.to_owned(),
-            is_rollover: t.is_rollover,
+            is_rollover: t.is_carryover(),
             is_income,
             counts_in_budget: row_counts_in_budget,
             is_transfer: t.is_transfer,
@@ -984,6 +984,7 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,

@@ -107,6 +107,40 @@ pub struct TriageLearnedExample {
     pub treatment: String,
 }
 
+/// One OPEN charge already in the ledger (a `Pending` row or an unmatched
+/// `Expected` placeholder) that a closed pending-inbox row may settle
+/// (`BUDGET-NO-DOUBLE-CHARGE-1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriagePromptOpenPending {
+    /// Stable transaction id (UUID string).
+    pub id: String,
+    /// ISO `YYYY-MM-DD` date.
+    pub date: String,
+    /// Exact signed amount (`Money`; negative = expense).
+    pub amount: Money,
+    /// Scrubbed merchant / order description.
+    pub description: String,
+}
+
+/// One validated closed-row -> open-charge match proposed by Gemini. SUGGESTION
+/// ONLY: the UI pre-selects it and the user confirms on Triage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriagePendingMatch {
+    /// The closed (settled) inbox row.
+    pub transaction_id: String,
+    /// The open charge (from the supplied open list) it most likely settles.
+    pub matched_pending_id: String,
+}
+
+/// Suggestions plus validated pending-charge matches for one auto-fill run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TriageSuggestionBatch {
+    /// Validated per-row category / treatment suggestions.
+    pub suggestions: Vec<TriageSuggestion>,
+    /// Validated, one-to-one closed -> open pending-charge matches.
+    pub pending_matches: Vec<TriagePendingMatch>,
+}
+
 /// Normalize a scrubbed merchant/bank description into a stable matching key
 /// so recurring charges with varying confirmation numbers or store numbers
 /// (e.g. `"Zelle payment to Singing Teacher Conf# btd7i9"` vs
@@ -220,8 +254,29 @@ impl GeminiTriageSuggester {
         funds: &[TriagePromptFund],
         learned_examples: &[TriageLearnedExample],
     ) -> Result<Vec<TriageSuggestion>, AdvisorError> {
+        Ok(self
+            .suggest_with_pending(rows, categories, funds, learned_examples, &[])
+            .await?
+            .suggestions)
+    }
+
+    /// Like [`Self::suggest_with_history`], and additionally ask Gemini which of
+    /// the user's OPEN charges (`open_pending`) each closed row settles. Every
+    /// returned match is validated against the supplied ids and made one-to-one.
+    ///
+    /// # Errors
+    /// Returns [`AdvisorError`] on vault, network, HTTP, rate-limit, or JSON
+    /// decode failure. Never includes the API key in any error string.
+    pub async fn suggest_with_pending(
+        &self,
+        rows: &[TriagePromptRow],
+        categories: &[TriagePromptCategory],
+        funds: &[TriagePromptFund],
+        learned_examples: &[TriageLearnedExample],
+        open_pending: &[TriagePromptOpenPending],
+    ) -> Result<TriageSuggestionBatch, AdvisorError> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(TriageSuggestionBatch::default());
         }
 
         let api_key = self
@@ -230,24 +285,41 @@ impl GeminiTriageSuggester {
             .await
             .map_err(|e| AdvisorError::SecretVault(e.to_string()))?;
 
-        let mut all_suggestions = Vec::with_capacity(rows.len());
+        let mut out = TriageSuggestionBatch {
+            suggestions: Vec::with_capacity(rows.len()),
+            pending_matches: Vec::new(),
+        };
         for batch in rows.chunks(MAX_ROWS_PER_BATCH) {
             let prompt =
-                render_triage_prompt_with_history(batch, categories, funds, learned_examples);
-            let raw_suggestions = self.call_gemini_batch(&api_key, &prompt).await?;
-            let normalized =
-                validate_and_normalize_suggestions(raw_suggestions, batch, categories, funds);
-            all_suggestions.extend(normalized);
+                render_triage_prompt_full(batch, categories, funds, learned_examples, open_pending);
+            let envelope = self.call_gemini_batch(&api_key, &prompt).await?;
+            out.suggestions.extend(validate_and_normalize_suggestions(
+                envelope.suggestions,
+                batch,
+                categories,
+                funds,
+            ));
+            out.pending_matches
+                .extend(
+                    envelope
+                        .pending_matches
+                        .into_iter()
+                        .map(|m| TriagePendingMatch {
+                            transaction_id: m.transaction_id,
+                            matched_pending_id: m.matched_pending_id,
+                        }),
+                );
         }
-
-        Ok(all_suggestions)
+        // Validate across ALL batches so one open charge is never claimed twice.
+        out.pending_matches = validate_pending_matches(out.pending_matches, rows, open_pending);
+        Ok(out)
     }
 
     async fn call_gemini_batch(
         &self,
         api_key: &str,
         prompt: &str,
-    ) -> Result<Vec<WireTriageSuggestion>, AdvisorError> {
+    ) -> Result<WireTriageEnvelope, AdvisorError> {
         let body = json!({
             "contents": [{
                 "parts": [{ "text": prompt }]
@@ -272,8 +344,43 @@ impl GeminiTriageSuggester {
             &body,
         )
         .await?;
-        parse_triage_gemini_response(&raw_body)
+        parse_triage_gemini_envelope(&raw_body)
     }
+}
+
+/// Keep only matches whose closed row is one of `rows`, whose open charge is one
+/// of `open_pending`, that are not self-matches, and that are one-to-one (first
+/// claim wins). Gemini can hallucinate ids; nothing unvalidated reaches the UI.
+#[must_use]
+pub fn validate_pending_matches(
+    raw: Vec<TriagePendingMatch>,
+    rows: &[TriagePromptRow],
+    open_pending: &[TriagePromptOpenPending],
+) -> Vec<TriagePendingMatch> {
+    let row_ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let open_ids: HashSet<&str> = open_pending.iter().map(|p| p.id.as_str()).collect();
+    let mut used_rows: HashSet<String> = HashSet::new();
+    let mut used_open: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for m in raw {
+        let row = m.transaction_id.trim().to_owned();
+        let open = m.matched_pending_id.trim().to_owned();
+        if row == open
+            || !row_ids.contains(row.as_str())
+            || !open_ids.contains(open.as_str())
+            || used_rows.contains(&row)
+            || used_open.contains(&open)
+        {
+            continue;
+        }
+        used_rows.insert(row.clone());
+        used_open.insert(open.clone());
+        out.push(TriagePendingMatch {
+            transaction_id: row,
+            matched_pending_id: open,
+        });
+    }
+    out
 }
 
 /// Wire shape returned inside Gemini's structured JSON output.
@@ -281,6 +388,17 @@ impl GeminiTriageSuggester {
 pub(crate) struct WireTriageEnvelope {
     #[serde(default)]
     pub(crate) suggestions: Vec<WireTriageSuggestion>,
+    /// Optional closed -> open pending-charge matches (absent when no open
+    /// charges were supplied).
+    #[serde(default)]
+    pub(crate) pending_matches: Vec<WirePendingMatch>,
+}
+
+/// One wire pending-charge match emitted by Gemini.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct WirePendingMatch {
+    pub(crate) transaction_id: String,
+    pub(crate) matched_pending_id: String,
 }
 
 /// One wire suggestion entry emitted by Gemini.
@@ -346,6 +464,24 @@ fn triage_response_schema() -> serde_json::Value {
                     },
                     "required": ["transaction_id", "treatment"]
                 }
+            },
+            "pending_matches": {
+                "type": "array",
+                "description": "For CLOSED pending transactions that settle one of the OPEN PENDING CHARGES, the pair of ids. Omit rows with no confident match.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "transaction_id": {
+                            "type": "string",
+                            "description": "transaction_id from PENDING TRANSACTIONS."
+                        },
+                        "matched_pending_id": {
+                            "type": "string",
+                            "description": "Exact id from OPEN PENDING CHARGES."
+                        }
+                    },
+                    "required": ["transaction_id", "matched_pending_id"]
+                }
             }
         },
         "required": ["suggestions"]
@@ -371,6 +507,20 @@ pub fn render_triage_prompt_with_history(
     categories: &[TriagePromptCategory],
     funds: &[TriagePromptFund],
     learned_examples: &[TriageLearnedExample],
+) -> String {
+    render_triage_prompt_full(rows, categories, funds, learned_examples, &[])
+}
+
+/// Render the full grounding prompt: categories, learned history, funds, the
+/// pending batch, and (when non-empty) the user's OPEN pending charges so Gemini
+/// can say which open charge each closed row settles (`BUDGET-NO-DOUBLE-CHARGE-1`).
+#[must_use]
+pub fn render_triage_prompt_full(
+    rows: &[TriagePromptRow],
+    categories: &[TriagePromptCategory],
+    funds: &[TriagePromptFund],
+    learned_examples: &[TriageLearnedExample],
+    open_pending: &[TriagePromptOpenPending],
 ) -> String {
     let mut out = String::new();
     out.push_str(
@@ -458,6 +608,27 @@ pub fn render_triage_prompt_with_history(
         ));
     }
 
+    if !open_pending.is_empty() {
+        out.push_str(
+            "\n=== OPEN PENDING CHARGES (ALREADY IN THE LEDGER) ===\n\
+             These purchases were recorded before they posted. A CLOSED row above that is \
+             the posted version of one of them goes in `pending_matches` as \
+             {transaction_id, matched_pending_id}, so it is counted exactly once. Match on \
+             the same merchant/order, a close amount (tips and fuel holds can change it), \
+             and a date up to ~2 weeks earlier. Only use ids listed here; each open charge \
+             matches at most one row; omit rows with no confident match.\n",
+        );
+        for p in open_pending {
+            out.push_str(&format!(
+                "- id={} date={} amount={} description=\"{}\"\n",
+                p.id,
+                p.date,
+                p.amount.as_decimal(),
+                sanitize_prompt_field(&p.description)
+            ));
+        }
+    }
+
     out
 }
 
@@ -476,9 +647,21 @@ fn sanitize_prompt_field(raw: &str) -> String {
 ///
 /// # Errors
 /// Returns [`AdvisorError::Parse`] if the envelope or inner JSON is malformed.
+#[cfg(test)]
 pub(crate) fn parse_triage_gemini_response(
     raw_body: &str,
 ) -> Result<Vec<WireTriageSuggestion>, AdvisorError> {
+    Ok(parse_triage_gemini_envelope(raw_body)?.suggestions)
+}
+
+/// Parse a raw Gemini `generateContent` JSON body into the full wire envelope
+/// (suggestions + optional pending matches), skipping `thought: true` parts.
+///
+/// # Errors
+/// Returns [`AdvisorError::Parse`] if the envelope or inner JSON is malformed.
+pub(crate) fn parse_triage_gemini_envelope(
+    raw_body: &str,
+) -> Result<WireTriageEnvelope, AdvisorError> {
     let envelope: GeminiResponse = serde_json::from_str(raw_body)
         .map_err(|e| AdvisorError::Parse(format!("gemini triage envelope decode failed: {e}")))?;
 
@@ -501,9 +684,8 @@ pub(crate) fn parse_triage_gemini_response(
         ));
     }
 
-    let payload: WireTriageEnvelope = serde_json::from_str(&text)
-        .map_err(|e| AdvisorError::Parse(format!("gemini triage JSON decode failed: {e}")))?;
-    Ok(payload.suggestions)
+    serde_json::from_str(&text)
+        .map_err(|e| AdvisorError::Parse(format!("gemini triage JSON decode failed: {e}")))
 }
 
 /// Deterministic offline heuristic suggester used under `AI_MODE=mock` (and
@@ -1396,6 +1578,97 @@ mod tests {
         assert_eq!(parsed[0].transaction_id, "tx-1");
         assert_eq!(parsed[0].category_id.as_deref(), Some("cat-groceries"));
         assert_eq!(parsed[0].treatment, "pay_directly");
+    }
+
+    #[test]
+    fn parse_envelope_reads_optional_pending_matches() {
+        let raw = r#"{
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "{\"suggestions\":[],\"pending_matches\":[{\"transaction_id\":\"tx-1\",\"matched_pending_id\":\"p-1\"}]}" }
+                    ]
+                }
+            }]
+        }"#;
+        let env = parse_triage_gemini_envelope(raw).expect("parses");
+        assert_eq!(env.pending_matches.len(), 1);
+        assert_eq!(env.pending_matches[0].matched_pending_id, "p-1");
+
+        // Older-shape responses without the field still parse (serde default).
+        let legacy = r#"{"candidates":[{"content":{"parts":[{"text":"{\"suggestions\":[]}"}]}}]}"#;
+        assert!(
+            parse_triage_gemini_envelope(legacy)
+                .expect("parses")
+                .pending_matches
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_matches_drop_hallucinated_ids_self_matches_and_double_claims() {
+        let row = |id: &str| TriagePromptRow {
+            id: id.to_owned(),
+            date: "2026-12-05".to_owned(),
+            amount: money("-10.00"),
+            description: "x".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        };
+        let open = |id: &str| TriagePromptOpenPending {
+            id: id.to_owned(),
+            date: "2026-12-03".to_owned(),
+            amount: money("-10.00"),
+            description: "x".to_owned(),
+        };
+        let m = |t: &str, p: &str| TriagePendingMatch {
+            transaction_id: t.to_owned(),
+            matched_pending_id: p.to_owned(),
+        };
+        let rows = vec![row("tx-1"), row("tx-2"), row("tx-3")];
+        let opens = vec![open("p-1"), open("p-2"), open("tx-3")];
+        let out = validate_pending_matches(
+            vec![
+                m("tx-1", "p-1"),
+                m("tx-2", "p-1"),      // p-1 already claimed
+                m("tx-2", "invented"), // not in the open list
+                m("tx-3", "tx-3"),     // self-match
+                m("ghost", "p-2"),     // not a batch row
+                m("tx-2", "p-2"),      // valid
+            ],
+            &rows,
+            &opens,
+        );
+        assert_eq!(out, vec![m("tx-1", "p-1"), m("tx-2", "p-2")]);
+    }
+
+    #[test]
+    fn full_prompt_lists_open_pending_charges_only_when_present() {
+        let rows = vec![TriagePromptRow {
+            id: "tx-1".to_owned(),
+            date: "2026-12-05".to_owned(),
+            amount: money("-23.99"),
+            description: "AMZN Mktp".to_owned(),
+            suggested_transfer: false,
+            suggested_income: false,
+        }];
+        let without = render_triage_prompt_full(&rows, &[], &[], &[], &[]);
+        assert!(!without.contains("OPEN PENDING CHARGES"));
+        let with = render_triage_prompt_full(
+            &rows,
+            &[],
+            &[],
+            &[],
+            &[TriagePromptOpenPending {
+                id: "p-9".to_owned(),
+                date: "2026-12-02".to_owned(),
+                amount: money("-23.99"),
+                description: "Amazon \"order\"".to_owned(),
+            }],
+        );
+        assert!(with.contains("OPEN PENDING CHARGES"));
+        assert!(with.contains("id=p-9"));
+        assert!(with.contains("Amazon 'order'"), "quotes are sanitized");
     }
 
     #[test]

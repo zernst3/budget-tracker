@@ -43,6 +43,7 @@ pub use lunch_money::{
     parse_lunch_money_transactions_json,
 };
 pub use repositories::budgets::PostgresBudgetRepository;
+pub use repositories::data_source_modes::PostgresDataSourceModeRepository;
 pub use repositories::dividend_events::PostgresDividendEventCache;
 pub use repositories::drip_applications::PostgresDripApplicationRepository;
 pub use repositories::external_sync_connections::PostgresExternalSyncConnectionRepository;
@@ -96,10 +97,11 @@ pub use advisor::{
     AssistantAction, AssistantContext, AssistantProposal, AssistantTxnRef, GEMINI_API_KEY_SECRET,
     GeminiAdvisor, GeminiBudgetAssistant, GeminiTradeIntake, GeminiTriageSuggester, MOCK_MODEL_ID,
     MockInvestmentAdvisor, MockMode, ParsedTradeAction, PendingPlaceholderItem, SuggestedTreatment,
-    TradeConfirmationProposal, TradeEventKind, TriageLearnedExample, TriagePromptCategory,
-    TriagePromptFund, TriagePromptRow, TriageSuggestion, generate_gemini_json,
-    normalize_merchant_key, parse_trade_confirmation_heuristic, propose_budget_action_heuristic,
-    suggest_triage_heuristic, suggest_triage_heuristic_with_history,
+    TradeConfirmationProposal, TradeEventKind, TriageLearnedExample, TriagePendingMatch,
+    TriagePromptCategory, TriagePromptFund, TriagePromptOpenPending, TriagePromptRow,
+    TriageSuggestion, TriageSuggestionBatch, generate_gemini_json, normalize_merchant_key,
+    parse_trade_confirmation_heuristic, propose_budget_action_heuristic, suggest_triage_heuristic,
+    suggest_triage_heuristic_with_history, validate_pending_matches,
 };
 
 // Plaid integration (build step 8, SPEC §6): the reqwest HTTP client + the

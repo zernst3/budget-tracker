@@ -66,13 +66,37 @@ Repeat with `"initial_products": ["investments"]` to get a second Sandbox `acces
 
 ### 1.3 Store Sandbox Tokens Locally & Test End-to-End
 1. Store the Sandbox tokens in your local `.env` (for `EnvSecretVault` in local dev) OR in a dev Azure Key Vault:
-   - `PLAID_ACCESS_SANDBOX_BANK=access-sandbox-...`
-   - `PLAID_ACCESS_SANDBOX_BROKERAGE=access-sandbox-...`
+   - `SANDBOX_ACCESS_BANK=access-sandbox-...`
+   - `SANDBOX_ACCESS_BROKERAGE=access-sandbox-...`
+   - `PLAID_TOKEN_REFS=sandbox-bank:transactions:sandbox-access-bank,sandbox-brokerage:investments:sandbox-access-brokerage`
+   - Leave `PLAID_MODE` unset (`mock` swaps in the fake API and vault). The local env vault maps a secret name to `UPPER_SNAKE_CASE` and refuses names starting with `plaid-`, so Production `plaid-access-*` names only ever resolve from Key Vault.
 2. Run the sync inside `budget-tracker` and verify:
    - Banking transactions land in `/pending` with correct sign convention (negative = expense, positive = inflow) and are 100% deduplicated on re-sync.
    - Checking/savings balances update `cash_balances` (`Personal Cash` + `Net Worth`).
-   - Investment holdings (`is_cash_equivalent == false`) upsert into `positions` with exact ticker, shares, cost basis, and `api_managed = true`.
+   - Investment holdings (`is_cash_equivalent == false`) replace that account's positions (the same per-account upsert a holdings CSV uses) with exact ticker, shares, and cost basis, and the account becomes Plaid-managed (holdings CSVs for it are then refused).
    - Brokerage sweep cash (`is_cash_equivalent == true`) upserts into `cash_balances` (`Investment Accounts`).
+
+---
+
+## How Tokens Map to Your Accounts (Read Before Phase 2)
+
+A Production **Item** is one institution **login**, not one account. It is spent the moment Link completes, and one `access_token` then covers every account you selected at that login.
+
+- **Select every account at the login** in Link's account-select screen (checking, savings, cards, brokerage, IRA). An account you leave out can be added later through **update mode** with account selection on the same Item. That keeps the same `access_token` and spends **0** Items (Phase 3). Re-linking instead would spend another Item.
+- **One login with both bank and brokerage accounts** (for example a Schwab login holding checking and a brokerage account): link it **once**, requesting both products (`["transactions", "investments"]`), and list the same secret twice in `PLAID_TOKEN_REFS`:
+  `schwab:transactions:plaid-access-schwab,schwab:investments:plaid-access-schwab`
+- **Two different logins at one company** (for example a Fidelity brokerage login and a separate Fidelity NetBenefits 401(k) login) are two Items. Check this before linking: if NetBenefits uses its own username, budget a slot for it.
+- **The slug picks the name the app matches on.** `bofa`, `schwab`, `fidelity`, `morgan-stanley` and `synchrony` map to `Bank of America`, `Charles Schwab`, `Fidelity`, `Morgan Stanley` and `Synchrony`, the names your CSV-era accounts already use (for example `Charles Schwab ••••166`).
+
+### How the first sync lands on your existing accounts
+
+The CSVs already created your accounts, cash balances and holdings. On the first Plaid sync each Plaid account is matched to one of them instead of being added twice (`docs/PLAID_SYNC_DESIGN.md` §2.9):
+
+1. An account already linked to that Plaid account is reused.
+2. Otherwise, an unlinked account at the same institution whose **last digits agree**: Plaid gives the last 4 (`0166`), CSV labels carry 3–5 (`166`, `85966`). An exact match wins. A shorter match is used only when exactly one account on each side fits (if two of your accounts at that login end in `…166`, neither is reused); otherwise a new account is created rather than merging by guess.
+3. Otherwise, a new account is created.
+
+The match is saved, so later syncs reuse it directly. **After each first sync, check `/portfolio` and `/pending` for a duplicate account** (a label ending in Plaid's account name instead of your usual digits). A duplicate means the mask did not match. Tell Claude the two labels so the matching can be fixed; it costs no Item.
 
 ---
 
@@ -88,6 +112,7 @@ Repeat with `"initial_products": ["investments"]` to get a second Sandbox `acces
 Request **only** the product each institution actually needs:
 - **Brokerages** (Morgan Stanley, Charles Schwab, Fidelity): `products: ["investments"]`
 - **Banks & Credit Cards** (Bank of America, Synchrony): `products: ["transactions"]` *(also includes Balances)*
+- **A login that holds both** (bank and brokerage under one username): both products on the one Item (see "How Tokens Map to Your Accounts" above). Never link the same login twice to get the second product.
 
 ### 2.2 Linking Order (Test Morgan Stanley First!)
 Use Plaid's official Quickstart locally (with `PLAID_ENV=production`) to link **one institution at a time** in this exact order:

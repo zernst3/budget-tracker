@@ -573,6 +573,75 @@ body {
   margin-bottom: 1.25rem;
 }
 
+/* ----- Data-source switch (CSV / Local vs Plaid, m0015) ----- */
+.data-source-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.9rem;
+}
+
+.data-source-toggle__label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #475569;
+}
+
+.data-source-toggle__options {
+  display: inline-flex;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.data-source-toggle__opt {
+  cursor: pointer;
+  padding: 0.3rem 0.85rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+  background: #ffffff;
+  color: #334155;
+  border: none;
+}
+
+.data-source-toggle__opt + .data-source-toggle__opt {
+  border-left: 1px solid #cbd5e1;
+}
+
+.data-source-toggle__opt--active {
+  background: #1f2937;
+  color: #ffffff;
+}
+
+.data-source-toggle__opt:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.data-source-toggle__hint {
+  font-size: 0.8rem;
+  color: #64748b;
+}
+
+/* ----- Pending-charge picker on closed /pending rows ----- */
+.pending-match {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.5rem;
+  flex-basis: 100%;
+  padding-top: 0.35rem;
+  border-top: 1px dashed #e2e8f0;
+}
+
+.pending-match__hint {
+  font-size: 0.78rem;
+  color: #b45309;
+}
+
 .pull-btn {
   cursor: pointer;
   padding: 0.4rem 1.1rem;

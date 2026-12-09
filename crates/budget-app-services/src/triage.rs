@@ -39,6 +39,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
+use crate::carryover::{CarryoverService, RowChange};
+
 use budget_domain::error::DomainError;
 use budget_domain::ids::{CategoryId, FundId, TransactionId, UserId};
 use budget_domain::repositories::TransactionRepository;
@@ -46,6 +48,8 @@ use budget_domain::transaction::Transaction;
 use budget_domain::uow::{UnitOfWork, UowProvider, UowProviderExt};
 
 use crate::fund::FundService;
+
+pub mod pending_match;
 
 /// One pending-inbox row (`SPEC §7`): a settled, not-yet-categorized bank charge
 /// awaiting triage. Carries exactly the fields the triage UI needs to present the
@@ -220,6 +224,53 @@ pub struct TriageInput {
     pub comment: Option<String>,
     /// The single treatment to apply.
     pub treatment: Treatment,
+    /// The open charge this closed row settles, if any (`BUDGET-NO-DOUBLE-CHARGE-1`,
+    /// CSV / Local mode): a `Pending` row (deleted in the same unit of work, exactly
+    /// as Plaid's `drop_superseded_pending` does on settlement) or an unmatched
+    /// `Expected` placeholder (linked via `matched_transaction_id`,
+    /// `BUDGET-SETTLE-ON-MATCH-1`). Only a `Settled` row may settle another charge.
+    pub settles_pending_id: Option<TransactionId>,
+}
+
+/// What triaging a closed row does to the open charge it settles. Resolved and
+/// validated BEFORE the unit of work so the closure only persists.
+#[derive(Debug, Clone)]
+enum PendingSettlement {
+    /// Delete the superseded `Pending` row (kept whole for the carryover check).
+    DeletePending(Box<Transaction>),
+    /// Save the `Expected` placeholder, now linked to the closed row.
+    LinkExpected {
+        /// The placeholder as stored (unmatched).
+        before: Box<Transaction>,
+        /// The placeholder linked to the closed row.
+        after: Box<Transaction>,
+    },
+}
+
+impl PendingSettlement {
+    /// Persist this settlement inside the caller's unit of work.
+    async fn apply(
+        &self,
+        transactions: &dyn TransactionRepository,
+        uow: &dyn UnitOfWork,
+    ) -> Result<(), budget_domain::RepositoryError> {
+        match self {
+            Self::DeletePending(pending) => transactions.delete(pending.id, Some(uow)).await,
+            Self::LinkExpected { after, .. } => transactions.save(after, Some(uow)).await,
+        }
+    }
+
+    /// This settlement as a row change, for the carryover correction.
+    fn row_change(&self) -> RowChange<'_> {
+        match self {
+            Self::DeletePending(pending) => RowChange::Deleted(pending),
+            Self::LinkExpected { before, after } => RowChange::Rewritten {
+                before,
+                after,
+                after_buffer_financed: false,
+            },
+        }
+    }
 }
 
 /// The outcome of a successful triage (`SPEC §7`).
@@ -242,6 +293,7 @@ pub struct TriageService {
     transactions: Arc<dyn TransactionRepository>,
     funds: Arc<FundService>,
     uow: Arc<dyn UowProvider>,
+    carryover: Arc<CarryoverService>,
 }
 
 impl TriageService {
@@ -251,12 +303,42 @@ impl TriageService {
         transactions: Arc<dyn TransactionRepository>,
         funds: Arc<FundService>,
         uow: Arc<dyn UowProvider>,
+        carryover: Arc<CarryoverService>,
     ) -> Self {
         Self {
             transactions,
             funds,
             uow,
+            carryover,
         }
+    }
+
+    /// The carryover correction this triage needs (`BUDGET-ROLLOVER-INTEGRITY-1`,
+    /// `BUDGET-NO-DOUBLE-CHARGE-1`): when the triaged row or the charge it settles
+    /// lives in a month whose leftover was already carried forward, the difference
+    /// is posted once in the current month. `None` when every month is running.
+    async fn carryover_correction(
+        &self,
+        before: &Transaction,
+        after: &Transaction,
+        after_buffer_financed: bool,
+        settlement: Option<&PendingSettlement>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Transaction>, DomainError> {
+        let mut changes = vec![RowChange::Rewritten {
+            before,
+            after,
+            after_buffer_financed,
+        }];
+        if let Some(settlement) = settlement {
+            changes.push(settlement.row_change());
+        }
+        let reason = format!(
+            "Carries forward \"{}\" ({}): it changed a month whose leftover had already \
+             rolled into later months, so the charge is counted exactly once.",
+            after.description, after.date
+        );
+        self.carryover.correction_for(&changes, &reason, now).await
     }
 
     /// The triage inbox for `user_id` (`SPEC §7`): every settled, not-yet-
@@ -290,6 +372,109 @@ impl TriageService {
         user_id: UserId,
     ) -> Result<Vec<budget_domain::Fund>, DomainError> {
         Ok(self.funds.fund_repo().list_for_user(user_id).await?)
+    }
+
+    /// Every open charge a closed row could settle for `user_id`: `Pending` rows and
+    /// unmatched `Expected` placeholders (see
+    /// [`TransactionRepository::list_open_pending_charges`]), oldest first.
+    ///
+    /// # Errors
+    /// [`DomainError`] on any persistence failure.
+    pub async fn open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, DomainError> {
+        Ok(self.transactions.list_open_pending_charges(user_id).await?)
+    }
+
+    /// Validate that `closed` may settle `pending_id` and build the settlement.
+    ///
+    /// Guards (`BUDGET-NO-DOUBLE-CHARGE-1`):
+    ///   - only a `Settled` row settles another charge, and never itself;
+    ///   - the target must exist and belong to the same user;
+    ///   - a `Pending` target must not be a rollover / fund draw / spread purchase
+    ///     (deleting it would orphan the fund movement or its obligation);
+    ///   - an `Expected` target must be unmatched, and the closed row must not already
+    ///     be claimed by another placeholder.
+    async fn resolve_pending_settlement(
+        &self,
+        closed: &Transaction,
+        pending_id: TransactionId,
+        now: DateTime<Utc>,
+    ) -> Result<PendingSettlement, DomainError> {
+        use budget_domain::enums::TransactionStatus;
+
+        if closed.status != TransactionStatus::Settled {
+            return Err(DomainError::IllegalState(
+                "only a closed (settled) transaction can settle a pending charge".to_owned(),
+            ));
+        }
+        if pending_id == closed.id {
+            return Err(DomainError::Invariant(
+                "a transaction cannot settle itself".to_owned(),
+            ));
+        }
+        let target = self
+            .transactions
+            .find_by_id(pending_id)
+            .await?
+            .filter(|t| t.user_id == closed.user_id)
+            .ok_or_else(|| {
+                DomainError::Invariant(format!("pending charge {pending_id} not found"))
+            })?;
+
+        match target.status {
+            TransactionStatus::Pending => {
+                if target.is_carryover() || target.is_fund_draw {
+                    return Err(DomainError::IllegalState(
+                        "that pending charge was paid from a fund; delete it from the ledger \
+                         instead of settling it here"
+                            .to_owned(),
+                    ));
+                }
+                if self
+                    .funds
+                    .fund_repo()
+                    .find_obligation_for_transaction(target.id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(DomainError::IllegalState(
+                        "that pending charge is being spread over months; delete it from the \
+                         ledger instead of settling it here"
+                            .to_owned(),
+                    ));
+                }
+                Ok(PendingSettlement::DeletePending(Box::new(target)))
+            }
+            TransactionStatus::Expected => {
+                if target.matched_transaction_id.is_some() {
+                    return Err(DomainError::IllegalState(
+                        "that expected placeholder is already matched to another charge".to_owned(),
+                    ));
+                }
+                if self
+                    .transactions
+                    .find_expected_matched_to(closed.id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(DomainError::IllegalState(
+                        "this transaction already settles another expected placeholder".to_owned(),
+                    ));
+                }
+                let mut placeholder = target.clone();
+                placeholder.matched_transaction_id = Some(closed.id);
+                placeholder.updated_at = now;
+                Ok(PendingSettlement::LinkExpected {
+                    before: Box::new(target),
+                    after: Box::new(placeholder),
+                })
+            }
+            TransactionStatus::Settled => Err(DomainError::IllegalState(
+                "only a pending charge or an expected placeholder can be settled".to_owned(),
+            )),
+        }
     }
 
     /// Atomically triage one pending transaction (`SPEC §7` / `§4.11`): apply exactly
@@ -369,16 +554,35 @@ impl TriageService {
             ));
         }
 
+        // The row as stored, for the carryover correction (BUDGET-ROLLOVER-INTEGRITY-1).
+        let before = txn.clone();
+
+        // BUDGET-NO-DOUBLE-CHARGE-1: validate the optional open charge this closed row
+        // settles BEFORE any write; it is persisted in the same unit of work below.
+        let settlement = match input.settles_pending_id {
+            Some(pending_id) => Some(
+                self.resolve_pending_settlement(&txn, pending_id, now)
+                    .await?,
+            ),
+            None => None,
+        };
+
         // Non-expense paths (Transfer, CountAsIncome, BudgetedIncome) assign no
         // category and touch no fund/obligation — dispatch before category resolution.
         match input.treatment {
-            Treatment::Transfer => return self.triage_transfer(txn, input.comment, now).await,
+            Treatment::Transfer => {
+                return self
+                    .triage_transfer(&before, txn, input.comment, settlement, now)
+                    .await;
+            }
             Treatment::CountAsIncome => {
                 return self
                     .triage_income(
+                        &before,
                         txn,
                         input.comment,
                         budget_domain::enums::IncomeKind::New,
+                        settlement,
                         now,
                     )
                     .await;
@@ -386,9 +590,11 @@ impl TriageService {
             Treatment::BudgetedIncome => {
                 return self
                     .triage_income(
+                        &before,
                         txn,
                         input.comment,
                         budget_domain::enums::IncomeKind::Budgeted,
+                        settlement,
                         now,
                     )
                     .await;
@@ -468,6 +674,15 @@ impl TriageService {
         };
 
         let obligation_id = plan.obligation.as_ref().map(|o| o.id);
+        let correction = self
+            .carryover_correction(
+                &before,
+                &txn,
+                plan.obligation.is_some(),
+                settlement.as_ref(),
+                now,
+            )
+            .await?;
 
         let transactions = Arc::clone(&self.transactions);
         let funds_repo = self.funds.fund_repo();
@@ -483,6 +698,12 @@ impl TriageService {
                     }
                     if let Some(obligation) = plan.obligation {
                         funds_repo.save_obligation(&obligation, Some(uow)).await?;
+                    }
+                    if let Some(settlement) = &settlement {
+                        settlement.apply(transactions.as_ref(), uow).await?;
+                    }
+                    if let Some(correction) = &correction {
+                        transactions.save(correction, Some(uow)).await?;
                     }
                     Ok::<(), budget_domain::RepositoryError>(())
                 })
@@ -511,8 +732,10 @@ impl TriageService {
     /// [`counts_in_month_expense_remaining`]: budget_domain::predicates::counts_in_month_expense_remaining
     async fn triage_transfer(
         &self,
+        before: &Transaction,
         mut txn: Transaction,
         comment: Option<String>,
+        settlement: Option<PendingSettlement>,
         now: DateTime<Utc>,
     ) -> Result<TriageOutcome, DomainError> {
         // The ONLY mutations: set the transfer flag and the optional comment.
@@ -523,14 +746,23 @@ impl TriageService {
         txn.comment = comment;
         txn.updated_at = now;
         let txn_id = txn.id;
+        let correction = self
+            .carryover_correction(before, &txn, false, settlement.as_ref(), now)
+            .await?;
 
         let transactions = Arc::clone(&self.transactions);
-        // ONE unit of work: a single transaction save (SERVICE-TX-1). No fund or
-        // obligation write — a transfer is not financing.
+        // ONE unit of work: the transaction save plus any pending settlement
+        // (SERVICE-TX-1). No fund or obligation write — a transfer is not financing.
         self.uow
             .run(move |uow: &dyn UnitOfWork| {
                 Box::pin(async move {
                     transactions.save(&txn, Some(uow)).await?;
+                    if let Some(settlement) = &settlement {
+                        settlement.apply(transactions.as_ref(), uow).await?;
+                    }
+                    if let Some(correction) = &correction {
+                        transactions.save(correction, Some(uow)).await?;
+                    }
                     Ok::<(), budget_domain::RepositoryError>(())
                 })
             })
@@ -566,9 +798,11 @@ impl TriageService {
     /// persistence failure.
     async fn triage_income(
         &self,
+        before: &Transaction,
         mut txn: Transaction,
         comment: Option<String>,
         income_kind: budget_domain::enums::IncomeKind,
+        settlement: Option<PendingSettlement>,
         now: DateTime<Utc>,
     ) -> Result<TriageOutcome, DomainError> {
         // Income is money coming IN. Reject a non-positive amount so an outflow can
@@ -587,14 +821,23 @@ impl TriageService {
         txn.comment = comment;
         txn.updated_at = now;
         let txn_id = txn.id;
+        let correction = self
+            .carryover_correction(before, &txn, false, settlement.as_ref(), now)
+            .await?;
 
         let transactions = Arc::clone(&self.transactions);
-        // ONE unit of work: a single transaction save (SERVICE-TX-1). No fund or
-        // obligation write — income is not financing.
+        // ONE unit of work: the transaction save plus any pending settlement
+        // (SERVICE-TX-1). No fund or obligation write — income is not financing.
         self.uow
             .run(move |uow: &dyn UnitOfWork| {
                 Box::pin(async move {
                     transactions.save(&txn, Some(uow)).await?;
+                    if let Some(settlement) = &settlement {
+                        settlement.apply(transactions.as_ref(), uow).await?;
+                    }
+                    if let Some(correction) = &correction {
+                        transactions.save(correction, Some(uow)).await?;
+                    }
                     Ok::<(), budget_domain::RepositoryError>(())
                 })
             })

@@ -54,8 +54,9 @@ use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
-    MonthLedgerDto, delete_ledger_transaction, ensure_month, get_envelope_summary,
-    get_month_ledger, logout, set_transaction_transfer, update_transaction_inline,
+    MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
+    get_envelope_summary, get_month_ledger, logout, set_transaction_transfer,
+    update_transaction_inline,
 };
 use crate::views::BudgetAssistantPanel;
 
@@ -412,6 +413,11 @@ pub fn LedgerView() -> Element {
         let (y, m, _) = (nav_year(), nav_month(), refresh());
         async move { get_month_ledger(y, m).await }
     });
+    // Ledger data source (m0015): manual deletes are a CSV / Local-mode workaround,
+    // hidden while Ledger Plaid mode is ON (PROC-HIDE-DEAD-END-1). Until the modes
+    // load, assume CSV mode (the server still enforces the rule).
+    let modes = use_resource(move || async move { get_data_source_modes().await });
+    let allow_delete = !matches!(&*modes.read(), Some(Ok(m)) if m.ledger_plaid);
 
     let page_nav = use_navigator();
     let on_signout = move |()| {
@@ -488,9 +494,10 @@ pub fn LedgerView() -> Element {
                             let table_key = ledger_table_key(dto);
                             rsx! {
                                 LedgerTable {
-                                    key: "{table_key}",
+                                    key: "{table_key}-{allow_delete}",
                                     dto: dto.clone(),
                                     summary: summary.read().clone(),
+                                    allow_delete,
                                     on_mutated: move |()| refresh.set(refresh().wrapping_add(1)),
                                 }
                             }
@@ -787,6 +794,8 @@ fn LedgerTable(
     /// Fired after a category edit, transfer toggle, or delete so the parent
     /// refreshes both the Envelope Summary and Ledger tables.
     on_mutated: EventHandler<()>,
+    /// `false` in Ledger Plaid mode: the "Delete transaction" row action is hidden.
+    allow_delete: bool,
 ) -> Element {
     // Category-name options for the inline Select editor (cheat-sheet §3) AND the
     // name -> id resolution the commit handler needs (the Select editor commits a
@@ -805,7 +814,9 @@ fn LedgerTable(
         _ => (vec![], HashMap::new()),
     };
     category_options.push(LEDGER_ACTION_MARK_TRANSFER.to_owned());
-    category_options.push(LEDGER_ACTION_DELETE.to_owned());
+    if allow_delete {
+        category_options.push(LEDGER_ACTION_DELETE.to_owned());
+    }
 
     // Stable parent rows + the category options, captured into the table init.
     let day_rows = build_day_rows(&dto);

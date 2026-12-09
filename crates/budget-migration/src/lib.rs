@@ -54,6 +54,9 @@ mod m0011_paycheck_monthly_override;
 mod m0012_account_institution_mask;
 mod m0013_account_mask_5_and_401k_contributions;
 mod m0014_position_fallback_price;
+mod m0015_user_data_source_modes;
+mod m0016_transaction_carryover_correction;
+mod m0017_plaid_ledger_cutover;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -79,6 +82,9 @@ impl MigratorTrait for Migrator {
             Box::new(m0012_account_institution_mask::Migration),
             Box::new(m0013_account_mask_5_and_401k_contributions::Migration),
             Box::new(m0014_position_fallback_price::Migration),
+            Box::new(m0015_user_data_source_modes::Migration),
+            Box::new(m0016_transaction_carryover_correction::Migration),
+            Box::new(m0017_plaid_ledger_cutover::Migration),
         ]
     }
 }

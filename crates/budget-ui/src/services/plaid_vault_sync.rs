@@ -39,9 +39,13 @@ pub struct PlaidVaultSyncResultDto {
     pub items_processed: usize,
     /// Number of new bank/card transactions imported into `/pending`.
     pub transactions_imported: usize,
-    /// Number of duplicate transactions skipped.
-    pub transactions_skipped_dup: usize,
-    /// Number of transactions skipped before `tracking_start_date`.
+    /// Number of existing transactions Plaid updated in place (amount or date
+    /// corrections, and pending charges taken over by their settled charge).
+    pub transactions_updated: usize,
+    /// Number of transactions Plaid removed (e.g. cancelled pending charges).
+    pub transactions_removed: usize,
+    /// Number of transactions skipped as dated before the cutover
+    /// (`tracking_start_date`, or the day the Ledger switched to Plaid).
     pub transactions_skipped_cutover: usize,
     /// Number of checking/savings/brokerage cash balances updated.
     pub cash_balances_updated: usize,
@@ -73,6 +77,19 @@ pub struct PlaidTokenRef {
     pub product: PlaidTokenProduct,
     /// Secret name in Azure Key Vault (or env var name in Sandbox).
     pub secret_name: String,
+}
+
+/// Split configured token refs into those whose surface is in Plaid mode (synced)
+/// and those whose surface is in CSV mode (skipped, reported as a warning).
+#[must_use]
+pub fn partition_token_refs_by_modes(
+    refs: Vec<PlaidTokenRef>,
+    modes: budget_domain::DataSourceModes,
+) -> (Vec<PlaidTokenRef>, Vec<PlaidTokenRef>) {
+    refs.into_iter().partition(|r| match r.product {
+        PlaidTokenProduct::Transactions => modes.ledger_plaid,
+        PlaidTokenProduct::Investments => modes.portfolio_plaid,
+    })
 }
 
 /// Parse `PLAID_TOKEN_REFS` entries of the form
@@ -289,19 +306,16 @@ pub async fn plaid_vault_sync_status() -> Result<PlaidVaultStatusDto, ServerFnEr
 #[allow(clippy::unused_async)]
 #[server]
 pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, ServerFnError> {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
     use budget_domain::auth::SecretVault;
-    use budget_domain::enums::{AccountType, TransactionSource, TransactionStatus};
-    use budget_domain::ids::{MonthId, TransactionId};
+    use budget_domain::enums::AccountType;
     use budget_domain::money::Money;
-    use budget_domain::plaid_api::PlaidApi;
     use budget_domain::portfolio::{CashBalance, Ticker, UploadedPosition};
-    use budget_domain::transaction::Transaction;
     use budget_infrastructure::auth::{AzureKeyVault, EnvSecretVault};
     use budget_infrastructure::plaid::{HttpPlaidApi, PlaidCredentials, PlaidEnvironment};
-    use chrono::{Datelike, Utc};
+    use chrono::Utc;
     use dioxus::fullstack::FullstackContext;
     use dioxus::fullstack::axum::Extension;
     use rust_decimal::Decimal;
@@ -311,6 +325,17 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
+    // Plaid writes only to the surfaces the user switched to Plaid mode (m0015).
+    let modes = crate::services::data_source::load_modes(user.id()).await?;
+    if !modes.ledger_plaid && !modes.portfolio_plaid {
+        return Err(ServerFnError::ServerError {
+            message: "Plaid mode is off for both the Ledger and the Portfolio. Switch a data \
+                      source to Plaid (on /pending or /portfolio) before syncing."
+                .to_owned(),
+            code: 409,
+            details: None,
+        });
+    }
     let client_id = std::env::var("PLAID_CLIENT_ID")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -335,8 +360,9 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
             code: 503,
             details: None,
         })?;
-    let token_refs = parse_plaid_token_refs(&refs_raw);
-    if token_refs.is_empty() {
+    let (token_refs, skipped_refs) =
+        partition_token_refs_by_modes(parse_plaid_token_refs(&refs_raw), modes);
+    if token_refs.is_empty() && skipped_refs.is_empty() {
         return Err(ServerFnError::ServerError {
             message: "PLAID_TOKEN_REFS contained no valid slug:product:secret_name entries."
                 .to_owned(),
@@ -396,6 +422,17 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
         .flatten()
         .map(|u| u.tracking_start_date);
 
+    // Every account label already in use (holdings + cash), so a Plaid account
+    // updates its CSV-era account instead of duplicating it when the masks agree
+    // (`match_existing_label`, e.g. "166" vs Plaid's "0166").
+    let existing_position_labels: Vec<String> = portfolio
+        .position_source
+        .positions_for_user(user.id())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.account_label)
+        .collect();
     let existing_balances: HashMap<String, bool> = portfolio
         .balance_source
         .balances_for_user(user.id())
@@ -408,7 +445,8 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
     let mut result = PlaidVaultSyncResultDto {
         items_processed: 0,
         transactions_imported: 0,
-        transactions_skipped_dup: 0,
+        transactions_updated: 0,
+        transactions_removed: 0,
         transactions_skipped_cutover: 0,
         cash_balances_updated: 0,
         investment_accounts_synced: 0,
@@ -417,7 +455,44 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
         warnings: Vec::new(),
     };
 
+    for skipped in &skipped_refs {
+        result.warnings.push(format!(
+            "{}: skipped ({} is in CSV mode)",
+            display_institution_name(&skipped.institution_slug),
+            match skipped.product {
+                PlaidTokenProduct::Transactions => "Ledger",
+                PlaidTokenProduct::Investments => "Portfolio",
+            }
+        ));
+    }
+
     let now = Utc::now();
+    // Today in the home timezone (D2): the reconcile window is a calendar date.
+    let today = now
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+
+    // Transactions are skipped before the later of day 1 (BUDGET-CUTOVER-1) and
+    // the day the Ledger switched to Plaid, so CSV-imported rows are never
+    // imported twice (docs/PLAID_SYNC_DESIGN.md §2.7).
+    let transaction_cutover = tracking_start
+        .into_iter()
+        .chain(crate::services::data_source::load_ledger_plaid_since(user.id()).await?)
+        .max()
+        .unwrap_or(chrono::NaiveDate::MIN);
+    // A carryover correction is posted in the current month, so open it first
+    // (the same lazy init the Ledger runs).
+    if modes.ledger_plaid {
+        month_view
+            .lifecycle
+            .ensure_current_month(user.id(), now)
+            .await
+            .map_err(|e| ServerFnError::ServerError {
+                message: format!("could not open the current month: {e}"),
+                code: 500,
+                details: None,
+            })?;
+    }
 
     for tref in &token_refs {
         let inst_name = display_institution_name(&tref.institution_slug);
@@ -443,17 +518,45 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
 
         match tref.product {
             PlaidTokenProduct::Transactions => {
-                let mut plaid_acct_to_domain_id: HashMap<String, budget_domain::ids::AccountId> =
-                    HashMap::new();
+                // The local bookkeeping row for this token (its cursor's home;
+                // nothing is created at Plaid, docs/PLAID_SYNC_DESIGN.md §2.2).
+                let Some(plaid_service) = triage.as_ref().and_then(|t| t.plaid.clone()) else {
+                    result.warnings.push(format!(
+                        "{inst_name}: transaction sync is not wired on this server"
+                    ));
+                    continue;
+                };
+                let item = match plaid_service
+                    .register_vault_token(user.id(), &inst_name, &tref.secret_name)
+                    .await
+                {
+                    Ok(item) => item,
+                    Err(e) => {
+                        result
+                            .warnings
+                            .push(format!("{inst_name}: could not register the token ({e})"));
+                        continue;
+                    }
+                };
 
                 // 1) Depository cash balances -> cash_balances (Personal Cash)
                 //    + resolve/create Account rows so `/pending` shows bank/card labels.
                 match api.get_accounts_balance(&access_token).await {
                     Ok(bal_resp) => {
+                        // Every mask at this login, so a short CSV mask ("000")
+                        // is only reused when one Plaid account here can claim it.
+                        let item_masks: Vec<&str> = bal_resp
+                            .accounts
+                            .iter()
+                            .filter_map(|a| a.mask.as_deref())
+                            .collect();
                         for acct in &bal_resp.accounts {
+                            // Link the account row to Plaid's ids so the engine
+                            // labels every synced transaction with its account.
                             if let Some(acct_repo) =
                                 triage.as_ref().and_then(|t| t.accounts.as_deref())
-                                && let Some(domain_aid) = resolve_or_create_plaid_account(
+                            {
+                                let _ = resolve_or_create_plaid_account(
                                     acct_repo,
                                     user.id(),
                                     &inst_name,
@@ -462,10 +565,13 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                                         &acct.account_type,
                                         acct.subtype.as_deref(),
                                     ),
+                                    PlaidAccountLink {
+                                        plaid_account_id: &acct.account_id,
+                                        plaid_item_id: item.id,
+                                        item_masks: &item_masks,
+                                    },
                                 )
-                                .await
-                            {
-                                plaid_acct_to_domain_id.insert(acct.account_id.clone(), domain_aid);
+                                .await;
                             }
 
                             let ty = acct.account_type.to_ascii_lowercase();
@@ -473,11 +579,22 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                                 && let Some(curr) = acct.balances.current
                                 && curr >= Decimal::ZERO
                             {
-                                let label = format_plaid_account_label(
+                                // Reuse the CSV-era label when the masks agree
+                                // ("••••166" vs Plaid's "0166") so the account is
+                                // updated rather than duplicated.
+                                let label = match_existing_label(
+                                    existing_balances.keys().map(String::as_str),
                                     &inst_name,
-                                    &acct.name,
                                     acct.mask.as_deref(),
-                                );
+                                    &item_masks,
+                                )
+                                .unwrap_or_else(|| {
+                                    format_plaid_account_label(
+                                        &inst_name,
+                                        &acct.name,
+                                        acct.mask.as_deref(),
+                                    )
+                                });
                                 let reserved =
                                     existing_balances.get(&label).copied().unwrap_or(false);
                                 let cb = CashBalance {
@@ -515,149 +632,35 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                     }
                 }
 
-                // 2) Transactions sync -> /pending (idempotent dedup)
-                let mut cursor: Option<String> = None;
-                let mut month_cache: HashMap<(i32, i32), MonthId> = HashMap::new();
-                let mut existing_plaid_ids: HashSet<String> = HashSet::new();
-                let mut existing_sigs: HashSet<(chrono::NaiveDate, Money, String)> = HashSet::new();
-                let mut loaded_months: HashSet<MonthId> = HashSet::new();
-
-                for _ in 0..20 {
-                    match api
-                        .transactions_sync(&access_token, cursor.as_deref())
-                        .await
-                    {
-                        Ok(page) => {
-                            for ptxn in &page.added {
-                                if let Some(cutover) = tracking_start
-                                    && ptxn.date < cutover
-                                {
-                                    result.transactions_skipped_cutover += 1;
-                                    continue;
-                                }
-                                // Single sign-flip boundary (`BUDGET-PLAID-SIGN-1`).
-                                let signed_amount =
-                                    Money::from_decimal(-ptxn.amount).round_to_cents();
-                                if signed_amount.is_zero() {
-                                    continue;
-                                }
-                                let desc = ptxn.name.trim().to_owned();
-                                if desc.is_empty() {
-                                    continue;
-                                }
-
-                                let ym = (
-                                    ptxn.date.year(),
-                                    i32::try_from(ptxn.date.month()).unwrap_or(1),
-                                );
-                                let month_id = if let Some(mid) = month_cache.get(&ym) {
-                                    *mid
-                                } else if let Ok(Some(existing_m)) = month_view
-                                    .months
-                                    .find_by_year_month(user.id(), ym.0, ym.1)
-                                    .await
-                                {
-                                    month_cache.insert(ym, existing_m.id);
-                                    existing_m.id
-                                } else {
-                                    let Ok(curr) = month_view
-                                        .lifecycle
-                                        .ensure_current_month(user.id(), now)
-                                        .await
-                                    else {
-                                        continue;
-                                    };
-                                    month_cache.insert(ym, curr.id);
-                                    curr.id
-                                };
-
-                                if loaded_months.insert(month_id)
-                                    && let Ok(existing) =
-                                        month_view.transactions.list_for_month(month_id).await
-                                {
-                                    for ex in existing {
-                                        if let Some(pid) = ex.plaid_transaction_id {
-                                            existing_plaid_ids.insert(pid);
-                                        }
-                                        existing_sigs.insert((
-                                            ex.date,
-                                            ex.amount,
-                                            ex.description.trim().to_ascii_lowercase(),
-                                        ));
-                                    }
-                                }
-
-                                let sig = (ptxn.date, signed_amount, desc.to_ascii_lowercase());
-                                if existing_plaid_ids.contains(&ptxn.transaction_id)
-                                    || existing_sigs.contains(&sig)
-                                {
-                                    result.transactions_skipped_dup += 1;
-                                    continue;
-                                }
-
-                                let status = if ptxn.pending {
-                                    TransactionStatus::Pending
-                                } else {
-                                    TransactionStatus::Settled
-                                };
-                                let domain_txn = Transaction {
-                                    id: TransactionId::generate(),
-                                    user_id: user.id(),
-                                    month_id,
-                                    category_id: None,
-                                    account_id: plaid_acct_to_domain_id
-                                        .get(&ptxn.account_id)
-                                        .copied(),
-                                    date: ptxn.date,
-                                    amount: signed_amount,
-                                    description: desc,
-                                    source: TransactionSource::Plaid,
-                                    plaid_transaction_id: Some(ptxn.transaction_id.clone()),
-                                    status,
-                                    income_kind: None,
-                                    is_rollover: false,
-                                    is_fund_draw: false,
-                                    matched_transaction_id: None,
-                                    comment: None,
-                                    is_transfer: false,
-                                    plaid_category: ptxn.plaid_category.clone(),
-                                    created_at: now,
-                                    updated_at: now,
-                                };
-                                if month_view
-                                    .transactions
-                                    .save(&domain_txn, None)
-                                    .await
-                                    .is_ok()
-                                {
-                                    existing_plaid_ids.insert(ptxn.transaction_id.clone());
-                                    existing_sigs.insert(sig);
-                                    result.transactions_imported += 1;
-                                }
-                            }
-                            cursor = Some(page.next_cursor);
-                            if !page.has_more {
-                                break;
-                            }
-                        }
-                        Err(e) if HttpPlaidApi::is_item_login_required(&e) => {
-                            record_plaid_connection_status(
-                                portfolio.settings_db.as_deref(),
-                                user.id(),
-                                &inst_name,
-                                "login_required",
-                                Some("ITEM_LOGIN_REQUIRED — run Update Mode per docs/PLAID_TOKEN_RUNBOOK.md"),
-                            )
-                            .await;
-                            result.login_required_institutions.push(inst_name.clone());
-                            break;
-                        }
-                        Err(e) => {
-                            result
-                                .warnings
-                                .push(format!("{inst_name}: transactions sync failed ({e})"));
-                            break;
-                        }
+                // 2) Transactions -> /pending through the cursor-sync engine
+                //    (docs/PLAID_SYNC_DESIGN.md §2.3): added / modified / removed,
+                //    pending charges taken over by their settled charge, carryover
+                //    corrections for rolled months, one unit of work per page.
+                match plaid_service
+                    .sync_vault_item(&item, transaction_cutover, today)
+                    .await
+                {
+                    Ok(summary) => {
+                        result.transactions_imported += summary.added;
+                        result.transactions_updated += summary.modified;
+                        result.transactions_removed += summary.removed;
+                        result.transactions_skipped_cutover += summary.skipped_pre_genesis;
+                    }
+                    Err(e) if HttpPlaidApi::is_item_login_required(&e) => {
+                        record_plaid_connection_status(
+                            portfolio.settings_db.as_deref(),
+                            user.id(),
+                            &inst_name,
+                            "login_required",
+                            Some("ITEM_LOGIN_REQUIRED — run Update Mode per docs/PLAID_TOKEN_RUNBOOK.md"),
+                        )
+                        .await;
+                        result.login_required_institutions.push(inst_name.clone());
+                    }
+                    Err(e) => {
+                        result
+                            .warnings
+                            .push(format!("{inst_name}: transactions sync failed ({e})"));
                     }
                 }
                 if !result.login_required_institutions.contains(&inst_name) {
@@ -679,6 +682,11 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             .iter()
                             .map(|a| (a.account_id.as_str(), a))
                             .collect();
+                        let item_masks: Vec<&str> = resp
+                            .accounts
+                            .iter()
+                            .filter_map(|a| a.mask.as_deref())
+                            .collect();
                         let sec_map: HashMap<&str, _> = resp
                             .securities
                             .iter()
@@ -699,11 +707,22 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             let Some(acct) = acct_map.get(h.account_id.as_str()) else {
                                 continue;
                             };
-                            let label = format_plaid_account_label(
+                            let label = match_existing_label(
+                                existing_position_labels
+                                    .iter()
+                                    .chain(existing_balances.keys())
+                                    .map(String::as_str),
                                 &inst_name,
-                                &acct.name,
                                 acct.mask.as_deref(),
-                            );
+                                &item_masks,
+                            )
+                            .unwrap_or_else(|| {
+                                format_plaid_account_label(
+                                    &inst_name,
+                                    &acct.name,
+                                    acct.mask.as_deref(),
+                                )
+                            });
                             let sec = sec_map.get(h.security_id.as_str());
                             let ticker_opt = sec.and_then(|s| s.ticker_symbol.as_deref());
                             let sec_name = sec.and_then(|s| s.name.as_deref());
@@ -885,6 +904,21 @@ fn map_plaid_account_type(
     }
 }
 
+/// Plaid's ids for one account, stored on the local account row so the sync
+/// engine can label each transaction with its account.
+#[cfg(feature = "server")]
+struct PlaidAccountLink<'a> {
+    plaid_account_id: &'a str,
+    plaid_item_id: budget_domain::ids::PlaidItemId,
+    /// Every account mask at the same login (this Item), including this one.
+    item_masks: &'a [&'a str],
+}
+
+/// Find the local account row for a Plaid account, or create it, and store
+/// Plaid's ids on it. An existing row matches on institution plus mask, where
+/// the masks agree when one ends with the other ([`masks_match`]): CSV-era rows
+/// often carry 3 or 5 digits ("166", "85966") where Plaid reports the last 4
+/// ("0166", "5966"). An already-linked row matches on its Plaid account id first.
 #[cfg(feature = "server")]
 async fn resolve_or_create_plaid_account(
     accounts: &dyn budget_domain::repositories::PlaidItemRepository,
@@ -892,24 +926,53 @@ async fn resolve_or_create_plaid_account(
     institution: &str,
     mask: Option<&str>,
     account_type: budget_domain::enums::AccountType,
+    link: PlaidAccountLink<'_>,
 ) -> Option<budget_domain::ids::AccountId> {
     use budget_domain::account::Account;
     use budget_domain::ids::AccountId;
 
     let clean_mask = mask.map(str::trim).filter(|m| !m.is_empty());
     let existing = accounts.list_accounts(user_id).await.ok()?;
-    if let Some(found) = existing.iter().find(|a| {
-        let inst_match = a
-            .institution_name
-            .as_deref()
-            .is_some_and(|x| x.eq_ignore_ascii_case(institution));
-        let mask_match = match (a.account_mask.as_deref(), clean_mask) {
-            (Some(x), Some(y)) => x == y,
-            (None, None) => true,
-            _ => false,
-        };
-        inst_match && mask_match
-    }) {
+    let already_linked = existing
+        .iter()
+        .find(|a| a.plaid_account_id.as_deref() == Some(link.plaid_account_id));
+    let by_mask = || {
+        let candidates: Vec<&Account> = existing
+            .iter()
+            .filter(|a| {
+                a.plaid_account_id.is_none()
+                    && a.institution_name
+                        .as_deref()
+                        .is_some_and(|x| x.eq_ignore_ascii_case(institution))
+                    && match (a.account_mask.as_deref(), clean_mask) {
+                        (Some(x), Some(y)) => mask_claims(x, y, link.item_masks),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+            .collect();
+        // An exact mask wins; otherwise only an unambiguous match is reused (a
+        // new row is safer than attaching Plaid's ids to the wrong account).
+        let exact: Vec<&Account> = candidates
+            .iter()
+            .copied()
+            .filter(|a| a.account_mask.as_deref().map(str::trim) == clean_mask)
+            .collect();
+        match (exact.as_slice(), candidates.as_slice()) {
+            ([one], _) | ([], [one]) => Some(*one),
+            _ => None,
+        }
+    };
+
+    if let Some(found) = already_linked.or_else(by_mask) {
+        if found.plaid_account_id.as_deref() != Some(link.plaid_account_id)
+            || found.plaid_item_id != Some(link.plaid_item_id)
+        {
+            let mut linked = found.clone();
+            linked.plaid_account_id = Some(link.plaid_account_id.to_owned());
+            linked.plaid_item_id = Some(link.plaid_item_id);
+            accounts.save_account(&linked, None).await.ok()?;
+        }
         return Some(found.id);
     }
 
@@ -919,13 +982,81 @@ async fn resolve_or_create_plaid_account(
         user_id,
         name,
         account_type,
-        plaid_account_id: None,
-        plaid_item_id: None,
+        plaid_account_id: Some(link.plaid_account_id.to_owned()),
+        plaid_item_id: Some(link.plaid_item_id),
         institution_name: Some(institution.to_owned()),
         account_mask: clean_mask.map(str::to_owned),
     };
     accounts.save_account(&created, None).await.ok()?;
     Some(created.id)
+}
+
+/// Whether two account masks name the same account: equal, or one ends with the
+/// other and the shorter has at least 3 digits. Brokerage CSVs show 3 to 5
+/// digits ("166", "85966") while Plaid reports the last 4 ("0166", "5966").
+#[must_use]
+pub fn masks_match(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short == long || (short.len() >= 3 && long.ends_with(short))
+}
+
+/// Whether the Plaid account with `plaid_mask` may take over the existing
+/// account whose (CSV) mask is `existing_mask`. An equal mask always may. A
+/// suffix match ([`masks_match`]) may only when no other account at the same
+/// login (`item_masks`, the masks of every account in this Plaid Item) also
+/// matches it: CSV "000" fits Plaid "0000", "2000" and "3000" alike, and
+/// whichever Plaid listed first must not claim it by luck.
+#[must_use]
+pub fn mask_claims(existing_mask: &str, plaid_mask: &str, item_masks: &[&str]) -> bool {
+    let (existing, plaid) = (existing_mask.trim(), plaid_mask.trim());
+    if existing == plaid {
+        return !existing.is_empty();
+    }
+    masks_match(existing, plaid)
+        && item_masks
+            .iter()
+            .filter(|m| masks_match(existing, m))
+            .count()
+            <= 1
+}
+
+/// The existing account label (from CSV uploads, `"{institution} ••••{mask}"`)
+/// that a Plaid account with `mask` at `institution` should update, when exactly
+/// one label matches ([`mask_claims`]). `None` means "use Plaid's own label".
+/// `item_masks` holds the masks of every account at the same login.
+#[must_use]
+pub fn match_existing_label<'a>(
+    labels: impl Iterator<Item = &'a str>,
+    institution: &str,
+    mask: Option<&str>,
+    item_masks: &[&str],
+) -> Option<String> {
+    let mask = mask.map(str::trim).filter(|m| !m.is_empty())?;
+    let prefix = format!("{institution} ••••");
+    let mut candidates: Vec<(&str, &str)> = labels
+        .filter_map(|label| {
+            let rest = label.strip_prefix(prefix.as_str())?;
+            let label_mask = rest.split([' ', '—']).next().unwrap_or("");
+            mask_claims(label_mask, mask, item_masks).then_some((label, label_mask))
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    // An exact mask wins over a suffix match; otherwise only a single
+    // candidate is trusted.
+    let exact: Vec<&str> = candidates
+        .iter()
+        .filter(|(_, label_mask)| *label_mask == mask)
+        .map(|(label, _)| *label)
+        .collect();
+    match (exact.as_slice(), candidates.as_slice()) {
+        ([one], _) | ([], [(one, _)]) => Some((*one).to_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "server")]
@@ -967,6 +1098,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_refs_are_partitioned_by_ledger_and_portfolio_modes() {
+        let refs = parse_plaid_token_refs(
+            "bofa:transactions:plaid-access-bofa,morgan-stanley:investments:plaid-access-ms",
+        );
+        let ledger_only = budget_domain::DataSourceModes {
+            ledger_plaid: true,
+            portfolio_plaid: false,
+        };
+        let (synced, skipped) = partition_token_refs_by_modes(refs.clone(), ledger_only);
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].product, PlaidTokenProduct::Transactions);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].product, PlaidTokenProduct::Investments);
+
+        let (synced, skipped) =
+            partition_token_refs_by_modes(refs, budget_domain::DataSourceModes::default());
+        assert!(synced.is_empty());
+        assert_eq!(skipped.len(), 2);
+    }
+
+    #[test]
     fn parse_plaid_token_refs_handles_mixed_valid_and_invalid_entries() {
         let parsed = parse_plaid_token_refs(
             "morgan-stanley:investments:plaid-access-morgan-stanley, bofa:transactions:plaid-access-bofa, bad_entry, schwab:unknown:secret",
@@ -1001,6 +1153,130 @@ mod tests {
             Some("AAPL"),
             Some(false)
         ));
+    }
+
+    #[test]
+    fn plaid_masks_match_csv_masks_of_three_to_five_digits() {
+        assert!(masks_match("166", "0166"), "Schwab CSV shows 3 digits");
+        assert!(masks_match("85966", "5966"), "Fidelity CSV shows 5 digits");
+        assert!(masks_match("3329", "3329"));
+        assert!(!masks_match("166", "0167"));
+        assert!(!masks_match("66", "0166"), "2 digits is too weak to match");
+        assert!(!masks_match("", "0166"));
+    }
+
+    #[test]
+    fn a_plaid_account_reuses_its_csv_label_only_when_unambiguous() {
+        let labels = [
+            "Charles Schwab ••••166",
+            "Charles Schwab ••••771",
+            "Fidelity ••••85966 — S&P GLOBAL, INC 401K",
+            "Morgan Stanley ••••3329",
+        ];
+        assert_eq!(
+            match_existing_label(
+                labels.iter().copied(),
+                "Charles Schwab",
+                Some("0166"),
+                &["0166"]
+            )
+            .as_deref(),
+            Some("Charles Schwab ••••166")
+        );
+        assert_eq!(
+            match_existing_label(labels.iter().copied(), "Fidelity", Some("5966"), &["5966"])
+                .as_deref(),
+            Some("Fidelity ••••85966 — S&P GLOBAL, INC 401K")
+        );
+        assert_eq!(
+            match_existing_label(
+                labels.iter().copied(),
+                "Morgan Stanley",
+                Some("3329"),
+                &["3329"]
+            )
+            .as_deref(),
+            Some("Morgan Stanley ••••3329")
+        );
+        // Another institution's account never matches.
+        assert_eq!(
+            match_existing_label(
+                labels.iter().copied(),
+                "Bank of America",
+                Some("0166"),
+                &["0166"]
+            ),
+            None
+        );
+        // An exact mask wins over a suffix match.
+        let twins = ["Charles Schwab ••••166", "Charles Schwab ••••2166"];
+        assert_eq!(
+            match_existing_label(
+                twins.iter().copied(),
+                "Charles Schwab",
+                Some("2166"),
+                &["2166"]
+            )
+            .as_deref(),
+            Some("Charles Schwab ••••2166")
+        );
+        // Two suffix-only candidates: ambiguous, so Plaid's own label is used.
+        let pair = ["Charles Schwab ••••166", "Charles Schwab ••••3166"];
+        assert_eq!(
+            match_existing_label(
+                pair.iter().copied(),
+                "Charles Schwab",
+                Some("13166"),
+                &["13166"]
+            ),
+            None
+        );
+        // No mask from Plaid: never guess.
+        assert_eq!(
+            match_existing_label(labels.iter().copied(), "Charles Schwab", None, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_short_csv_mask_is_reused_only_when_one_account_at_the_login_fits_it() {
+        // Plaid Sandbox: masks 0000, 2000, 3000 at one login all end in "000".
+        let login = ["0000", "2000", "3000"];
+        assert!(
+            !mask_claims("000", "0000", &login),
+            "three accounts fit 000"
+        );
+        assert!(!mask_claims("000", "2000", &login));
+        assert!(
+            mask_claims("000", "0000", &["0000", "1111"]),
+            "only one fits"
+        );
+        assert!(
+            mask_claims("2000", "2000", &login),
+            "an equal mask always claims"
+        );
+        assert!(!mask_claims("", "", &login), "no mask never claims");
+        let labels = ["Plaid Sandbox Bank ••••000"];
+        assert_eq!(
+            match_existing_label(
+                labels.iter().copied(),
+                "Plaid Sandbox Bank",
+                Some("2000"),
+                &login
+            ),
+            None,
+            "the card must not take the checking account's label by listing order"
+        );
+        assert_eq!(
+            match_existing_label(
+                labels.iter().copied(),
+                "Plaid Sandbox Bank",
+                Some("0000"),
+                &["0000", "1111"]
+            )
+            .as_deref(),
+            Some("Plaid Sandbox Bank ••••000")
+        );
     }
 
     #[test]

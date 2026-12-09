@@ -473,7 +473,7 @@ impl MonthLifecycleService {
 /// `Expected`) was initiated on or after the last US bank business day of
 /// `(year, month)` so its effective pending month is the following month.
 #[must_use]
-fn is_pending_deferred_past_month(t: &Transaction, year: i32, month: i32) -> bool {
+pub(crate) fn is_pending_deferred_past_month(t: &Transaction, year: i32, month: i32) -> bool {
     let is_open_pending = t.status == TransactionStatus::Pending
         || (t.status == TransactionStatus::Expected && !t.is_matched_placeholder());
     if !is_open_pending {
@@ -534,6 +534,7 @@ async fn post_rollover_if_absent(
         income_kind: None,
         is_rollover: true,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -561,7 +562,7 @@ async fn post_rollover_if_absent(
 /// TZ, so an instant just after midnight on the 1st in New York is correctly the
 /// new month even though it is still the prior day in UTC.
 #[must_use]
-fn year_month_in_home_tz(now: DateTime<Utc>) -> (i32, i32) {
+pub(crate) fn year_month_in_home_tz(now: DateTime<Utc>) -> (i32, i32) {
     let local = now.with_timezone(&New_York);
     (local.year(), i32::try_from(local.month()).unwrap_or(1))
 }

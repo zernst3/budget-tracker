@@ -35,7 +35,6 @@ use rust_decimal::Decimal;
 
 use crate::Route;
 use crate::components::NavBar;
-use crate::services::logout;
 use crate::services::plaid_vault_sync::{plaid_vault_sync_status, sync_plaid_vault_accounts};
 use crate::services::portfolio_assistant::{
     PortfolioActionDto, PortfolioAssistantProposalDto, confirm_portfolio_action,
@@ -51,7 +50,9 @@ use crate::services::portfolio_review::{
     RecommendationDto, ReviewResultDto, ReviewTerminalStateDto, ValidationBadgeDto,
     list_cash_balances, list_models, list_positions, portfolio_snapshot, run_review,
 };
+use crate::services::{get_data_source_modes, logout};
 use crate::views::PortfolioIntakePanel;
+use crate::views::data_source_toggle::{DataSourceSurface, DataSourceToggle};
 
 /// Which view is currently displayed in the single unified `/portfolio` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,13 @@ pub fn PortfolioReviewView() -> Element {
     let mut connections = use_resource(move || async move { get_brokerage_connections().await });
     let plaid_status = use_resource(move || async move { plaid_vault_sync_status().await });
     let mut plaid_syncing = use_signal(|| false);
+    // Portfolio data source (m0015): CSV / estimation vs Plaid.
+    let mut data_modes = use_resource(move || async move { get_data_source_modes().await });
+    let current_modes = match &*data_modes.read() {
+        Some(Ok(m)) => Some(*m),
+        _ => None,
+    };
+    let portfolio_plaid = current_modes.is_some_and(|m| m.portfolio_plaid);
 
     let mut active_view = use_signal(|| PortfolioTableView::Aggregate);
     let mut show_import = use_signal(|| false);
@@ -215,6 +223,18 @@ pub fn PortfolioReviewView() -> Element {
     rsx! {
         NavBar { on_signout }
         main { class: "page-content portfolio-review",
+            DataSourceToggle {
+                surface: DataSourceSurface::Portfolio,
+                modes: current_modes,
+                on_changed: move |_| {
+                    data_modes.restart();
+                    let mut ps = payroll_settings;
+                    ps.restart();
+                    positions.restart();
+                    balances.restart();
+                    connections.restart();
+                },
+            }
             div { class: "portfolio-header-row",
                 div { class: "portfolio-title-group",
                     h1 { class: "page-title", "Portfolio Insights" }
@@ -271,7 +291,7 @@ pub fn PortfolioReviewView() -> Element {
                         },
                         "Refresh Prices"
                     }
-                    if matches!(&*plaid_status.read(), Some(Ok(s)) if s.configured) {
+                    if portfolio_plaid && matches!(&*plaid_status.read(), Some(Ok(s)) if s.configured) {
                         button {
                             r#type: "button",
                             class: "btn btn--ghost",
@@ -495,6 +515,7 @@ pub fn PortfolioReviewView() -> Element {
                         if let Some(snap) = snap_opt.clone() {
                             HoldingsDetailTable {
                                 rows: snap.positions,
+                                cash: cash_rows.clone(),
                             }
                         } else {
                             match &*snapshot.read() {
@@ -503,6 +524,7 @@ pub fn PortfolioReviewView() -> Element {
                                 Some(Ok(snap)) => rsx! {
                                     HoldingsDetailTable {
                                         rows: snap.positions.clone(),
+                                        cash: cash_rows.clone(),
                                     }
                                 },
                             }
@@ -1018,8 +1040,12 @@ fn AggregateAccountTable(
 
 /// View 2: Holdings (Per Account) — Morgan Stanley-style columns grouped under
 /// collapsible account header rows inside ONE table.
+///
+/// Each account header shows the account's full value, holdings plus the cash
+/// balance recorded under the same label, so it matches the Aggregate view and the
+/// brokerage's own account value; the cash part is spelled out beside it.
 #[component]
-fn HoldingsDetailTable(rows: Vec<PricedPositionDto>) -> Element {
+fn HoldingsDetailTable(rows: Vec<PricedPositionDto>, cash: Vec<CashBalanceDto>) -> Element {
     let mut collapsed = use_signal(BTreeSet::<String>::new);
 
     if rows.is_empty() {
@@ -1066,6 +1092,8 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>) -> Element {
                                 .filter_map(|p| p.market_value.as_deref())
                                 .filter_map(|s| Decimal::from_str(s).ok())
                                 .sum();
+                            let acct_cash = account_cash(&cash, &account);
+                            let acct_total = acct_mv + acct_cash;
                             let chevron = if is_collapsed { "▸" } else { "▾" };
                             let count = acct_rows.len();
                             rsx! {
@@ -1088,7 +1116,12 @@ fn HoldingsDetailTable(rows: Vec<PricedPositionDto>) -> Element {
                                                 span { class: "muted-text", "({count})" }
                                             }
                                             span { class: "portfolio-account-group-row__mv amount",
-                                                "${fmt_decimal_2dp(acct_mv)}"
+                                                "${fmt_decimal_2dp(acct_total)}"
+                                                if acct_cash != Decimal::ZERO {
+                                                    span { class: "muted-text",
+                                                        " (incl. ${fmt_decimal_2dp(acct_cash)} cash)"
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1195,9 +1228,10 @@ struct AccountConfigDraft {
     last_synced: Option<String>,
 }
 
-/// View 3: Configurations — one row per account with Source Mode
-/// (`Local CSV / Estimation` vs `Via API`), Account DRIP, and Auto 401(k) /
-/// Payroll settings, saved via ONE **Save Configurations** button.
+/// View 3: Configurations — one row per account with its (read-only) Source
+/// Mode, Account DRIP, and Auto 401(k) / Payroll settings, saved via ONE **Save
+/// Configurations** button. The source mode follows the global Portfolio data
+/// source switch (m0015) plus which accounts Plaid actually syncs.
 #[component]
 fn AccountConfigurationsTable(
     rows: Vec<PositionDto>,
@@ -1358,7 +1392,6 @@ fn AccountConfigurationsTable(
                 tbody {
                     for d in draft_list {
                         {
-                            let k_mode = d.account_label.clone();
                             let k_drip = d.account_label.clone();
                             let k_auto = d.account_label.clone();
                             let k_amt = d.account_label.clone();
@@ -1374,23 +1407,13 @@ fn AccountConfigurationsTable(
                                         }
                                     }
                                     td {
-                                        select {
-                                            class: "config-select",
-                                            value: if is_api { "api" } else { "local" },
-                                            disabled: *saving.read(),
-                                            onchange: move |evt: Event<FormData>| {
-                                                let via_api = evt.value() == "api";
-                                                let mut map = drafts.read().clone();
-                                                if let Some(item) = map.get_mut(&k_mode) {
-                                                    item.api_managed = via_api;
-                                                    if via_api {
-                                                        item.auto_payroll_enabled = false;
-                                                    }
-                                                }
-                                                drafts.set(map);
-                                            },
-                                            option { value: "local", "Local CSV / Estimation" }
-                                            option { value: "api", "Via API" }
+                                        // Read-only since m0015: the global Portfolio data
+                                        // source switch (top of page) + which accounts Plaid
+                                        // actually syncs decide this.
+                                        if is_api {
+                                            span { class: "badge-api", title: "Synced by Plaid; CSV/manual edits are skipped", "Via Plaid" }
+                                        } else {
+                                            span { class: "account-cell-sub", "CSV / Estimation" }
                                         }
                                     }
                                     td {
@@ -1788,6 +1811,15 @@ struct CashBalanceSummary {
     available_cash: String,
 }
 
+/// The cash balance recorded under `account_label` (exact `Decimal`,
+/// `BUDGET-MONEY-1`); zero when the account has none.
+fn account_cash(rows: &[CashBalanceDto], account_label: &str) -> Decimal {
+    rows.iter()
+        .filter(|row| row.account_label == account_label)
+        .filter_map(|row| Decimal::from_str(row.balance.trim()).ok())
+        .sum()
+}
+
 #[cfg(test)]
 #[must_use]
 fn summarize_cash_balances(rows: &[CashBalanceDto]) -> CashBalanceSummary {
@@ -1844,6 +1876,8 @@ fn reserved_buffer_total(rows: &[CashBalanceDto]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
 
     fn balance(label: &str, amount: &str, reserved: bool) -> CashBalanceDto {
@@ -1853,6 +1887,19 @@ mod tests {
             balance: amount.to_owned(),
             reserved,
         }
+    }
+
+    #[test]
+    fn account_cash_is_the_exact_balance_under_that_label_only() {
+        let rows = vec![
+            balance("Charles Schwab ••••166", "320.28", false),
+            balance("Morgan Stanley ••••3329", "21.31", false),
+        ];
+        assert_eq!(
+            account_cash(&rows, "Charles Schwab ••••166"),
+            Decimal::from_str("320.28").unwrap()
+        );
+        assert_eq!(account_cash(&rows, "Fidelity ••••85966"), Decimal::ZERO);
     }
 
     #[test]

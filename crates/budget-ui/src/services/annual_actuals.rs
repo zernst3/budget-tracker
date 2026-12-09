@@ -165,7 +165,7 @@ pub async fn get_annual_actuals(
         let month_u32 = u32::try_from(m.month).unwrap_or(1);
         for t in txns {
             if !counts_in_actual(t.status)
-                || t.is_rollover
+                || t.is_carryover()
                 || t.is_transfer
                 || t.is_income()
                 || t.is_fund_draw

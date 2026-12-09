@@ -149,6 +149,7 @@ fn sample_txn_model(
         income_kind: None,
         is_rollover,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,
@@ -1088,5 +1089,116 @@ mod uow_downcast {
             matches!(result, Err(RepositoryError::Database(_))),
             "a foreign UoW impl must be rejected"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open pending charges + data-source modes (m0015)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod open_pending_and_modes {
+    use super::*;
+    use budget_domain::data_source::DataSourceModes;
+    use budget_domain::repositories::DataSourceModeRepository;
+
+    use crate::repositories::data_source_modes::PostgresDataSourceModeRepository;
+
+    #[tokio::test]
+    async fn list_open_pending_charges_maps_pending_and_expected_rows() {
+        let user = Uuid::new_v4();
+        let month = Uuid::new_v4();
+        let pending = sample_txn_model(
+            Uuid::new_v4(),
+            user,
+            month,
+            None,
+            Decimal::new(-675, 2),
+            transactions::TransactionStatus::Pending,
+            false,
+        );
+        let expected = sample_txn_model(
+            Uuid::new_v4(),
+            user,
+            month,
+            Some(Uuid::new_v4()),
+            Decimal::new(-150_000, 2),
+            transactions::TransactionStatus::Expected,
+            false,
+        );
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([vec![pending.clone(), expected.clone()]])
+            .into_connection();
+        let repo = PostgresTransactionRepository::new(db);
+        let rows = repo
+            .list_open_pending_charges(UserId::new(user))
+            .await
+            .expect("query ok");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, TransactionStatus::Pending);
+        assert_eq!(rows[1].status, TransactionStatus::Expected);
+    }
+
+    fn modes_row(ledger: bool, portfolio: bool) -> MockRow {
+        let mut map: BTreeMap<String, Value> = BTreeMap::new();
+        map.insert("ledger_plaid_mode".to_owned(), ledger.into());
+        map.insert("portfolio_plaid_mode".to_owned(), portfolio.into());
+        map.into_mock_row()
+    }
+
+    #[tokio::test]
+    async fn get_modes_reads_both_columns() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([vec![modes_row(true, false)]])
+            .into_connection();
+        let repo = PostgresDataSourceModeRepository::new(db);
+        let modes = repo.get(UserId::generate()).await.expect("read ok");
+        assert_eq!(
+            modes,
+            DataSourceModes {
+                ledger_plaid: true,
+                portfolio_plaid: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn get_modes_for_unknown_user_is_not_found_not_a_silent_default() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([Vec::<MockRow>::new()])
+            .into_connection();
+        let repo = PostgresDataSourceModeRepository::new(db);
+        let err = repo
+            .get(UserId::generate())
+            .await
+            .expect_err("missing user");
+        assert!(matches!(err, RepositoryError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn set_modes_reports_not_found_when_no_row_updated() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+            ])
+            .into_connection();
+        let repo = PostgresDataSourceModeRepository::new(db);
+        let modes = DataSourceModes {
+            ledger_plaid: true,
+            portfolio_plaid: true,
+        };
+        repo.set(UserId::generate(), modes).await.expect("updated");
+        let err = repo
+            .set(UserId::generate(), modes)
+            .await
+            .expect_err("no such user");
+        assert!(matches!(err, RepositoryError::NotFound));
     }
 }

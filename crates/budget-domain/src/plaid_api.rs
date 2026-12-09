@@ -317,9 +317,10 @@ impl SyncSummary {
 #[async_trait]
 pub trait PlaidSyncEngine: Send + Sync {
     /// Run a full cursor sync for one linked item: loop `/transactions/sync`
-    /// pages from the stored cursor, apply each page (cutover-guarded, deduped,
-    /// idempotent), persist the cursor, then run the rolling 30-day reconcile.
-    /// All writes for a page are committed atomically via the unit-of-work
+    /// pages from the stored cursor until the update is complete, apply it
+    /// (cutover-guarded, deduped, idempotent), persist the cursor, then run the
+    /// rolling 30-day reconcile. All writes for the update, the carryover
+    /// correction and the cursor commit atomically via the unit-of-work
     /// (`SERVICE-TX-1`).
     ///
     /// `access_token` is fetched from the vault by the caller and passed in; it

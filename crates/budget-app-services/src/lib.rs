@@ -10,6 +10,7 @@
 //! Services land in build step 3+ (see `.build-progress.md`).
 
 pub mod auth;
+pub mod carryover;
 pub mod config;
 pub mod csv_import;
 pub mod deficit_financing;
@@ -27,6 +28,7 @@ pub mod portfolio_snapshot;
 pub mod triage;
 
 pub use auth::AuthService;
+pub use carryover::{CarryoverService, RowChange, row_net_contribution};
 pub use config::DeficitFinancingConfig;
 pub use csv_import::{
     BankCsvParseReport, CsvImportService, CsvImportSummary, ParsedBankRow, compute_csv_dedup_key,

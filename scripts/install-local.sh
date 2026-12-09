@@ -27,4 +27,5 @@ cargo clean
 echo "==> Done! Installed standalone app size:"
 du -sh "${INSTALL_DIR}"
 echo "Run from the repo root (so .env loads):"
-echo "  PORT=8080 TOTP_BYPASS=dev ${INSTALL_DIR}/server"
+echo "  PORT=8080 ${INSTALL_DIR}/server"
+echo "(LOCAL_LOGIN=1 in .env gives a one-click Sign in on 127.0.0.1; no password or code.)"

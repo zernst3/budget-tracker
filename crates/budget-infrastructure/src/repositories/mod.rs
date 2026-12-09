@@ -21,6 +21,7 @@
 //! [`SeaOrmUow`]: crate::uow::SeaOrmUow
 
 pub mod budgets;
+pub mod data_source_modes;
 pub mod dividend_events;
 pub mod drip_applications;
 pub mod external_sync_connections;

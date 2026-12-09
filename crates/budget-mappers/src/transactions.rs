@@ -102,6 +102,7 @@ fn build_transaction(m: transactions::Model, amount: Money) -> Transaction {
         income_kind: m.income_kind.map(income_kind_to_domain),
         is_rollover: m.is_rollover,
         is_fund_draw: m.is_fund_draw,
+        is_carryover_correction: m.is_carryover_correction,
         matched_transaction_id: m.matched_transaction_id.map(TransactionId::new),
         comment: m.comment,
         // BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 / migration m0006: thread
@@ -243,6 +244,7 @@ pub fn plaid_dto_to_domain(
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
         // A freshly-ingested Plaid row is never a matched placeholder.
         matched_transaction_id: None,
         // Plaid rows land without a user note; the user adds one later via
@@ -282,6 +284,7 @@ pub fn domain_to_active_model(v: &Transaction) -> transactions::ActiveModel {
         income_kind: Set(v.income_kind.map(income_kind_to_entity)),
         is_rollover: Set(v.is_rollover),
         is_fund_draw: Set(v.is_fund_draw),
+        is_carryover_correction: Set(v.is_carryover_correction),
         matched_transaction_id: Set(v.matched_transaction_id.map(|id| id.value())),
         comment: Set(v.comment.clone()),
         // BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 / migration m0006.
@@ -317,6 +320,7 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1 / migration m0006: default false.

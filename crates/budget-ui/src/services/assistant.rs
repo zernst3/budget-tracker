@@ -386,7 +386,7 @@ fn partition_month_txns(
         .iter()
         .filter(|t| {
             matches!(t.status, TransactionStatus::Settled)
-                && !t.is_rollover
+                && !t.is_carryover()
                 && !t.is_transfer
                 && !t.is_income()
                 && !t.is_fund_draw
@@ -812,6 +812,7 @@ async fn exec_create_placeholder(
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: None,
         comment: clean_comment,
         is_transfer: false,
@@ -977,6 +978,7 @@ async fn exec_create_placeholders(
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment: clean_comment,
             is_transfer: false,
@@ -1071,6 +1073,7 @@ async fn exec_create_settled_transaction(
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: None,
         comment: clean_comment,
         is_transfer: false,
@@ -1112,7 +1115,7 @@ async fn exec_delete_transaction(
     if txn.user_id != user_id {
         return Err(bad_request("transaction not found"));
     }
-    if txn.is_rollover {
+    if txn.is_carryover() {
         return Err(bad_request(
             "system rollover transactions cannot be deleted (BUDGET-ROLLOVER-INTEGRITY-1)",
         ));
@@ -1496,7 +1499,7 @@ fn validate_match_pair(
     if placeholder.user_id != user_id || real.user_id != user_id {
         return Err(bad_request("transactions must belong to your account"));
     }
-    if real.is_transfer || real.is_rollover || real.is_income() || real.is_fund_draw {
+    if real.is_transfer || real.is_carryover() || real.is_income() || real.is_fund_draw {
         return Err(bad_request(
             "cannot match an expense placeholder to a transfer, rollover, income, or fund-draw row",
         ));
@@ -1601,6 +1604,7 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,

@@ -71,6 +71,17 @@ pub struct Transaction {
     /// and therefore COUNT. The buffer-financed full-price tracking row uses its own
     /// obligation-keyed exclusion (`SPEC §4.9` D7) and leaves this `false`.
     pub is_fund_draw: bool,
+    /// `true` for a system **carryover correction** (migration m0016,
+    /// `BUDGET-ROLLOVER-INTEGRITY-1` / `BUDGET-NO-DOUBLE-CHARGE-1`).
+    ///
+    /// A month's net is frozen into the next month's rollover row, which is never
+    /// edited. When a later change lands in such a frozen month (a March pending
+    /// charge settled by an April bank charge, or a late-imported row dated in a
+    /// closed month), the difference is posted as one of these rows in the
+    /// current month, in the rollover bucket. Like the rollover row it COUNTS in
+    /// the month net (it is carryover, not spending) and is excluded from expense
+    /// totals, annual actuals, and every user edit path ([`Transaction::is_carryover`]).
+    pub is_carryover_correction: bool,
     /// The real transaction that settled this `expected` placeholder
     /// (`SPEC §4.10` / `§12`, `BUDGET-SETTLE-ON-MATCH-1`). `Some` ONLY on an
     /// `expected` placeholder that has been matched to a real charge; `None`
@@ -130,6 +141,23 @@ impl Transaction {
     #[must_use]
     pub const fn counts_in_budget(&self) -> bool {
         counts_in_budget(self.status)
+    }
+
+    /// `true` for a system carryover line: the 1st-of-month rollover row or a
+    /// carryover correction (`BUDGET-ROLLOVER-INTEGRITY-1`). These count in the
+    /// month net but are not spending, and no user path may edit or delete them.
+    #[must_use]
+    pub const fn is_carryover(&self) -> bool {
+        self.is_rollover || self.is_carryover_correction
+    }
+
+    /// `true` once the user has decided what this row is: a category, the
+    /// transfer flag, or an income kind. The exact inverse of triage-inbox
+    /// membership (`SPEC §7`), which lists rows with none of the three. Bank syncs
+    /// never set these, so a bank-imported row is untriaged until the user acts.
+    #[must_use]
+    pub const fn is_triaged(&self) -> bool {
+        self.category_id.is_some() || self.is_transfer || self.income_kind.is_some()
     }
 
     /// `true` when this row represents an income inflow (`income_kind` is set).

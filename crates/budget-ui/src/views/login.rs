@@ -23,7 +23,8 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::components::webauthn::authenticate_passkey_ceremony;
 use crate::services::{
-    LoginRequest, finish_passkey_authentication, login, start_passkey_authentication,
+    LoginRequest, finish_passkey_authentication, local_login, local_login_available, login,
+    start_passkey_authentication,
 };
 
 /// Login page.
@@ -45,6 +46,24 @@ pub fn Login() -> Element {
     let mut submitting = use_signal(|| false);
 
     let nav = use_navigator();
+
+    // Local passwordless sign-in (`LOCAL_LOGIN=1`, local runs only): when on, the
+    // page shows a single one-click button instead of the password/TOTP form.
+    let local_mode = use_resource(|| async { local_login_available().await });
+    let is_local_mode = matches!(&*local_mode.read(), Some(Ok(true)));
+    let on_local = move |_| {
+        spawn(async move {
+            submitting.set(true);
+            error.set(None);
+            match local_login().await {
+                Ok(()) => {
+                    nav.push(Route::LedgerView {});
+                }
+                Err(_) => error.set(Some("Local sign-in is not available.".to_owned())),
+            }
+            submitting.set(false);
+        });
+    };
 
     let on_submit = move |evt: FormEvent| {
         evt.prevent_default();
@@ -112,6 +131,17 @@ pub fn Login() -> Element {
                     span { class: "auth-card__logo", "$" }
                     h1 { class: "auth-card__title", "Budget Tracker" }
                 }
+                if is_local_mode {
+                    p { class: "auth-card__subtitle",
+                        "Local mode: this server only accepts connections from this computer, so no password is needed." }
+                    button {
+                        class: "auth-btn auth-btn--primary",
+                        r#type: "button",
+                        disabled: submitting(),
+                        onclick: on_local,
+                        if submitting() { "Signing in…" } else { "Sign in" }
+                    }
+                } else {
                 p { class: "auth-card__subtitle", "Sign in to continue." }
 
                 // method="post" is defense-in-depth: if the client bundle has not
@@ -173,6 +203,7 @@ pub fn Login() -> Element {
                     disabled: submitting(),
                     onclick: on_passkey,
                     "Sign in with passkey"
+                }
                 }
 
                 if let Some(message) = error() {

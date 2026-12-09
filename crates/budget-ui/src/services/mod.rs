@@ -21,6 +21,7 @@ pub mod auth;
 pub mod backup;
 pub mod budget_settings;
 pub mod csv_import;
+pub mod data_source;
 mod health;
 pub mod ledger;
 pub mod ledger_edit;
@@ -45,7 +46,7 @@ pub use assistant::{
     AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,
     confirm_budget_action, propose_budget_action,
 };
-pub use auth::{LoginRequest, current_user, login, logout};
+pub use auth::{LoginRequest, current_user, local_login, local_login_available, login, logout};
 pub use backup::{
     BackupFileDto, BackupStatusDto, ManualBackupResultDto, get_backup_status, trigger_manual_backup,
 };
@@ -56,6 +57,7 @@ pub use budget_settings::{
     save_monthly_income, start_new_budget_version,
 };
 pub use csv_import::{CsvScanResultDto, UploadedCsvFileDto, scan_bank_csv_folder, upload_bank_csv};
+pub use data_source::{DataSourceModesDto, get_data_source_modes, set_data_source_modes};
 pub use health::health;
 pub use ledger::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, LedgerTransactionDto, MonthLedgerDto,
@@ -98,7 +100,8 @@ pub use portfolio_review::{
     set_account_drip_enabled, upsert_cash_balance,
 };
 pub use triage::{
-    AutoFillTriageResultDto, FundDto, PastePendingResultDto, PendingRowDto, PullResultDto,
-    TreatmentDto, TriageRequestDto, TriageResultDto, TriageSuggestionDto, get_pending_inbox,
-    import_pasted_pending, list_funds, pull, suggest_pending_triage, triage_transaction,
+    AutoFillTriageResultDto, FundDto, OpenPendingChargeDto, PastePendingResultDto, PendingRowDto,
+    PullResultDto, TreatmentDto, TriageRequestDto, TriageResultDto, TriageSuggestionDto,
+    get_pending_inbox, import_pasted_pending, list_funds, list_open_pending_charges, pull,
+    suggest_pending_triage, triage_transaction,
 };

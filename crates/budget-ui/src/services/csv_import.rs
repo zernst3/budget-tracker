@@ -208,6 +208,9 @@ pub async fn upload_bank_csv(
     use dioxus::fullstack::axum::Extension;
 
     let user = require_authed_user().await?;
+    // In Ledger Plaid mode Plaid is the source of truth: a CSV import would create
+    // a second copy of every Plaid-synced charge (different dedup keys).
+    crate::services::data_source::require_ledger_csv_mode(user.id(), "Bank CSV import").await?;
     validate_uploaded_csv_files(&files).map_err(|message| {
         dioxus::prelude::ServerFnError::ServerError {
             message,
@@ -362,6 +365,8 @@ pub async fn scan_bank_csv_folder() -> Result<CsvScanResultDto, dioxus::prelude:
     use dioxus::fullstack::axum::Extension;
 
     let user = require_authed_user().await?;
+    crate::services::data_source::require_ledger_csv_mode(user.id(), "Bank CSV folder scan")
+        .await?;
     let Extension(app) = FullstackContext::extract::<Extension<AppState>, _>()
         .await
         .map_err(|_| dioxus::prelude::ServerFnError::ServerError {

@@ -165,6 +165,7 @@ fn sample_txn(
         income_kind: None,
         is_rollover: false,
         is_fund_draw: false,
+        is_carryover_correction: false,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

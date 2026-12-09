@@ -33,8 +33,9 @@ pub struct PayrollContributionSettingDto {
     /// Most recent paycheck date already reflected in this account's shares
     /// (`YYYY-MM-DD`), or `None` if no paycheck or baseline bump has been recorded.
     pub last_applied_paycheck_date: Option<String>,
-    /// True when the account is synced via a live brokerage API (SnapTrade);
-    /// estimation is disabled so API ground truth is never double-counted.
+    /// True when the account is EFFECTIVELY synced via a live API: Plaid sync has
+    /// marked it AND the user's Portfolio Plaid mode is ON (m0015). Estimation is
+    /// disabled so API ground truth is never double-counted.
     pub api_managed: bool,
 }
 
@@ -43,7 +44,8 @@ pub struct PayrollContributionSettingDto {
 pub struct AccountConfigUpdateDto {
     /// Portfolio account label.
     pub account_label: String,
-    /// `false` = Local CSV / Estimation; `true` = Via API (disables estimation).
+    /// Ignored by the server since m0015 (kept so the wire shape stays additive):
+    /// the data source is the global Portfolio Plaid mode + Plaid sync's mark.
     pub api_managed: bool,
     /// Account-wide DRIP toggle (applied to all holdings in this account).
     pub drip_enabled: bool,
@@ -254,7 +256,7 @@ pub async fn save_payroll_contribution_setting(
         VALUES ($1, $2, $3, $4, NOW())
         ON CONFLICT (user_id, account_label) DO UPDATE SET
             auto_payroll_enabled = CASE
-                WHEN portfolio_account_settings.api_managed THEN false
+                WHEN $5 THEN false
                 ELSE EXCLUDED.auto_payroll_enabled
             END,
             per_paycheck_amount = EXCLUDED.per_paycheck_amount,
@@ -265,6 +267,8 @@ pub async fn save_payroll_contribution_setting(
             clean_label.clone().into(),
             auto_payroll_enabled.into(),
             amount.as_decimal().into(),
+            // Effective (mode-aware) API ownership, not the raw stored mark.
+            existing.as_ref().is_some_and(|e| e.api_managed).into(),
         ],
     );
     db.execute(stmt)
@@ -298,10 +302,12 @@ pub async fn save_payroll_contribution_setting(
 /// Save all account configuration rows from the `/portfolio` **Configurations**
 /// table view in one action (`BUDGET-AUTH-GATE-1`, `ARCH-BOUNDARY-VALIDATION-1`).
 ///
-/// Updates source mode (`Local CSV / Estimation` vs `Via API`), account-wide
-/// DRIP flag, and 401(k)/payroll contribution settings. When `api_managed` is
-/// `true`, `auto_payroll_enabled` is mechanically forced to `false` so live
-/// brokerage API sync always supersedes manual estimation.
+/// Updates the account-wide DRIP flag and 401(k)/payroll contribution settings.
+/// The data source (CSV / estimation vs Plaid) is the user's global Portfolio
+/// Plaid mode (m0015) plus Plaid sync's per-account mark; the wire `api_managed`
+/// field is ignored. For an account that is effectively API-managed,
+/// `auto_payroll_enabled` is mechanically forced to `false` so live brokerage
+/// data always supersedes manual estimation.
 ///
 /// # Errors
 /// Returns `ServerFnError` (401) if unauthenticated, 400 on invalid input, or
@@ -326,6 +332,21 @@ pub async fn save_portfolio_account_configs(
         });
     };
 
+    // Which accounts are API-managed is decided by Plaid sync + the user's global
+    // Portfolio Plaid mode (m0015), never by this per-row save: the wire
+    // `api_managed` field is accepted for compatibility and ignored.
+    let effective_api: std::collections::HashMap<String, bool> =
+        load_settings_for_user(db, user.id())
+            .await
+            .map_err(|e| ServerFnError::ServerError {
+                message: e,
+                code: 500,
+                details: None,
+            })?
+            .into_iter()
+            .map(|s| (s.account_label, s.api_managed))
+            .collect();
+
     // Validate all rows first before writing any mutations.
     let mut validated: Vec<(String, bool, bool, bool, Money)> = Vec::with_capacity(configs.len());
     for cfg in configs {
@@ -346,8 +367,9 @@ pub async fn save_portfolio_account_configs(
                     details: None,
                 }
             })?;
-        // Invariant: Via API always disables local payroll estimation.
-        let effective_payroll = if cfg.api_managed {
+        // Invariant: an API-managed account never runs local payroll estimation.
+        let is_api = effective_api.get(&clean_label).copied().unwrap_or(false);
+        let effective_payroll = if is_api {
             false
         } else {
             cfg.auto_payroll_enabled
@@ -363,7 +385,7 @@ pub async fn save_portfolio_account_configs(
         }
         validated.push((
             clean_label,
-            cfg.api_managed,
+            is_api,
             cfg.drip_enabled,
             effective_payroll,
             amount,
@@ -381,7 +403,8 @@ pub async fn save_portfolio_account_configs(
             details: None,
         })?;
 
-    for (acct_label, api_managed, drip_enabled, auto_payroll_enabled, amount) in validated {
+    for (acct_label, _is_api, drip_enabled, auto_payroll_enabled, amount) in validated {
+        // `api_managed` is NOT written here: Plaid sync owns that stored mark.
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
             r"
@@ -390,14 +413,12 @@ pub async fn save_portfolio_account_configs(
                 account_label,
                 auto_payroll_enabled,
                 per_paycheck_amount,
-                api_managed,
                 updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, NOW())
+            VALUES ($1, $2, $3, $4, NOW())
             ON CONFLICT (user_id, account_label) DO UPDATE SET
                 auto_payroll_enabled = EXCLUDED.auto_payroll_enabled,
                 per_paycheck_amount = EXCLUDED.per_paycheck_amount,
-                api_managed = EXCLUDED.api_managed,
                 updated_at = NOW()
             ",
             vec![
@@ -405,7 +426,6 @@ pub async fn save_portfolio_account_configs(
                 acct_label.clone().into(),
                 auto_payroll_enabled.into(),
                 amount.as_decimal().into(),
-                api_managed.into(),
             ],
         );
         db.execute(stmt)
@@ -601,6 +621,39 @@ pub async fn apply_pending_payroll_contributions() -> Result<ApplyPayrollResultD
         })
 }
 
+/// Account labels that are EFFECTIVELY API-managed right now (Plaid has marked
+/// them AND Portfolio Plaid mode is ON, m0015). CSV / manual holding writes to these
+/// accounts are refused so local edits never fight Plaid. Empty when the settings
+/// store is not mounted.
+///
+/// # Errors
+/// Returns a message when the settings or modes cannot be read (callers surface it
+/// as HTTP 500 rather than silently allowing an overwrite).
+#[cfg(feature = "server")]
+pub(crate) async fn effective_api_managed_labels(
+    db: Option<&sea_orm::DatabaseConnection>,
+    user_id: budget_domain::ids::UserId,
+) -> Result<std::collections::HashSet<String>, String> {
+    let Some(db) = db else {
+        return Ok(std::collections::HashSet::new());
+    };
+    Ok(load_settings_for_user(db, user_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.api_managed)
+        .map(|s| s.account_label)
+        .collect())
+}
+
+/// Human message for a refused CSV / manual write to a Plaid-owned account.
+#[must_use]
+pub fn plaid_owned_account_message(label: &str) -> String {
+    format!(
+        "{label} is synced by Plaid (Portfolio Plaid mode is on), so CSV/manual holdings \
+         changes are skipped. Switch the Portfolio data source to CSV to edit it locally."
+    )
+}
+
 #[cfg(feature = "server")]
 async fn load_settings_for_user(
     db: &sea_orm::DatabaseConnection,
@@ -628,6 +681,12 @@ async fn load_settings_for_user(
         .query_all(stmt)
         .await
         .map_err(|e| format!("failed to query portfolio_account_settings: {e}"))?;
+    // The stored per-account `api_managed` mark is owned by Plaid sync; it only
+    // takes effect while Portfolio Plaid mode is ON (m0015). With the mode OFF every
+    // account is CSV / estimation, without destroying the stored mark.
+    let modes = crate::services::data_source::load_modes(user_id)
+        .await
+        .map_err(|e| format!("failed to read data-source modes: {e}"))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -643,9 +702,10 @@ async fn load_settings_for_user(
         let last_date: Option<NaiveDate> = row
             .try_get("", "last_applied_paycheck_date")
             .map_err(|e| format!("decode last_applied_paycheck_date: {e}"))?;
-        let api_managed: bool = row
+        let stored_api_managed: bool = row
             .try_get("", "api_managed")
             .map_err(|e| format!("decode api_managed: {e}"))?;
+        let api_managed = modes.effective_api_managed(stored_api_managed);
 
         let per_paycheck_amount = Money::from_decimal(amount_dec).round_to_cents();
         out.push(PayrollContributionSettingDto {

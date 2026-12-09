@@ -513,6 +513,7 @@ fn harness_with(pages: Vec<PlaidSyncPage>, reconcile: Option<PlaidSyncPage>) -> 
         Arc::new(months),
         items,
         uow,
+        Arc::new(NoCarryover),
     );
     Harness {
         engine,
@@ -545,7 +546,26 @@ fn engine_over(
         Arc::new(months),
         Arc::new(FakePlaidItemRepo::default()),
         Arc::new(FakeUowProvider),
+        Arc::new(NoCarryover),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Carryover port fake (no month in these fixtures has rolled over)
+// ---------------------------------------------------------------------------
+
+struct NoCarryover;
+
+#[async_trait]
+impl budget_domain::carryover::CarryoverCorrector for NoCarryover {
+    async fn correction_for(
+        &self,
+        _changes: &[budget_domain::carryover::RowChange<'_>],
+        _reason: &str,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<Option<Transaction>, budget_domain::DomainError> {
+        Ok(None)
+    }
 }
 
 const ITEM: fn() -> PlaidItemId = PlaidItemId::generate;

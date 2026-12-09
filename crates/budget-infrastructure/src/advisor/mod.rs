@@ -36,9 +36,10 @@ pub use trade_intake::{
     parse_gemini_trade_response, parse_trade_confirmation_heuristic,
 };
 pub use triage::{
-    GeminiTriageSuggester, SuggestedTreatment, TriageLearnedExample, TriagePromptCategory,
-    TriagePromptFund, TriagePromptRow, TriageSuggestion, normalize_merchant_key,
-    suggest_triage_heuristic, suggest_triage_heuristic_with_history,
+    GeminiTriageSuggester, SuggestedTreatment, TriageLearnedExample, TriagePendingMatch,
+    TriagePromptCategory, TriagePromptFund, TriagePromptOpenPending, TriagePromptRow,
+    TriageSuggestion, TriageSuggestionBatch, normalize_merchant_key, suggest_triage_heuristic,
+    suggest_triage_heuristic_with_history, validate_pending_matches,
 };
 
 /// Whether a Gemini HTTP status code represents a transient overload/outage

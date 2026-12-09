@@ -25,7 +25,8 @@ use http::Request;
 use tower_sessions::{MemoryStore, Session};
 
 use budget_app_services::{
-    AuthService, FundService, MonthLifecycleService, TriageService, UnwiredIncomeStub,
+    AuthService, CarryoverService, FundService, MonthLifecycleService, TriageService,
+    UnwiredIncomeStub,
 };
 use budget_domain::RepositoryError;
 use budget_domain::auth::{WebauthnCredential, WebauthnCredentialRepository};
@@ -513,6 +514,11 @@ fn build_harness() -> TestHarness {
         Arc::clone(&uow),
         Arc::new(UnwiredIncomeStub),
     ));
+    let carryover = Arc::new(CarryoverService::new(
+        Arc::clone(&months_dyn),
+        Arc::clone(&txns_dyn),
+        Arc::clone(&budgets),
+    ));
     let month_view = MonthViewState::new(
         months_dyn,
         Arc::clone(&budgets),
@@ -526,7 +532,7 @@ fn build_harness() -> TestHarness {
         budgets,
         Arc::clone(&uow),
     ));
-    let triage_svc = Arc::new(TriageService::new(txns_dyn, fund_svc, uow));
+    let triage_svc = Arc::new(TriageService::new(txns_dyn, fund_svc, uow, carryover));
     let triage = TriageState::new(triage_svc, None);
 
     TestHarness {

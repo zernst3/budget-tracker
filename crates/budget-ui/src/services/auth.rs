@@ -104,6 +104,58 @@ pub async fn login(request: LoginRequest) -> Result<(), ServerFnError> {
     Ok(())
 }
 
+/// Whether local passwordless sign-in is on (`LOCAL_LOGIN=1`, local runs only).
+///
+/// Unauthenticated by design: it reveals only whether the one-click button should
+/// render. `false` on any deployment (the mode refuses to start there).
+///
+/// # Errors
+/// Never in practice; the signature is the server-function contract.
+#[server]
+pub async fn local_login_available() -> Result<bool, ServerFnError> {
+    Ok(crate::server_state::LocalLoginState::try_extract()
+        .await
+        .is_some())
+}
+
+/// One-click sign-in as the single provisioned user, with no password or TOTP.
+///
+/// Only works when the server was started with `LOCAL_LOGIN=1`, which also binds
+/// it to `127.0.0.1` (only this computer can connect) and refuses to start inside
+/// a deployed container. Establishes exactly the same session as [`login`].
+///
+/// # Errors
+/// - `403` when local sign-in is off (every deployment).
+/// - `500` if the session store fails.
+#[server]
+pub async fn local_login() -> Result<(), ServerFnError> {
+    use dioxus::fullstack::FullstackContext;
+    use tower_sessions::Session;
+
+    use crate::server_state::LocalLoginState;
+    use crate::services::gate::SESSION_USER_ID_KEY;
+
+    let Some(local) = LocalLoginState::try_extract().await else {
+        return Err(ServerFnError::ServerError {
+            message: "local sign-in is not enabled".to_owned(),
+            code: 403,
+            details: None,
+        });
+    };
+    let session = FullstackContext::extract::<Session, _>()
+        .await
+        .map_err(|_| ServerFnError::new("session unavailable"))?;
+    session
+        .insert(SESSION_USER_ID_KEY, local.user_id)
+        .await
+        .map_err(|_| ServerFnError::new("session write failed"))?;
+    session
+        .cycle_id()
+        .await
+        .map_err(|_| ServerFnError::new("session rotation failed"))?;
+    Ok(())
+}
+
 /// Destroy the current session (`BUDGET-AUTH-GATE-1`).
 ///
 /// Idempotent: logging out without a session is a no-op success. After this the

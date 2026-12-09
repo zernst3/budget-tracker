@@ -120,10 +120,19 @@ pub async fn delete_ledger_transaction(
     if txn.user_id != user.id() {
         return Err(bad_request("transaction not found"));
     }
-    if txn.is_rollover {
+    if txn.is_carryover() {
         return Err(bad_request(
             "system rollover transactions cannot be deleted (BUDGET-ROLLOVER-INTEGRITY-1)",
         ));
+    }
+    // Manual deletion of a pending charge is a CSV / Local-mode workaround; in
+    // Ledger Plaid mode Plaid settles (or removes) pending charges itself.
+    if txn.status == budget_domain::enums::TransactionStatus::Pending {
+        crate::services::data_source::require_ledger_csv_mode(
+            user.id(),
+            "Deleting a pending charge",
+        )
+        .await?;
     }
     let Some(month) = state
         .months
@@ -189,7 +198,7 @@ pub async fn set_transaction_transfer(
     if txn.user_id != user.id() {
         return Err(bad_request("transaction not found"));
     }
-    if txn.is_rollover {
+    if txn.is_carryover() {
         return Err(bad_request(
             "system rollover transactions cannot be marked as transfers",
         ));
@@ -271,6 +280,13 @@ pub async fn update_transaction_inline(
         .ok_or_else(|| bad_request("transaction not found"))?;
     if txn.user_id != user.id() {
         return Err(bad_request("transaction not found"));
+    }
+    // A system carryover line (rollover / carryover correction) stays in the
+    // rollover bucket: recategorizing it would move carryover into spending.
+    if txn.is_carryover() && request.category_id.is_some() {
+        return Err(bad_request(
+            "carryover rows are system-managed; their category cannot be changed",
+        ));
     }
 
     // 4. Early exit: if neither field is being changed, return the current
@@ -706,6 +722,7 @@ mod tests {
             income_kind: None,
             is_rollover: false,
             is_fund_draw: false,
+            is_carryover_correction: false,
             matched_transaction_id: None,
             comment,
             is_transfer: false,

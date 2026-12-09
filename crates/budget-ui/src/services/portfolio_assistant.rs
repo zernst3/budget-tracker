@@ -370,7 +370,7 @@ pub async fn propose_portfolio_action(
         .iter()
         .map(|s| {
             format!(
-                "- account=\"{}\" api_managed={} auto_payroll={} per_paycheck={}",
+                "- account=\"{}\" plaid_managed={} auto_payroll={} per_paycheck={}",
                 s.account_label, s.api_managed, s.auto_payroll_enabled, s.per_paycheck_amount
             )
         })
@@ -393,7 +393,8 @@ RULES:
    - {{"kind":"delete_account_positions","account_label":"<exact existing label>"}}
    - {{"kind":"upsert_holding","account_label":"<label>","ticker":"VOO","shares":"12.5","cost_basis":"5000.00","drip_enabled":true}}
    - {{"kind":"delete_holding","account_label":"<exact existing label>","ticker":"VOO"}}
-   - {{"kind":"update_account_config","account_label":"<label>","api_managed":false,"drip_enabled":true,"auto_payroll_enabled":true,"per_paycheck_amount":"750.00"}}
+   - {{"kind":"update_account_config","account_label":"<label>","drip_enabled":true,"auto_payroll_enabled":true,"per_paycheck_amount":"750.00"}}
+     (Whether an account is Plaid-managed is controlled only by the global CSV / Plaid toggle on the Investments page; do not try to change it. Accounts with plaid_managed=true cannot use payroll estimation.)
    - {{"kind":"ask_clarification","question":"<specific question for the user>"}}
    - {{"kind":"answer_question","answer":"<concise answer grounded in the live data and docs>"}}
 3. Formatting convention for account labels: `<Bank Name> ••••<3-5 digit mask>` (e.g. `Bank of America ••••9428`, `Charles Schwab ••••771`, `Fidelity ••••85966`). NEVER include full 6+ digit account numbers.

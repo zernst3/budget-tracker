@@ -22,7 +22,9 @@
 pub mod account;
 pub mod auth;
 pub mod budget;
+pub mod carryover;
 pub mod category;
+pub mod data_source;
 pub mod enums;
 pub mod error;
 pub mod external_sync;
@@ -52,7 +54,9 @@ pub use auth::{
     WebauthnCredentialRepository,
 };
 pub use budget::Budget;
+pub use carryover::{CarryoverCorrector, RowChange};
 pub use category::Category;
+pub use data_source::DataSourceModes;
 pub use enums::{
     AccountType, Cadence, CategoryGrp, FundKind, IncomeKind, IncomeMode, MonthStatus,
     ObligationSource, ObligationStatus, PaycheckType, SettleType, SurplusRouting,
@@ -93,9 +97,10 @@ pub use predicates::{
 pub use projections::{CategorySpent, MonthNet};
 pub use repayment_obligation::RepaymentObligation;
 pub use repositories::{
-    BudgetRepository, CashBalanceRepository, DividendEventCache, DripApplicationRepository,
-    FundRepository, MonthRepository, PaycheckConfigRepository, PlaidItemRepository,
-    PositionRepository, ReviewRunRepository, TransactionRepository, UserRepository,
+    BudgetRepository, CashBalanceRepository, DataSourceModeRepository, DividendEventCache,
+    DripApplicationRepository, FundRepository, MonthRepository, PaycheckConfigRepository,
+    PlaidItemRepository, PositionRepository, ReviewRunRepository, TransactionRepository,
+    UserRepository,
 };
 pub use transaction::Transaction;
 pub use uow::{UnitOfWork, UowFuture, UowProvider, UowProviderExt};

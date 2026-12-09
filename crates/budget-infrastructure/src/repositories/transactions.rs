@@ -176,6 +176,39 @@ impl TransactionRepository for PostgresTransactionRepository {
         Self::map_txns(models)
     }
 
+    async fn list_open_pending_charges(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        use sea_orm::Condition;
+
+        // BUDGET-NO-DOUBLE-CHARGE-1: the open charges a closed CSV/bank row may
+        // settle at triage — `pending` rows (categorized or not) plus UNMATCHED
+        // `expected` placeholders. Rollover and transfer rows are never candidates.
+        // One query, scoped to the user (SQL-DB-NPLUSONE-1, SPEC §9.1).
+        let models = transactions::Entity::find()
+            .filter(transactions::Column::UserId.eq(user_id.value()))
+            .filter(transactions::Column::IsRollover.eq(false))
+            .filter(transactions::Column::IsTransfer.eq(false))
+            .filter(
+                Condition::any()
+                    .add(transactions::Column::Status.eq(transactions::TransactionStatus::Pending))
+                    .add(
+                        Condition::all()
+                            .add(
+                                transactions::Column::Status
+                                    .eq(transactions::TransactionStatus::Expected),
+                            )
+                            .add(transactions::Column::MatchedTransactionId.is_null()),
+                    ),
+            )
+            .order_by_asc(transactions::Column::Date)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        Self::map_txns(models)
+    }
+
     async fn list_for_category_in_month(
         &self,
         month_id: MonthId,

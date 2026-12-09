@@ -36,6 +36,42 @@ pub struct LiveTick {
     pub as_of: DateTime<Utc>,
 }
 
+/// Whether `ts` falls inside the US regular trading session: Monday to Friday,
+/// 09:30 (inclusive) to 16:00 (exclusive) America/New_York.
+///
+/// Live trade prints outside this window (pre-market, after-hours, and trades
+/// reported late after the close) are not the price a brokerage values a holding
+/// at, so they never replace the official quote. The 16:00 closing print itself is
+/// excluded on purpose: the REST quote carries the official close.
+#[must_use]
+pub fn in_regular_session(ts: DateTime<Utc>) -> bool {
+    use chrono::{Datelike, NaiveTime, Weekday};
+    use chrono_tz::America::New_York;
+
+    let local = ts.with_timezone(&New_York);
+    if matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
+        return false;
+    }
+    let (Some(open), Some(close)) = (
+        NaiveTime::from_hms_opt(9, 30, 0),
+        NaiveTime::from_hms_opt(16, 0, 0),
+    ) else {
+        return false;
+    };
+    let time = local.time();
+    time >= open && time < close
+}
+
+/// Whether a live trade print at `as_of` should replace the symbol's `latest`
+/// tick: it must fall inside the regular session ([`in_regular_session`]) and
+/// must not be older than the tick already held. Out-of-sequence prints (trades
+/// reported late with their original, earlier timestamp) carry stale prices and
+/// would otherwise drag the displayed value back.
+#[must_use]
+pub fn accept_live_trade(latest: Option<&LiveTick>, as_of: DateTime<Utc>) -> bool {
+    in_regular_session(as_of) && latest.is_none_or(|held| as_of >= held.as_of)
+}
+
 /// Shared live-quote hub mounted as an Axum `Extension` and on `PortfolioState`.
 pub struct FinnhubLiveHub {
     latest: RwLock<HashMap<String, LiveTick>>,
@@ -310,6 +346,12 @@ async fn run_finnhub_ws_loop(
                                                 {
                                                     let as_of = DateTime::from_timestamp_millis(trade.t)
                                                         .unwrap_or_else(Utc::now);
+                                                    // Regular-session, in-order prints only:
+                                                    // after-hours and late-reported trades
+                                                    // never replace the official quote.
+                                                    if !accept_live_trade(guard.get(&trade.s), as_of) {
+                                                        continue;
+                                                    }
                                                     guard.insert(trade.s, LiveTick { price, as_of });
                                                     updated_any = true;
                                                 }
@@ -476,8 +518,11 @@ impl CachedMarketDataProvider {
         mut quote: budget_domain::portfolio::PriceQuote,
     ) -> budget_domain::portfolio::PriceQuote {
         use rust_decimal::Decimal;
+        // Strictly newer only: once the REST quote carries the official close
+        // (stamped 16:00 ET), the last in-session tick (before 16:00) no longer
+        // overrides it.
         if let Some(tick) = self.hub.latest_tick(ticker)
-            && tick.as_of >= quote.as_of
+            && tick.as_of > quote.as_of
         {
             if let Some(old_d) = quote.daily_change {
                 let prev_close = quote.price.as_decimal() - old_d.as_decimal();
@@ -596,6 +641,8 @@ impl budget_domain::portfolio::MarketDataProvider for CachedMarketDataProvider {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
     use rust_decimal::Decimal;
 
@@ -611,6 +658,111 @@ mod tests {
             tick_tx,
             enabled: true,
         })
+    }
+
+    fn et(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(y, mo, d, h, mi, sec)
+            .single()
+            .map(|t| t.with_timezone(&Utc))
+            .expect("valid ET instant")
+    }
+
+    #[test]
+    fn regular_session_is_weekday_0930_to_before_1600_eastern() {
+        // Tuesday 2026-12-08.
+        assert!(
+            !in_regular_session(et(2026, 12, 8, 9, 29, 59)),
+            "pre-market"
+        );
+        assert!(in_regular_session(et(2026, 12, 8, 9, 30, 0)), "the open");
+        assert!(
+            in_regular_session(et(2026, 12, 8, 15, 59, 59)),
+            "last second"
+        );
+        assert!(
+            !in_regular_session(et(2026, 12, 8, 16, 0, 0)),
+            "closing print excluded"
+        );
+        assert!(
+            !in_regular_session(et(2026, 12, 8, 16, 37, 0)),
+            "after-hours"
+        );
+        // Saturday 2026-12-12.
+        assert!(!in_regular_session(et(2026, 12, 12, 11, 0, 0)), "weekend");
+        // Summer time: Monday 2026-07-13 10:00 EDT.
+        assert!(in_regular_session(et(2026, 7, 13, 10, 0, 0)), "EDT session");
+    }
+
+    #[test]
+    fn late_and_after_hours_prints_never_replace_the_held_tick() {
+        let held = LiveTick {
+            price: Money::from_decimal(Decimal::new(64975, 2)),
+            as_of: et(2026, 12, 8, 15, 59, 50),
+        };
+        // Newer in-session print: accepted.
+        assert!(accept_live_trade(Some(&held), et(2026, 12, 8, 15, 59, 55)));
+        // Out-of-sequence print reported late with an earlier timestamp: rejected.
+        assert!(!accept_live_trade(Some(&held), et(2026, 12, 8, 14, 10, 0)));
+        // After-hours print: rejected even though it is newer.
+        assert!(!accept_live_trade(Some(&held), et(2026, 12, 8, 16, 35, 0)));
+        // First print of the day, in session: accepted.
+        assert!(accept_live_trade(None, et(2026, 12, 8, 9, 31, 0)));
+    }
+
+    #[tokio::test]
+    async fn the_official_close_wins_over_the_last_in_session_tick() {
+        use budget_domain::portfolio::{
+            MarketDataError, MarketDataProvider, PriceProvenance, PriceQuote, Ticker,
+        };
+
+        // REST quote after the close: official 649.73, stamped 16:00 ET.
+        struct CloseQuote;
+        #[async_trait::async_trait]
+        impl MarketDataProvider for CloseQuote {
+            async fn quote(&self, _t: &Ticker) -> Result<Option<PriceQuote>, MarketDataError> {
+                Ok(Some(PriceQuote {
+                    price: Money::from_decimal(Decimal::new(64973, 2)),
+                    provenance: PriceProvenance::Market {
+                        source: "finnhub".to_owned(),
+                    },
+                    as_of: et(2026, 12, 8, 16, 0, 0),
+                    daily_change: Some(Money::from_decimal(Decimal::new(557, 2))),
+                    daily_change_pct: None,
+                }))
+            }
+        }
+
+        let hub = sim_hub_for_test();
+        hub.latest
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                "QQQ".to_owned(),
+                LiveTick {
+                    price: Money::from_decimal(Decimal::new(64875, 2)),
+                    as_of: et(2026, 12, 8, 15, 59, 58),
+                },
+            );
+        let provider = CachedMarketDataProvider::new(Arc::new(CloseQuote), Arc::clone(&hub));
+        let ticker = Ticker::try_new("QQQ").expect("valid ticker");
+        let quote = provider
+            .quote(&ticker)
+            .await
+            .expect("quote resolves")
+            .expect("a price");
+        assert_eq!(quote.price, Money::from_decimal(Decimal::new(64973, 2)));
+
+        // During the session a newer tick still overlays the (older) REST quote.
+        let mid = provider.overlay_ws_tick(
+            "QQQ",
+            PriceQuote {
+                as_of: et(2026, 12, 8, 15, 50, 0),
+                ..quote
+            },
+        );
+        assert_eq!(mid.price, Money::from_decimal(Decimal::new(64875, 2)));
     }
 
     #[test]

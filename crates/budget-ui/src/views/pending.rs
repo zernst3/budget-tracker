@@ -65,12 +65,14 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::components::NavBar;
 use crate::services::{
-    CsvScanResultDto, EnvelopeCategoryDto, FundDto, PendingRowDto, TreatmentDto, TriageRequestDto,
-    TriageSuggestionDto, delete_ledger_transaction, get_envelope_summary, get_pending_inbox,
-    list_funds, logout, scan_bank_csv_folder, suggest_pending_triage, sync_plaid_vault_accounts,
-    triage_transaction,
+    CsvScanResultDto, EnvelopeCategoryDto, FundDto, OpenPendingChargeDto, PendingRowDto,
+    TreatmentDto, TriageRequestDto, TriageSuggestionDto, delete_ledger_transaction,
+    get_data_source_modes, get_envelope_summary, get_pending_inbox, list_funds,
+    list_open_pending_charges, logout, scan_bank_csv_folder, suggest_pending_triage,
+    sync_plaid_vault_accounts, triage_transaction,
 };
 use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
+use crate::views::data_source_toggle::{DataSourceSurface, DataSourceToggle};
 use crate::views::ledger::fmt_currency;
 use crate::views::paste_pending_dialog::{PastePendingDialog, format_paste_pending_summary};
 
@@ -148,6 +150,13 @@ struct RowDraft {
     ai_reason: Option<String>,
     /// `true` while this row's submit is in flight (disables its button).
     submitting: bool,
+    /// CSV / Local mode: the open pending charge this closed row settles (empty =
+    /// none; the row is a brand-new charge). Pre-filled from the server's
+    /// deterministic match or Gemini's, always user-confirmable.
+    settles_pending_id: String,
+    /// `true` once the user picked (or cleared) the pending charge by hand, so a
+    /// later auto-fill never overrides their choice.
+    settles_touched: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +221,18 @@ pub fn PendingView() -> Element {
         async move { get_pending_inbox().await }
     });
     let funds = use_resource(move || async move { list_funds().await });
+    // Open pending charges a closed row may settle (empty in Ledger Plaid mode).
+    let open_charges = use_resource(move || {
+        let _ = refresh();
+        async move { list_open_pending_charges().await }
+    });
+    // Ledger data source (m0015). While loading, assume CSV mode; the server
+    // enforces the rule either way.
+    let mut modes_refresh = use_signal(|| 0_u32);
+    let modes = use_resource(move || {
+        let _ = modes_refresh();
+        async move { get_data_source_modes().await }
+    });
     let categories = use_resource(move || async move {
         let (y, m) = current_ym();
         get_envelope_summary(y, m).await
@@ -233,10 +254,11 @@ pub fn PendingView() -> Element {
             match sync_plaid_vault_accounts().await {
                 Ok(r) => {
                     let mut summary = format!(
-                        "Plaid synced {} item(s): {} txn(s) imported ({} dup), {} cash balance(s), {} investment acct(s) ({} holding(s)).",
+                        "Plaid synced {} item(s): {} new txn(s), {} updated, {} removed, {} cash balance(s), {} investment acct(s) ({} holding(s)).",
                         r.items_processed,
                         r.transactions_imported,
-                        r.transactions_skipped_dup,
+                        r.transactions_updated,
+                        r.transactions_removed,
                         r.cash_balances_updated,
                         r.investment_accounts_synced,
                         r.positions_upserted,
@@ -357,6 +379,10 @@ pub fn PendingView() -> Element {
         if rows.is_empty() {
             return;
         }
+        let open_now: Vec<OpenPendingChargeDto> = match &*open_charges.read() {
+            Some(Ok(o)) => o.clone(),
+            _ => Vec::new(),
+        };
 
         // Validate every row's current draft (or default draft) before submitting.
         let mut ready: Vec<(String, TriageRequestDto)> = Vec::new();
@@ -366,7 +392,7 @@ pub fn PendingView() -> Element {
             for row in &rows {
                 let draft = map
                     .entry(row.id.clone())
-                    .or_insert_with(|| default_draft_for_row(row));
+                    .or_insert_with(|| default_draft_for_row(row, &open_now));
                 if draft.submitting {
                     continue;
                 }
@@ -381,6 +407,7 @@ pub fn PendingView() -> Element {
                                 category_id: cat_id,
                                 comment,
                                 treatment,
+                                settles_pending_id: settles_for_submit(row, draft),
                             },
                         ));
                     }
@@ -456,6 +483,16 @@ pub fn PendingView() -> Element {
         Some(Ok(f)) => f.clone(),
         _ => vec![],
     };
+    let open_opts: Vec<OpenPendingChargeDto> = match &*open_charges.read() {
+        Some(Ok(o)) => o.clone(),
+        _ => vec![],
+    };
+    let current_modes = match &*modes.read() {
+        Some(Ok(m)) => Some(*m),
+        _ => None,
+    };
+    // CSV / Local mode unless the user switched the Ledger to Plaid.
+    let csv_mode = !current_modes.is_some_and(|m| m.ledger_plaid);
 
     rsx! {
         div { class: "app-shell",
@@ -465,19 +502,32 @@ pub fn PendingView() -> Element {
             main { class: "page-content",
                 h1 { class: "page-title", "Pending triage" }
 
+                DataSourceToggle {
+                    surface: DataSourceSurface::Ledger,
+                    modes: current_modes,
+                    on_changed: move |_| {
+                        modes_refresh.set(modes_refresh() + 1);
+                        refresh.set(refresh() + 1);
+                    },
+                }
+
                 // -- Import Bank CSV dialog + Gemini Auto-Fill + secondary Folder/Plaid actions --
+                // CSV workarounds show only in CSV / Local mode; Sync Plaid only in
+                // Plaid mode (PROC-HIDE-DEAD-END-1; the server enforces both).
                 div { class: "pull-bar",
-                    button {
-                        r#type: "button",
-                        class: "pull-btn",
-                        onclick: move |_| show_import_dialog.set(true),
-                        "Import Bank CSV"
-                    }
-                    button {
-                        r#type: "button",
-                        class: "pull-btn",
-                        onclick: move |_| show_paste_pending_dialog.set(true),
-                        "Paste Pending"
+                    if csv_mode {
+                        button {
+                            r#type: "button",
+                            class: "pull-btn",
+                            onclick: move |_| show_import_dialog.set(true),
+                            "Import Bank CSV"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "pull-btn",
+                            onclick: move |_| show_paste_pending_dialog.set(true),
+                            "Paste Pending"
+                        }
                     }
                     button {
                         r#type: "button",
@@ -493,25 +543,32 @@ pub fn PendingView() -> Element {
                         onclick: on_triage_all,
                         if *triaging_all.read() { "Triaging All…" } else { "Triage All" }
                     }
-                    button {
-                        r#type: "button",
-                        class: "btn--ghost",
-                        disabled: *scanning_csv.read(),
-                        onclick: on_scan_csv,
-                        if *scanning_csv.read() { "Scanning…" } else { "Scan Folder" }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "btn--ghost",
-                        title: "Sync bank transactions, cash balances, and holdings from pre-stored Key Vault Plaid tokens",
-                        onclick: on_pull,
-                        "Sync Plaid"
+                    if csv_mode {
+                        button {
+                            r#type: "button",
+                            class: "btn--ghost",
+                            disabled: *scanning_csv.read(),
+                            onclick: on_scan_csv,
+                            if *scanning_csv.read() { "Scanning…" } else { "Scan Folder" }
+                        }
+                    } else {
+                        button {
+                            r#type: "button",
+                            class: "btn--ghost",
+                            title: "Sync bank transactions, cash balances, and holdings from pre-stored Key Vault Plaid tokens",
+                            onclick: on_pull,
+                            "Sync Plaid"
+                        }
                     }
                     {
                         match &*pull_status.read() {
+                            None if csv_mode => rsx! {
+                                span { class: "pull-status",
+                                    "Click Import Bank CSV to upload bank/card CSV statements (auto-deduplicated). Closed charges are auto-matched to your pending ones below." }
+                            },
                             None => rsx! {
                                 span { class: "pull-status",
-                                    "Click Import Bank CSV to upload bank/card CSV statements (auto-deduplicated)." }
+                                    "Click Sync Plaid to pull bank transactions. When a pending charge settles, the settled charge replaces it and keeps your category." }
                             },
                             Some(Ok(msg)) => rsx! {
                                 span { class: "pull-status pull-status--ok", role: "status", "{msg}" }
@@ -551,20 +608,26 @@ pub fn PendingView() -> Element {
                             p { class: "text-muted",
                                 "Nothing to triage. Pull to ingest new transactions." }
                         },
-                        Some(Ok(rows)) => rsx! {
-                            div { class: "inbox",
-                                for row in rows.iter() {
-                                    PendingRowCard {
-                                        key: "{row.id}",
-                                        row: row.clone(),
-                                        categories: category_opts.clone(),
-                                        funds: fund_opts.clone(),
-                                        drafts,
-                                        refresh,
+                        Some(Ok(rows)) => {
+                            let suggested_claims = suggested_pending_claims(rows, &open_opts);
+                            rsx! {
+                                div { class: "inbox",
+                                    for row in rows.iter() {
+                                        PendingRowCard {
+                                            key: "{row.id}",
+                                            row: row.clone(),
+                                            categories: category_opts.clone(),
+                                            funds: fund_opts.clone(),
+                                            open_charges: open_opts.clone(),
+                                            suggested_claims: suggested_claims.clone(),
+                                            csv_mode,
+                                            drafts,
+                                            refresh,
+                                        }
                                     }
                                 }
                             }
-                        },
+                        }
                     }
                 }
             }
@@ -581,6 +644,14 @@ fn PendingRowCard(
     row: PendingRowDto,
     categories: Vec<EnvelopeCategoryDto>,
     funds: Vec<FundDto>,
+    /// Open pending charges this row may settle (CSV / Local mode only).
+    open_charges: Vec<OpenPendingChargeDto>,
+    /// Server-suggested settlement per closed row (row id -> pending id). Rows the
+    /// user has not touched have no draft yet, so their suggestion still claims
+    /// the charge and must be hidden from every other row's picker.
+    suggested_claims: HashMap<String, String>,
+    /// `true` in CSV / Local mode: show the pending-charge picker and Delete.
+    csv_mode: bool,
     /// The shared draft map (keyed by transaction id).
     drafts: Signal<HashMap<String, RowDraft>>,
     /// The inbox refresh token; bumped after a successful triage so the row drops
@@ -596,7 +667,7 @@ fn PendingRowCard(
     // than adds to income). This is a UI suggestion only — the server never auto-sets
     // is_transfer / income_kind; the user confirms (or switches) and the actual
     // mutation happens on Triage.
-    let default_draft = default_draft_for_row(&row);
+    let default_draft = default_draft_for_row(&row, &open_charges);
     let draft = drafts
         .read()
         .get(&txn_id)
@@ -649,13 +720,42 @@ fn PendingRowCard(
             .months = e.value();
     };
 
+    // -- Pending-charge picker (CSV / Local mode, closed rows only) --
+    let mut match_query = use_signal(String::new);
+    let id_settle = txn_id.clone();
+    let def_settle = default_draft.clone();
+    let open_for_settle = open_charges.clone();
+    let on_settles = move |e: FormEvent| {
+        let mut map = drafts_w.write();
+        let entry = map
+            .entry(id_settle.clone())
+            .or_insert_with(|| def_settle.clone());
+        apply_pending_choice(entry, &e.value(), &open_for_settle);
+    };
+    let show_picker = csv_mode && !row.is_pending && !open_charges.is_empty();
+    let claimed_elsewhere = claimed_by_other_rows(&txn_id, &drafts.read(), &suggested_claims);
+    let picker_options = if show_picker {
+        filter_pending_candidates(
+            &row,
+            &open_charges,
+            &match_query.read(),
+            &draft.settles_pending_id,
+            &claimed_elsewhere,
+        )
+    } else {
+        Vec::new()
+    };
+    let auto_matched = !draft.settles_touched && !draft.settles_pending_id.is_empty();
+
     // -- Submit: validate the draft -> map to TreatmentDto -> triage_transaction --
     let id_submit = txn_id.clone();
     let def_submit = default_draft;
+    let row_submit = row.clone();
     let mut refresh_w = refresh;
     let on_submit = move |_| {
         let id = id_submit.clone();
         let fallback_draft = def_submit.clone();
+        let row_submit = row_submit.clone();
         spawn(async move {
             // Read + validate the current draft (preserving pre-selected Transfer
             // / CountAsIncome defaults even if the user clicked Triage directly).
@@ -694,6 +794,7 @@ fn PendingRowCard(
                 category_id,
                 comment,
                 treatment: treatment_dto,
+                settles_pending_id: settles_for_submit(&row_submit, &current),
             };
             match triage_transaction(req).await {
                 Ok(_) => {
@@ -904,19 +1005,64 @@ fn PendingRowCard(
                     }
                 }
 
-                // Submit & Delete.
+                // Submit & Delete (Delete is a CSV / Local-mode workaround).
                 button {
                     class: "triage-btn",
                     disabled: draft.submitting,
                     onclick: on_submit,
                     if draft.submitting { "Triaging…" } else { "Triage" }
                 }
-                button {
-                    r#type: "button",
-                    class: "btn--ghost",
-                    disabled: draft.submitting,
-                    onclick: on_delete,
-                    "Delete"
+                if csv_mode {
+                    button {
+                        r#type: "button",
+                        class: "btn--ghost",
+                        disabled: draft.submitting,
+                        onclick: on_delete,
+                        "Delete"
+                    }
+                }
+
+                // BUDGET-NO-DOUBLE-CHARGE-1: which already-recorded pending charge
+                // this closed charge settles. Triage removes (or links) it in the
+                // same unit of work so the purchase counts exactly once.
+                if show_picker {
+                    div { class: "pending-match",
+                        label { class: "field-label",
+                            "Find pending charge"
+                            input {
+                                style: "min-width: 200px;",
+                                r#type: "search",
+                                value: "{match_query}",
+                                placeholder: "merchant, amount, or date",
+                                oninput: move |e: FormEvent| match_query.set(e.value()),
+                            }
+                        }
+                        label { class: "field-label",
+                            "Settles pending charge"
+                            select {
+                                style: "min-width: 280px;",
+                                value: "{draft.settles_pending_id}",
+                                onchange: on_settles,
+                                option {
+                                    value: "",
+                                    selected: draft.settles_pending_id.is_empty(),
+                                    "— none (new charge) —"
+                                }
+                                for c in picker_options.iter() {
+                                    option {
+                                        key: "{c.id}",
+                                        value: "{c.id}",
+                                        selected: draft.settles_pending_id == c.id,
+                                        "{pending_option_label(c)}"
+                                    }
+                                }
+                            }
+                        }
+                        if auto_matched {
+                            span { class: "pending-match__hint",
+                                "Auto-matched — the pending charge is removed when you Triage. Pick “none” if this is a new charge." }
+                        }
+                    }
                 }
             }
 
@@ -1003,9 +1149,10 @@ fn validate_draft(draft: &RowDraft) -> Option<(Option<String>, TreatmentDto, Opt
 }
 
 /// Compute the initial draft for an untouched pending row, honoring server-side
-/// transfer and cashback/points income hints.
-fn default_draft_for_row(row: &PendingRowDto) -> RowDraft {
-    RowDraft {
+/// transfer and cashback/points income hints and, for a closed row, the server's
+/// suggested pending-charge match (whose category / note fill the gaps).
+fn default_draft_for_row(row: &PendingRowDto, open_charges: &[OpenPendingChargeDto]) -> RowDraft {
+    let mut draft = RowDraft {
         treatment: if row.suggested_transfer {
             TreatmentChoice::Transfer
         } else if row.suggested_income {
@@ -1014,7 +1161,137 @@ fn default_draft_for_row(row: &PendingRowDto) -> RowDraft {
             TreatmentChoice::PayDirectly
         },
         ..Default::default()
+    };
+    if !row.is_pending
+        && let Some(match_id) = &row.suggested_pending_match_id
+        && open_charges.iter().any(|c| &c.id == match_id)
+    {
+        apply_pending_choice(&mut draft, match_id, open_charges);
+        // A server suggestion is not a user choice: a later auto-fill may refine it.
+        draft.settles_touched = false;
     }
+    draft
+}
+
+/// Record the user's (or a suggestion's) pending-charge choice on a draft and copy
+/// that charge's category and note into the draft where the draft has none yet.
+fn apply_pending_choice(draft: &mut RowDraft, choice: &str, open_charges: &[OpenPendingChargeDto]) {
+    draft.settles_pending_id = choice.to_owned();
+    draft.settles_touched = true;
+    draft.error = None;
+    let Some(charge) = open_charges.iter().find(|c| c.id == choice) else {
+        return;
+    };
+    if draft.category_id.is_empty()
+        && let Some(cat) = &charge.category_id
+        && matches!(
+            draft.treatment,
+            TreatmentChoice::PayDirectly
+                | TreatmentChoice::PayFromSavings
+                | TreatmentChoice::SpreadOverMonths
+        )
+    {
+        draft.category_id.clone_from(cat);
+    }
+    if draft.comment.trim().is_empty()
+        && let Some(note) = &charge.comment
+    {
+        draft.comment.clone_from(note);
+    }
+}
+
+/// The `settles_pending_id` to send for a row: only closed rows settle anything,
+/// and an empty choice means "new charge".
+fn settles_for_submit(row: &PendingRowDto, draft: &RowDraft) -> Option<String> {
+    if row.is_pending || draft.settles_pending_id.trim().is_empty() {
+        None
+    } else {
+        Some(draft.settles_pending_id.clone())
+    }
+}
+
+/// Picker options for one closed row: open charges matching the search text (by
+/// merchant, amount, or date), excluding the row itself and charges another row
+/// already claims, closest amount first. The current selection is always kept.
+/// Row id -> server-suggested pending charge id, for closed rows whose suggestion
+/// is still an open charge. Mirrors the pre-selection in [`default_draft_for_row`].
+fn suggested_pending_claims(
+    rows: &[PendingRowDto],
+    open_charges: &[OpenPendingChargeDto],
+) -> HashMap<String, String> {
+    rows.iter()
+        .filter(|r| !r.is_pending)
+        .filter_map(|r| {
+            r.suggested_pending_match_id
+                .as_ref()
+                .filter(|m| open_charges.iter().any(|c| &c.id == *m))
+                .map(|m| (r.id.clone(), m.clone()))
+        })
+        .collect()
+}
+
+/// Pending charges already claimed by a row other than `txn_id`: an explicit draft
+/// choice wins; a row with no draft yet still claims its server suggestion.
+fn claimed_by_other_rows(
+    txn_id: &str,
+    drafts: &HashMap<String, RowDraft>,
+    suggested_claims: &HashMap<String, String>,
+) -> HashSet<String> {
+    let from_drafts = drafts
+        .iter()
+        .filter(|(id, _)| id.as_str() != txn_id)
+        .map(|(_, d)| d.settles_pending_id.clone())
+        .filter(|s| !s.is_empty());
+    let from_suggestions = suggested_claims
+        .iter()
+        .filter(|(id, _)| id.as_str() != txn_id && !drafts.contains_key(id.as_str()))
+        .map(|(_, pending_id)| pending_id.clone());
+    from_drafts.chain(from_suggestions).collect()
+}
+
+fn filter_pending_candidates(
+    row: &PendingRowDto,
+    open_charges: &[OpenPendingChargeDto],
+    query: &str,
+    selected: &str,
+    claimed_elsewhere: &HashSet<String>,
+) -> Vec<OpenPendingChargeDto> {
+    let needle = query.trim().to_lowercase();
+    let mut out: Vec<OpenPendingChargeDto> = open_charges
+        .iter()
+        .filter(|c| c.id != row.id)
+        .filter(|c| c.id == selected || !claimed_elsewhere.contains(&c.id))
+        .filter(|c| {
+            c.id == selected
+                || needle.is_empty()
+                || c.description.to_lowercase().contains(&needle)
+                || c.date.contains(&needle)
+                || c.amount
+                    .abs()
+                    .to_string()
+                    .contains(needle.trim_start_matches(['$', '-']))
+        })
+        .cloned()
+        .collect();
+    out.sort_by_key(|c| {
+        (
+            (c.amount.abs() - row.amount.abs()).abs().as_decimal(),
+            c.date.clone(),
+        )
+    });
+    out
+}
+
+/// One picker option label: date · amount · merchant (status).
+fn pending_option_label(c: &OpenPendingChargeDto) -> String {
+    let desc: String = c.description.chars().take(48).collect();
+    format!(
+        "{} · {} · {} ({})",
+        c.date,
+        fmt_currency(c.amount),
+        desc,
+        c.status
+    )
 }
 
 /// Apply Gemini (or mock heuristic) triage suggestions into the local `drafts`
@@ -1078,6 +1355,11 @@ fn apply_suggestions_to_drafts(
         {
             entry.comment.clone_from(comment);
         }
+        if !entry.settles_touched
+            && let Some(match_id) = &s.matched_pending_id
+        {
+            entry.settles_pending_id.clone_from(match_id);
+        }
         entry.ai_reason.clone_from(&s.reason);
         entry.error = None;
         applied += 1;
@@ -1108,9 +1390,13 @@ mod tests {
     // established test pattern in this crate (see `services::ledger` tests).
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+    use std::collections::{HashMap, HashSet};
+
     use super::{
-        PendingRowDto, RowDraft, TreatmentChoice, TreatmentDto, TriageSuggestionDto,
-        apply_suggestions_to_drafts, default_draft_for_row, validate_draft,
+        OpenPendingChargeDto, PendingRowDto, RowDraft, TreatmentChoice, TreatmentDto,
+        TriageSuggestionDto, apply_pending_choice, apply_suggestions_to_drafts,
+        claimed_by_other_rows, default_draft_for_row, filter_pending_candidates,
+        settles_for_submit, validate_draft,
     };
 
     #[test]
@@ -1293,8 +1579,9 @@ mod tests {
             suggested_transfer: true,
             suggested_income: false,
             is_pending: false,
+            suggested_pending_match_id: None,
         };
-        let draft = default_draft_for_row(&row);
+        let draft = default_draft_for_row(&row, &[]);
         let (cat, treatment, _) = validate_draft(&draft).expect("pre-selected transfer validates");
         assert!(cat.is_none());
         assert_eq!(treatment, TreatmentDto::Transfer);
@@ -1322,6 +1609,7 @@ mod tests {
                 },
                 comment: Some("AI note".to_owned()),
                 reason: Some("Large non-rent expense — spread over 4 months".to_owned()),
+                matched_pending_id: None,
             },
             TriageSuggestionDto {
                 transaction_id: "tx-cc".to_owned(),
@@ -1329,6 +1617,7 @@ mod tests {
                 treatment: TreatmentDto::Transfer,
                 comment: None,
                 reason: Some("Card payment".to_owned()),
+                matched_pending_id: None,
             },
         ];
 
@@ -1354,5 +1643,155 @@ mod tests {
         let cc = drafts.get("tx-cc").expect("cc draft");
         assert_eq!(cc.treatment, TreatmentChoice::Transfer);
         assert!(cc.category_id.is_empty());
+    }
+
+    fn closed_row(id: &str, cents: i64, suggested: Option<&str>) -> PendingRowDto {
+        PendingRowDto {
+            id: id.to_owned(),
+            date: "2026-12-05".to_owned(),
+            amount: budget_domain::Money::from_minor(cents),
+            description: "AMZN Mktp US".to_owned(),
+            account_id: None,
+            account_label: None,
+            suggested_transfer: false,
+            suggested_income: false,
+            is_pending: false,
+            suggested_pending_match_id: suggested.map(str::to_owned),
+        }
+    }
+
+    fn open_charge(id: &str, cents: i64, desc: &str, cat: Option<&str>) -> OpenPendingChargeDto {
+        OpenPendingChargeDto {
+            id: id.to_owned(),
+            date: "2026-12-03".to_owned(),
+            amount: budget_domain::Money::from_minor(cents),
+            description: desc.to_owned(),
+            status: "pending".to_owned(),
+            category_id: cat.map(str::to_owned),
+            comment: Some("USB-C cable".to_owned()),
+        }
+    }
+
+    #[test]
+    fn suggested_match_prefills_settlement_category_and_note() {
+        let row = closed_row("tx-1", -2_399, Some("p-1"));
+        let open = vec![open_charge("p-1", -2_399, "Amazon order", Some("cat-shop"))];
+        let draft = default_draft_for_row(&row, &open);
+        assert_eq!(draft.settles_pending_id, "p-1");
+        assert!(!draft.settles_touched, "a suggestion is not a user choice");
+        assert_eq!(draft.category_id, "cat-shop");
+        assert_eq!(draft.comment, "USB-C cable");
+        assert_eq!(settles_for_submit(&row, &draft).as_deref(), Some("p-1"));
+    }
+
+    #[test]
+    fn stale_or_pending_row_suggestions_are_ignored() {
+        // Suggested id no longer open -> nothing pre-selected.
+        let row = closed_row("tx-1", -2_399, Some("gone"));
+        let draft = default_draft_for_row(&row, &[]);
+        assert!(draft.settles_pending_id.is_empty());
+
+        // A row that is itself pending never settles another charge.
+        let mut pending_row = closed_row("tx-2", -2_399, Some("p-1"));
+        pending_row.is_pending = true;
+        let open = vec![open_charge("p-1", -2_399, "Amazon order", None)];
+        let draft = default_draft_for_row(&pending_row, &open);
+        assert!(draft.settles_pending_id.is_empty());
+        let mut forced = draft;
+        forced.settles_pending_id = "p-1".to_owned();
+        assert!(settles_for_submit(&pending_row, &forced).is_none());
+    }
+
+    #[test]
+    fn choosing_none_clears_the_settlement_and_marks_it_touched() {
+        let row = closed_row("tx-1", -2_399, Some("p-1"));
+        let open = vec![open_charge("p-1", -2_399, "Amazon order", None)];
+        let mut draft = default_draft_for_row(&row, &open);
+        apply_pending_choice(&mut draft, "", &open);
+        assert!(draft.settles_pending_id.is_empty());
+        assert!(draft.settles_touched);
+        assert!(settles_for_submit(&row, &draft).is_none());
+    }
+
+    #[test]
+    fn auto_fill_never_overrides_a_hand_picked_pending_charge() {
+        let mut drafts = std::collections::HashMap::new();
+        drafts.insert(
+            "tx-1".to_owned(),
+            RowDraft {
+                settles_pending_id: String::new(),
+                settles_touched: true,
+                ..Default::default()
+            },
+        );
+        let suggestions = vec![TriageSuggestionDto {
+            transaction_id: "tx-1".to_owned(),
+            category_id: None,
+            treatment: TreatmentDto::PayDirectly,
+            comment: None,
+            reason: None,
+            matched_pending_id: Some("p-1".to_owned()),
+        }];
+        let active: std::collections::HashSet<String> = ["tx-1".to_owned()].into_iter().collect();
+        apply_suggestions_to_drafts(&mut drafts, &suggestions, &active);
+        assert!(drafts["tx-1"].settles_pending_id.is_empty());
+    }
+
+    #[test]
+    fn untouched_suggestions_claim_charges_until_the_row_has_a_draft() {
+        let suggested: HashMap<String, String> = [
+            ("row-a".to_owned(), "p-1".to_owned()),
+            ("row-b".to_owned(), "p-2".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let mut drafts: HashMap<String, RowDraft> = HashMap::new();
+
+        // Untouched: row-b's suggestion is claimed from row-a's view, never its own.
+        let from_a = claimed_by_other_rows("row-a", &drafts, &suggested);
+        assert_eq!(from_a, ["p-2".to_owned()].into_iter().collect());
+
+        // Once row-b has a draft, its explicit choice wins (here: "none").
+        drafts.insert("row-b".to_owned(), RowDraft::default());
+        assert!(claimed_by_other_rows("row-a", &drafts, &suggested).is_empty());
+
+        // A draft that picked a different charge claims that one instead.
+        drafts.insert(
+            "row-b".to_owned(),
+            RowDraft {
+                settles_pending_id: "p-9".to_owned(),
+                ..Default::default()
+            },
+        );
+        let from_a = claimed_by_other_rows("row-a", &drafts, &suggested);
+        assert_eq!(from_a, ["p-9".to_owned()].into_iter().collect());
+    }
+
+    #[test]
+    fn picker_filters_by_text_hides_claimed_charges_and_sorts_by_amount() {
+        let row = closed_row("tx-1", -2_399, None);
+        let open = vec![
+            open_charge("p-far", -9_000, "Amazon order big", None),
+            open_charge("p-near", -2_399, "Amazon order cable", None),
+            open_charge("p-coffee", -500, "Blue Bottle", None),
+            open_charge("p-claimed", -2_399, "Amazon dup", None),
+        ];
+        let claimed: HashSet<String> = ["p-claimed".to_owned()].into_iter().collect();
+
+        let all = filter_pending_candidates(&row, &open, "", "", &claimed);
+        let ids: Vec<&str> = all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["p-near", "p-coffee", "p-far"]);
+
+        let amazon = filter_pending_candidates(&row, &open, "amazon", "", &claimed);
+        assert_eq!(amazon.len(), 2);
+
+        let by_amount = filter_pending_candidates(&row, &open, "$5.00", "", &claimed);
+        assert_eq!(by_amount.len(), 1);
+        assert_eq!(by_amount[0].id, "p-coffee");
+
+        // The current selection is always offered even if the filter would hide it.
+        let kept = filter_pending_candidates(&row, &open, "zzz", "p-far", &claimed);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "p-far");
     }
 }
