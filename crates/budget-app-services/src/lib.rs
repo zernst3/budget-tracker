@@ -9,6 +9,7 @@
 //!
 //! Services land in build step 3+ (see `.build-progress.md`).
 
+pub mod account_snapshots;
 pub mod amazon_email;
 pub mod auth;
 pub mod carryover;
@@ -20,14 +21,17 @@ pub mod expected_expense;
 pub mod fund;
 pub mod historical_backfill;
 pub mod income;
+pub mod ledger_cash_flow;
 pub mod month_lifecycle;
 pub mod onboarding;
 pub mod plaid_sync;
 pub mod portfolio_drip;
 pub mod portfolio_review;
 pub mod portfolio_snapshot;
+pub mod retirement;
 pub mod triage;
 
+pub use account_snapshots::{AccountSnapshotService, SnapshotOutcome, home_date};
 pub use auth::{AuthService, CodeDelivery, LoginCodeService};
 pub use carryover::{CarryoverService, RowChange, row_net_contribution};
 pub use config::DeficitFinancingConfig;
@@ -49,6 +53,7 @@ pub use income::{
     ConfigDrivenIncomeExpectation, FixedExpectation, IncomeExpectation, IncomeSurplusRouter,
     IncomeSurplusRouting, SemimonthlyFixedExpectation, UnwiredIncomeStub,
 };
+pub use ledger_cash_flow::trailing_ledger_cash_flow;
 pub use month_lifecycle::{MonthLifecycleService, net_leftover};
 pub use onboarding::{
     BufferOpeningBalance, CategoryOpeningCharge, OnboardingInput, OnboardingReport,
@@ -63,4 +68,7 @@ pub use portfolio_drip::{
 pub use portfolio_review::GeneratePortfolioReview;
 pub use portfolio_review::reconcile::{MONEY_BAND, PERCENT_TOLERANCE, ReconcileResult, reconcile};
 pub use portfolio_snapshot::{assemble_snapshot, assemble_snapshot_with_drip, price_position};
+pub use retirement::{
+    InvestmentAccountRow, ProfileInput, RetirementGoalsService, investment_account_rows,
+};
 pub use triage::{PendingTransaction, Treatment, TriageInput, TriageOutcome, TriageService};
