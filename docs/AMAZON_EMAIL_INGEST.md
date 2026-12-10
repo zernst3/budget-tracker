@@ -11,8 +11,9 @@ Amazon emails the owner for every order and shipment. The owner is moving the Am
 ## Flow
 
 1. **Gmail filter**, after the Amazon account's email has moved to Gmail: from Amazon, with subject matching order, shipment, cancellation or refund emails, forward to the budget address.
-   - Gmail sends a **confirmation email with a code** to a new forwarding address before it forwards anything.
-   - The endpoint must recognise that message (from Gmail's forwarding-noreply sender) and show it to the owner on `/pending`, not parse it as an order.
+   - **One-time setup only.** Gmail sends a single confirmation email with a code to a new forwarding address before it forwards anything. The owner types that code into Gmail's settings once, and forwarding is automatic from then on.
+   - The endpoint recognises that one message (from Gmail's forwarding-noreply sender) and shows the code on `/pending`, because nobody reads the budget address's inbox. It is never parsed as an order.
+   - After setup, ingest needs no action from the owner apart from triage.
 2. **Mailgun inbound route** on `mg.zachary-ernst.dev`, using a hard-to-guess local part (e.g. `amazon-<random>@mg.zachary-ernst.dev`). It POSTs to `https://budget.zachary-ernst.dev/api/ingest/amazon`. This is the same pattern as the itinerary app's `/api/ingest`.
 3. **Endpoint checks**, rejecting the mail if any fail:
    - **Mailgun signature:** timestamp + token + HMAC with the webhook signing key, read from Key Vault. The itinerary app's signing key could move to the shared vault.
