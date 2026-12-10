@@ -111,7 +111,16 @@ fn AccountRow(row: CashAccountDto) -> Element {
                 }
             }
             td { class: "amount", "{money_cell(row.posted)}" }
-            td { class: "amount col-opt", "{fmt_currency(row.pending_out)}" }
+            td { class: "amount col-opt",
+                "{fmt_currency(row.pending_out)}"
+                if row.pending_out_listed > row.pending_out {
+                    div {
+                        class: "cell-sub",
+                        title: "Plaid still lists these as pending, but the bank's balance already has them taken out, so they are not subtracted again",
+                        "{fmt_currency(row.pending_out_listed - row.pending_out)} listed pending, already in the bank's balance"
+                    }
+                }
+            }
             td { class: "amount col-opt",
                 "{fmt_currency(row.pending_in)}"
             }
@@ -188,7 +197,9 @@ fn AccountsSection(dto: CashFlowDto) -> Element {
                 }
                 p { class: "text-muted",
                     "Pending in is shown but never counted: a deposit is not yours to spend until it posts. "
-                    "\"Computed\" means the bank gave no available figure, so it is posted minus pending out."
+                    "\"Computed\" means the bank gave no available figure, so it is posted minus pending out. "
+                    "When the bank does give one, pending out is what the bank is still holding (posted minus available): "
+                    "a charge the bank has already taken out is not counted twice while Plaid still lists it as pending."
                 }
                 if t.accounts_without_balance > 0 {
                     p { class: "text-muted",

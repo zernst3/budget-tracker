@@ -61,8 +61,11 @@ pub struct CashAccountDto {
     pub label: String,
     /// Posted balance; `None` when none is on file.
     pub posted: Option<Money>,
-    /// Pending money out (positive).
+    /// Pending money out not yet in the bank's balance (positive): what
+    /// "after pending clears" subtracts.
     pub pending_out: Money,
+    /// The listed pending rows' money out (positive), counted or not.
+    pub pending_out_listed: Money,
     /// Pending money in (positive); shown, never counted.
     pub pending_in: Money,
     /// Available; `None` when no balance is on file.
@@ -368,6 +371,7 @@ mod server_impl {
             label: r.label.clone(),
             posted: r.posted,
             pending_out: r.pending_out,
+            pending_out_listed: r.pending_out_listed,
             pending_in: r.pending_in,
             available: r.available,
             available_computed: r.available_source == Some(AvailableSource::Computed),
