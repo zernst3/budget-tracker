@@ -21,6 +21,7 @@ mod portfolio_review;
 mod pre_plaid_pending;
 mod retirement_accounts;
 mod retirement_goals_card;
+mod retirement_projections;
 mod review_market_news;
 mod split_hold;
 
