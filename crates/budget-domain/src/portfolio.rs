@@ -437,6 +437,10 @@ pub struct PortfolioSnapshot {
     /// defaults to empty for snapshots stored before it existed.
     #[serde(default)]
     pub news: Vec<crate::market_news::NewsItem>,
+    /// Market-wide headlines of the same window (rates, legislation, oil,
+    /// conflicts), NON-citable context offered only as possible causes.
+    #[serde(default)]
+    pub market_news: Vec<crate::market_news::MarketHeadline>,
 }
 
 // ===========================================================================

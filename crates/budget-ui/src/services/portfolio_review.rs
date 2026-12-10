@@ -336,6 +336,9 @@ pub struct ReviewResultDto {
     /// linked so the owner can read each one.
     #[serde(default)]
     pub news: Vec<ReviewNewsDto>,
+    /// The market-wide headlines the review was given (ticker is empty).
+    #[serde(default)]
+    pub market_news: Vec<ReviewNewsDto>,
     /// Google Search research for holdings that moved with no headline: shown
     /// unmodified, in its own block, with its Search Suggestions (Google's
     /// terms for grounded results). `None` when nothing was researched.
@@ -1212,6 +1215,19 @@ pub fn review_run_to_dto(run: &budget_domain::portfolio::ReviewRun) -> ReviewRes
                 source: n.source.clone(),
                 url: n.url.clone(),
                 published_at: n.published_at.to_rfc3339(),
+            })
+            .collect(),
+        market_news: run
+            .snapshot
+            .market_news
+            .iter()
+            .map(|h| ReviewNewsDto {
+                ticker: String::new(),
+                id: h.id.clone(),
+                headline: h.headline.clone(),
+                source: h.source.clone(),
+                url: h.url.clone(),
+                published_at: h.published_at.to_rfc3339(),
             })
             .collect(),
         web_research: None,
@@ -2752,6 +2768,7 @@ mod tests {
             },
             total_invested: Money::from_minor(total_invested_cents),
             captured_at: Utc::now(),
+            market_news: Vec::new(),
             news: Vec::new(),
         }
     }

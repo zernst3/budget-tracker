@@ -26,7 +26,10 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 
 use budget_domain::ids::{ReviewRunId, UserId};
-use budget_domain::market_news::{MAX_HEADLINES_PER_TICKER, NewsItem, NewsSource, pick_headlines};
+use budget_domain::market_news::{
+    MAX_HEADLINES_PER_TICKER, MAX_MARKET_HEADLINES, MarketHeadline, NewsItem, NewsSource,
+    pick_headlines, pick_market_headlines,
+};
 use budget_domain::portfolio::{
     AdvisorError, AdvisorOutput, CashBalanceSource, InvestmentAdvisor, MarketDataProvider,
     PortfolioSnapshot, PositionSource, PriceProvenance, ReviewRun, ReviewTerminalState,
@@ -92,6 +95,18 @@ async fn same_day_news(
             .then(a.id.cmp(&b.id))
     });
     found
+}
+
+/// The market-wide headlines of the window (the Fed, Congress, oil, conflicts).
+/// A failed fetch leaves none; the review still runs.
+async fn market_headlines(news: &dyn NewsSource, now: DateTime<Utc>) -> Vec<MarketHeadline> {
+    match news.market_news().await {
+        Ok(items) => pick_market_headlines(items, now, MAX_MARKET_HEADLINES),
+        Err(e) => {
+            tracing::warn!(error = %e, "review: market news fetch failed");
+            Vec::new()
+        }
+    }
 }
 
 /// The portfolio-review use-case (`§Phase 5`). Holds only ports.
@@ -222,7 +237,13 @@ impl GeneratePortfolioReview {
 
         // 3b. Same-day news for the market-priced holdings (non-citable context).
         if let Some(news) = &self.news {
-            snapshot.news = same_day_news(news.as_ref(), &snapshot, now).await;
+            // Independent fetches run together (`ARCH-PARALLEL-INDEPENDENT-1`).
+            let (ticker_news, market_news) = futures::join!(
+                same_day_news(news.as_ref(), &snapshot, now),
+                market_headlines(news.as_ref(), now),
+            );
+            snapshot.news = ticker_news;
+            snapshot.market_news = market_news;
         }
 
         // 4. The model call, latency-measured.

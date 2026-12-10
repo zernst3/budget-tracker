@@ -11,17 +11,22 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 
 use budget_domain::auth::SecretVault;
-use budget_domain::market_news::{NewsItem, NewsSource};
+use budget_domain::market_news::{MarketHeadline, NewsItem, NewsSource};
 use budget_domain::portfolio::{MarketDataError, Ticker};
 
 use super::finnhub::FINNHUB_API_KEY_SECRET;
 
 /// The Finnhub company-news endpoint.
 const FINNHUB_NEWS_BASE: &str = "https://finnhub.io/api/v1/company-news";
+
+/// The Finnhub general market news feed (`/news?category=general`), confirmed
+/// live 2026-12-10: the latest ~100 items with the same fields as company news
+/// (Reuters/CNBC: the Fed, Congress, oil, conflicts).
+const FINNHUB_MARKET_NEWS_URL: &str = "https://finnhub.io/api/v1/news?category=general";
 
 /// One Finnhub news item (only the fields we use).
 #[derive(Debug, Deserialize)]
@@ -45,6 +50,7 @@ pub struct FinnhubNews {
     vault: Arc<dyn SecretVault>,
     http: reqwest::Client,
     base_url: String,
+    market_url: String,
 }
 
 impl FinnhubNews {
@@ -65,33 +71,20 @@ impl FinnhubNews {
             vault,
             http,
             base_url,
+            market_url: FINNHUB_MARKET_NEWS_URL.to_owned(),
         }
     }
-}
 
-#[async_trait]
-impl NewsSource for FinnhubNews {
-    async fn company_news(
-        &self,
-        ticker: &Ticker,
-        from: NaiveDate,
-        to: NaiveDate,
-    ) -> Result<Vec<NewsItem>, MarketDataError> {
+    /// GET `url` with the key header; the body on success.
+    async fn get_body(&self, url: &str) -> Result<String, MarketDataError> {
         let api_key = self
             .vault
             .get_secret(FINNHUB_API_KEY_SECRET)
             .await
             .map_err(|e| MarketDataError::SecretVault(e.to_string()))?;
-        // A `Ticker` is validated (letters, digits, '.', '-') and the dates are
-        // `YYYY-MM-DD`, so none needs URL-encoding (same shape as the quote URL).
-        let url = format!(
-            "{base}?symbol={symbol}&from={from}&to={to}",
-            base = self.base_url,
-            symbol = ticker.as_str(),
-        );
         let response = self
             .http
-            .get(&url)
+            .get(url)
             .header("X-Finnhub-Token", api_key.as_str())
             .send()
             .await
@@ -105,11 +98,47 @@ impl NewsSource for FinnhubNews {
         if !status.is_success() {
             return Err(MarketDataError::Api(format!("finnhub news http {status}")));
         }
-        let body = response
+        response
             .text()
             .await
-            .map_err(|e| MarketDataError::Api(format!("finnhub news body read failed: {e}")))?;
+            .map_err(|e| MarketDataError::Api(format!("finnhub news body read failed: {e}")))
+    }
+}
+
+#[async_trait]
+impl NewsSource for FinnhubNews {
+    async fn company_news(
+        &self,
+        ticker: &Ticker,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<NewsItem>, MarketDataError> {
+        // A `Ticker` is validated (letters, digits, '.', '-') and the dates are
+        // `YYYY-MM-DD`, so none needs URL-encoding (same shape as the quote URL).
+        let url = format!(
+            "{base}?symbol={symbol}&from={from}&to={to}",
+            base = self.base_url,
+            symbol = ticker.as_str(),
+        );
+        let body = self.get_body(&url).await?;
         parse_finnhub_news(&body, ticker)
+    }
+
+    async fn market_news(&self) -> Result<Vec<MarketHeadline>, MarketDataError> {
+        let body = self.get_body(&self.market_url).await?;
+        Ok(parse_finnhub_news_items(&body)?
+            .into_iter()
+            .map(
+                |(id, headline, summary, source, url, published_at)| MarketHeadline {
+                    id,
+                    headline,
+                    summary,
+                    source,
+                    url,
+                    published_at,
+                },
+            )
+            .collect())
     }
 }
 
@@ -119,6 +148,31 @@ impl NewsSource for FinnhubNews {
 /// # Errors
 /// [`MarketDataError::Api`] if the body is not a JSON array of news items.
 fn parse_finnhub_news(body: &str, ticker: &Ticker) -> Result<Vec<NewsItem>, MarketDataError> {
+    Ok(parse_finnhub_news_items(body)?
+        .into_iter()
+        .map(
+            |(id, headline, summary, source, url, published_at)| NewsItem {
+                ticker: ticker.clone(),
+                id,
+                headline,
+                summary,
+                source,
+                url,
+                published_at,
+            },
+        )
+        .collect())
+}
+
+/// One parsed item: `(id, headline, summary, source, url, published_at)`.
+type ParsedItem = (String, String, String, String, String, DateTime<Utc>);
+
+/// Parse a Finnhub news array (company or general feed: same item shape),
+/// dropping undated, unlinked or headline-less items.
+///
+/// # Errors
+/// [`MarketDataError::Api`] if the body is not a JSON array of news items.
+fn parse_finnhub_news_items(body: &str) -> Result<Vec<ParsedItem>, MarketDataError> {
     let items: Vec<FinnhubNewsItem> = serde_json::from_str(body)
         .map_err(|e| MarketDataError::Api(format!("finnhub news decode failed: {e}")))?;
     Ok(items
@@ -130,15 +184,14 @@ fn parse_finnhub_news(body: &str, ticker: &Ticker) -> Result<Vec<NewsItem>, Mark
             if n.headline.trim().is_empty() || !url.starts_with("https://") {
                 return None;
             }
-            Some(NewsItem {
-                ticker: ticker.clone(),
-                id: n.id.to_string(),
-                headline: n.headline.trim().to_owned(),
-                summary: n.summary.trim().to_owned(),
-                source: n.source.trim().to_owned(),
-                url: url.to_owned(),
+            Some((
+                n.id.to_string(),
+                n.headline.trim().to_owned(),
+                n.summary.trim().to_owned(),
+                n.source.trim().to_owned(),
+                url.to_owned(),
                 published_at,
-            })
+            ))
         })
         .collect())
 }

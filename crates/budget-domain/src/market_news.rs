@@ -16,6 +16,13 @@ use crate::portfolio::{MarketDataError, Ticker};
 /// The most headlines kept per ticker (keeps the prompt small and stable).
 pub const MAX_HEADLINES_PER_TICKER: usize = 3;
 
+/// The most market-wide headlines kept (Fed, Congress, oil, conflicts …).
+pub const MAX_MARKET_HEADLINES: usize = 12;
+
+/// How far back a market-wide headline may be (covers the previous session
+/// and overnight news).
+pub const MARKET_HEADLINE_WINDOW_HOURS: i64 = 36;
+
 /// The longest summary kept, in characters (a cut summary ends with "…").
 pub const MAX_SUMMARY_CHARS: usize = 280;
 
@@ -38,8 +45,27 @@ pub struct NewsItem {
     pub published_at: DateTime<Utc>,
 }
 
+/// One market-wide headline (not about a single holding): rates, legislation,
+/// commodities, conflicts. The review may offer it only as a possible cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketHeadline {
+    /// The provider's id (cited as `[market:ID]`).
+    pub id: String,
+    /// The headline.
+    pub headline: String,
+    /// The provider's summary, cut to [`MAX_SUMMARY_CHARS`].
+    pub summary: String,
+    /// The publisher.
+    pub source: String,
+    /// The article link.
+    pub url: String,
+    /// When it was published (UTC).
+    pub published_at: DateTime<Utc>,
+}
+
 /// The news port: company news for one ticker published between two dates
-/// (inclusive). `Ok(vec![])` means no news, not an error.
+/// (inclusive), and the general market feed. `Ok(vec![])` means no news, not
+/// an error.
 #[async_trait]
 pub trait NewsSource: Send + Sync {
     /// News for `ticker` published from `from` to `to` (inclusive).
@@ -52,6 +78,41 @@ pub trait NewsSource: Send + Sync {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<NewsItem>, MarketDataError>;
+
+    /// The latest general market headlines (newest first or any order).
+    ///
+    /// # Errors
+    /// [`MarketDataError`] on an API, rate-limit or vault failure.
+    async fn market_news(&self) -> Result<Vec<MarketHeadline>, MarketDataError>;
+}
+
+/// The market-wide headlines worth showing: published within
+/// [`MARKET_HEADLINE_WINDOW_HOURS`] of `now`, duplicates dropped, newest first,
+/// at most `max`, summaries cut.
+#[must_use]
+pub fn pick_market_headlines(
+    mut items: Vec<MarketHeadline>,
+    now: DateTime<Utc>,
+    max: usize,
+) -> Vec<MarketHeadline> {
+    let oldest = now - chrono::Duration::hours(MARKET_HEADLINE_WINDOW_HOURS);
+    items.retain(|h| h.published_at >= oldest && h.published_at <= now);
+    items.sort_by(|a, b| b.published_at.cmp(&a.published_at).then(a.id.cmp(&b.id)));
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for mut h in items {
+        let key = h.headline.trim().to_ascii_lowercase();
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        h.summary = cut(&h.summary, MAX_SUMMARY_CHARS);
+        out.push(h);
+        if out.len() == max {
+            break;
+        }
+    }
+    out
 }
 
 /// The few headlines worth showing for `ticker`, newest first.
@@ -167,6 +228,31 @@ mod tests {
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].summary.chars().count(), MAX_SUMMARY_CHARS);
         assert!(picked[0].summary.ends_with('…'));
+    }
+
+    #[test]
+    fn market_headlines_keep_the_recent_window_newest_first() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 2, 0, 0).unwrap();
+        let h = |id: &str, headline: &str, hours_ago: i64| MarketHeadline {
+            id: id.to_owned(),
+            headline: headline.to_owned(),
+            summary: String::new(),
+            source: "Reuters".to_owned(),
+            url: format!("https://example.test/{id}"),
+            published_at: now - chrono::Duration::hours(hours_ago),
+        };
+        let picked = pick_market_headlines(
+            vec![
+                h("1", "Fed holds rates", 5),
+                h("2", "Oil settles lower", 2),
+                h("3", "Old story", 40),
+                h("4", "fed holds rates", 6),
+            ],
+            now,
+            12,
+        );
+        let ids: Vec<&str> = picked.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["2", "1"]);
     }
 
     #[test]

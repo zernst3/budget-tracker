@@ -377,7 +377,11 @@ fn render_market_context(prompt: &mut String, snapshot: &PortfolioSnapshot) {
          When you explain why a holding moved, use ONLY the news items below, \
          name the source and quote the item id like [news:ID]. If no item \
          explains a move, say that no news was found for it; never guess a \
-         reason, an event or a number that is not written in an item.\n",
+         reason, an event or a number that is not written in an item. \
+         The market-wide news at the end (rates, legislation, oil, conflicts) \
+         is not about any one holding: cite it as [market:ID] and present it \
+         only as a POSSIBLE cause, and only when the item concerns the \
+         holding's company, its industry, or a broad market driver.\n",
     );
     let mut listed: Vec<&str> = Vec::new();
     for pp in &snapshot.positions {
@@ -412,6 +416,22 @@ fn render_market_context(prompt: &mut String, snapshot: &PortfolioSnapshot) {
                 url = n.url,
             );
         }
+    }
+    prompt.push_str("  -- market-wide news --\n");
+    if snapshot.market_news.is_empty() {
+        prompt.push_str("    (none)\n");
+    }
+    for h in &snapshot.market_news {
+        let _ = writeln!(
+            prompt,
+            "    [market:{id}] {published} {source}: {headline} | {summary} | {url}",
+            id = h.id,
+            published = h.published_at.to_rfc3339(),
+            source = h.source,
+            headline = h.headline,
+            summary = h.summary,
+            url = h.url,
+        );
     }
 }
 
@@ -516,6 +536,7 @@ mod tests {
             },
             total_invested: Money::from_minor(180_000),
             captured_at,
+            market_news: Vec::new(),
             news: Vec::new(),
         }
     }
@@ -594,8 +615,20 @@ mod tests {
         assert!(with_news.contains("[news:144470786]"));
         assert!(with_news.contains("Reuters: AAPL slips on supplier report"));
         assert!(with_news.contains("never guess a reason"));
+        assert!(with_news.contains("-- market-wide news --"));
+        snap.market_news = vec![budget_domain::market_news::MarketHeadline {
+            id: "77".to_owned(),
+            headline: "Fed holds rates".to_owned(),
+            summary: String::new(),
+            source: "CNBC".to_owned(),
+            url: "https://example.test/m".to_owned(),
+            published_at: Utc.with_ymd_and_hms(2026, 12, 9, 21, 0, 0).unwrap(),
+        }];
+        let with_market = GeminiAdvisor::render_prompt(&snap);
+        assert!(with_market.contains("[market:77]"));
+        assert!(with_market.contains("POSSIBLE cause"));
         assert_eq!(
-            with_news,
+            with_market,
             GeminiAdvisor::render_prompt(&snap),
             "deterministic"
         );

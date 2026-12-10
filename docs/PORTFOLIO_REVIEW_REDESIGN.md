@@ -79,6 +79,17 @@ The app computes these, and they are passed as citable figures, extending the ex
 
 The model must answer "not enough data" rather than guess. The no-fabrication system instruction already applies. The review runs monthly rather than per click, so it can use Gemini's stronger model.
 
+### 9. Same-day market news (built 2026-12-10, ahead of the rest)
+
+Already in the current review, and an input to the redesigned one:
+
+- Up to 3 Finnhub company headlines per market-priced holding (today and yesterday).
+- Up to 12 market-wide headlines from the last 36 hours (the Fed, Congress, oil, conflicts).
+- Both go into a `MARKET CONTEXT (not citable)` block. The model explains a move only from those items (`[news:ID]`, `[market:ID]`), and offers market-wide items only as possible causes.
+- Holdings that moved 1% or more with no headline get a separate Gemini call grounded with Google Search. Google's terms require its answer to be shown unmodified in its own block, so it is never fed into the review. It needs search-grounding quota on the Gemini project.
+
+In the redesign, the "biggest risk" and "top levers" sections should read the news alongside the goals and the computed projections: news explains today, the goals decide what matters.
+
 ## Inputs only the owner can supply
 
 - Tax assumptions in retirement.

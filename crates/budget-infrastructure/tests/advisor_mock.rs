@@ -70,6 +70,7 @@ fn ground_truth_snapshot() -> PortfolioSnapshot {
         },
         total_invested: Money::from_minor(180_000),
         captured_at: now,
+        market_news: Vec::new(),
         news: Vec::new(),
     }
 }

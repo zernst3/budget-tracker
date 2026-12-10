@@ -2,6 +2,8 @@
 //!
 //! - **Headlines used**: the Finnhub items the review was given, grouped by
 //!   holding, each linked. The review cites them as `[news:ID]`.
+//! - **Market-wide**: the general market headlines of the window (the Fed,
+//!   Congress, oil, conflicts) the review may cite as possible causes.
 //! - **From Google Search**: for holdings that moved with no headline, a
 //!   grounded Gemini answer shown exactly as returned, in its own block, with
 //!   its source links and Google's Search Suggestions (Google's terms for
@@ -17,10 +19,15 @@ use crate::services::portfolio_review::{ReviewNewsDto, WebResearchDto};
 #[component]
 pub fn ReviewMarketNews(
     news: Vec<ReviewNewsDto>,
+    market_news: Vec<ReviewNewsDto>,
     web_research: Option<WebResearchDto>,
     web_research_note: Option<String>,
 ) -> Element {
-    if news.is_empty() && web_research.is_none() && web_research_note.is_none() {
+    if news.is_empty()
+        && market_news.is_empty()
+        && web_research.is_none()
+        && web_research_note.is_none()
+    {
         return rsx! {};
     }
     rsx! {
@@ -39,6 +46,24 @@ pub fn ReviewMarketNews(
                             }
                             span { class: "review-news__meta",
                                 " — {n.source}, {short_time(&n.published_at)} · news:{n.id}"
+                            }
+                        }
+                    }
+                }
+            }
+            if !market_news.is_empty() {
+                h4 { class: "review-news__subtitle", "Market-wide" }
+                ul { class: "review-news__list",
+                    for h in market_news {
+                        li { key: "market-{h.id}", class: "review-news__item",
+                            a {
+                                href: "{h.url}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                "{h.headline}"
+                            }
+                            span { class: "review-news__meta",
+                                " — {h.source}, {short_time(&h.published_at)} · market:{h.id}"
                             }
                         }
                     }
