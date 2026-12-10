@@ -64,7 +64,7 @@ use std::fmt::Write as _;
 use dioxus::prelude::*;
 
 use crate::Route;
-use crate::components::NavBar;
+use crate::components::{NavBar, WindowControls};
 use crate::services::{
     CsvScanResultDto, EnvelopeCategoryDto, FundDto, OpenPendingChargeDto, PendingRowDto,
     TreatmentDto, TriageRequestDto, TriageSuggestionDto, delete_ledger_transaction,
@@ -517,6 +517,7 @@ pub fn PendingView() -> Element {
             NavBar { on_signout }
 
             main { class: "page-content",
+                WindowControls {}
                 h1 { class: "page-title", "Pending triage" }
 
                 DataSourceToggle {

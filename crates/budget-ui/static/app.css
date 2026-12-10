@@ -1189,6 +1189,29 @@ body {
   background: #f8fafc;
 }
 
+/* ----- Confirm dialog (components/confirm_dialog.rs) ----- */
+.confirm-dialog {
+  width: min(480px, calc(100vw - 2rem));
+}
+
+.confirm-dialog__lead {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.confirm-dialog__heading {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.confirm-dialog__list {
+  margin: -0.55rem 0 0;
+  padding-left: 1.25rem;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
 .csv-dropzone {
   width: 100%;
   box-sizing: border-box;
@@ -2060,7 +2083,14 @@ body {
    is the scroll box, so it also scrolls up and down, capped at most of the
    screen: a long table scrolls inside it and its header stays in view. Chorale
    tables (the ledger days) pin their own headers inside their own scroll box.
-   The header cells need an opaque background so rows pass under them. */
+   The header cells need an opaque background so rows pass under them.
+
+   Scroll chaining: these boxes keep the default `overscroll-behavior: auto`,
+   so a wheel or a swipe that reaches a box's end carries on scrolling the
+   page. `contain` here stopped the page from scrolling at all while the
+   pointer was over a box, even one too short to scroll itself (and the
+   envelope summary fills most of the window). Only the Start menu contains
+   its scroll (xp-taskbar.css), because it floats over the page. */
 .envelope-table-wrap,
 .portfolio-table-wrap,
 .table-scroll {
@@ -2068,7 +2098,7 @@ body {
   max-height: min(75dvh, 46rem);
   overflow: auto;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-y: contain;
+  overscroll-behavior-y: auto;
 }
 
 .envelope-table > thead th,
@@ -2079,6 +2109,47 @@ body {
   z-index: 2;
   background: #f8fafc;
   box-shadow: inset 0 -1px 0 #e2e8f0;
+}
+
+/* ===== Ledger: nested sticky headers =======================================
+   The ledger is a chorale day table (Date | Day total) whose expanded rows
+   each hold an inline chorale table of that day's transactions. chorale-dioxus
+   0.2.1 gives every header cell an inline `position: sticky; top: 0;
+   z-index: 1`, and renders an inline table's root with `overflow: hidden`.
+   Left alone, the inner header never pins (its own root is its sticky
+   container) and slides over the outer header row as the day table scrolls.
+
+   Workaround (inline styles, hence `!important`):
+   - The outer header row has a fixed height, `--ledger-day-head-h`, and sits
+     above everything in the day table.
+   - The inner tables' roots stop being scroll containers, so their header
+     rows pin inside the day table's scroll box, `--ledger-day-head-h` from its
+     top: directly below the outer header, for as long as that day is in view.
+   - The inner tables never paginate (`page_size` = the day's rows), so their
+     "‹ 1 › · N rows" footer is a dead end (PROC-HIDE-DEAD-END-1) that stacked
+     on top of the day table's own footer; it is hidden. The footer is the
+     root's last child without an id (the scroll box has the id). */
+.ledger-days {
+  --ledger-day-head-h: 2.5rem;
+}
+
+.ledger-days > .chorale-root > div[id] > table > thead th {
+  height: var(--ledger-day-head-h);
+  box-sizing: border-box;
+  z-index: 3 !important;
+}
+
+.ledger-days .day-detail .chorale-root {
+  overflow: visible !important;
+}
+
+.ledger-days .day-detail .chorale-root thead th {
+  top: var(--ledger-day-head-h) !important;
+  z-index: 2 !important;
+}
+
+.ledger-days .day-detail .chorale-root > div:last-child:not([id]) {
+  display: none !important;
 }
 
 /* ===== Review: today's market news ======================================== */

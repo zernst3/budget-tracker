@@ -53,7 +53,7 @@ use dioxus::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::Route;
-use crate::components::{KeyColumnsToggle, NavBar, use_key_columns};
+use crate::components::{KeyColumnsToggle, NavBar, WindowControls, use_key_columns};
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
     MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
@@ -548,6 +548,7 @@ pub fn LedgerView() -> Element {
             NavBar { on_signout }
 
             main { class: "page-content",
+                WindowControls {}
                 h1 { class: "page-title", "Ledger" }
 
                 MonthNavBar {
@@ -955,23 +956,29 @@ fn LedgerTable(
 
     rsx! {
         KeyColumnsToggle {}
-        Table {
-            handle: table,
-            sort_enabled: true,
-            // Master/detail (cheat-sheet §1): Callback receiving the parent
-            // DayRow by value; mounts the child transaction table.
-            detail_renderer: Callback::new(move |day: DayRow| {
-                let opts = opts_for_detail.clone();
-                let name_to_id = name_to_id_for_detail.clone();
-                rsx! {
-                    DayDetail {
-                        transactions: day.transactions.clone(),
-                        category_options: opts,
-                        name_to_id,
-                        on_mutated,
+        // `.ledger-days` is the hook app.css uses to pin each day's header row
+        // just below the day table's own header (the nested tables' sticky
+        // headers would otherwise both pin to `top: 0`), see "Ledger: nested
+        // sticky headers" in app.css.
+        div { class: "ledger-days",
+            Table {
+                handle: table,
+                sort_enabled: true,
+                // Master/detail (cheat-sheet §1): Callback receiving the parent
+                // DayRow by value; mounts the child transaction table.
+                detail_renderer: Callback::new(move |day: DayRow| {
+                    let opts = opts_for_detail.clone();
+                    let name_to_id = name_to_id_for_detail.clone();
+                    rsx! {
+                        DayDetail {
+                            transactions: day.transactions.clone(),
+                            category_options: opts,
+                            name_to_id,
+                            on_mutated,
+                        }
                     }
-                }
-            }),
+                }),
+            }
         }
     }
 }

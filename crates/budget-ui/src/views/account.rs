@@ -5,7 +5,7 @@
 use dioxus::prelude::*;
 
 use crate::Route;
-use crate::components::NavBar;
+use crate::components::{NavBar, WindowControls};
 use crate::services::logout;
 use crate::views::{BackupCard, BudgetSettingsPanel, PasskeyCard};
 
@@ -27,6 +27,7 @@ pub fn AccountView() -> Element {
             NavBar { on_signout }
 
             main { class: "page-content",
+                WindowControls {}
                 h1 { class: "page-title", "Budget & account settings" }
 
                 BudgetSettingsPanel {}

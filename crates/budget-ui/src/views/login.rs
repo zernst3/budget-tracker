@@ -17,7 +17,8 @@
 
 use dioxus::prelude::*;
 
-use crate::Route;
+use crate::components::desktop::{landing_route, use_desktop};
+use crate::components::use_key_columns;
 use crate::components::webauthn::authenticate_passkey_ceremony;
 use crate::services::{
     CodeEmail, SecondStep, finish_passkey_authentication, finish_signin, local_login,
@@ -95,6 +96,13 @@ pub fn Login() -> Element {
 
     let nav = use_navigator();
 
+    // The sign-in page starts a fresh desktop: whatever windows a previous
+    // session left open are forgotten (sign-out, or a session that expired).
+    let mut desktop = use_desktop();
+    use_effect(move || desktop.clear());
+    // Where sign-in lands: the empty desktop, or the Ledger on a phone.
+    let narrow = use_key_columns().narrow;
+
     // Step one passed: choose an address (or, with one address, the code).
     let mut go_to_code = move |second: SecondStep| {
         code.set(String::new());
@@ -136,7 +144,7 @@ pub fn Login() -> Element {
             error.set(None);
             match local_login().await {
                 Ok(()) => {
-                    nav.push(Route::LedgerView {});
+                    nav.push(landing_route(narrow()));
                 }
                 Err(_) => error.set(Some("Local sign-in is not available.".to_owned())),
             }
@@ -194,7 +202,7 @@ pub fn Login() -> Element {
             error.set(None);
             let typed = code.read().clone();
             if let Ok(()) = finish_signin(typed).await {
-                nav.push(Route::LedgerView {});
+                nav.push(landing_route(narrow()));
             } else {
                 let tries = wrong_tries() + 1;
                 wrong_tries.set(tries);
