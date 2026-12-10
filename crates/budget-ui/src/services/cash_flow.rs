@@ -215,7 +215,13 @@ mod server_impl {
             warnings.push("Bank accounts are not wired on this server.".to_owned());
         }
         if balances_repo.is_none() {
-            warnings.push("Stored balances are not available on this server.".to_owned());
+            warnings.push(
+                "Stored balances are not available on this server (they are kept by the \
+                 Portfolio feature, which is not set up here), so posted balances and \
+                 expected cash are blank. Money in and out and pending money below are \
+                 still complete."
+                    .to_owned(),
+            );
         }
 
         let (bank_accounts, other_balances) = pair_accounts(&accounts, balances);

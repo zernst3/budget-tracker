@@ -110,7 +110,7 @@ fn AccountRow(row: CashAccountDto) -> Element {
                 }
             }
             td { class: "amount", "{money_cell(row.posted)}" }
-            td { class: "amount", "{fmt_currency(row.pending_out)}" }
+            td { class: "amount col-opt", "{fmt_currency(row.pending_out)}" }
             td { class: "amount col-opt",
                 "{fmt_currency(row.pending_in)}"
             }
@@ -138,7 +138,7 @@ fn AccountsHead() -> Element {
             tr {
                 th { scope: "col", "Account" }
                 th { scope: "col", "Posted" }
-                th { scope: "col", "Pending out" }
+                th { scope: "col", class: "col-opt", "Pending out" }
                 th { scope: "col", class: "col-opt", "Pending in" }
                 th { scope: "col", "Available" }
                 th { scope: "col", class: "col-opt", "Last synced" }
@@ -167,7 +167,7 @@ fn AccountsSection(dto: CashFlowDto) -> Element {
                             tr { class: "envelope-row--total",
                                 td { "Total" }
                                 td { class: "amount", "{fmt_currency(t.posted)}" }
-                                td { class: "amount", "{fmt_currency(t.pending_out)}" }
+                                td { class: "amount col-opt", "{fmt_currency(t.pending_out)}" }
                                 td { class: "amount col-opt", "{fmt_currency(t.pending_in)}" }
                                 td { class: "amount", "{fmt_currency(t.available)}" }
                                 td { class: "col-opt" }
@@ -176,7 +176,7 @@ fn AccountsSection(dto: CashFlowDto) -> Element {
                                 tr {
                                     td { "Of which reserved" }
                                     td { class: "amount", "{fmt_currency(t.reserved_posted)}" }
-                                    td {}
+                                    td { class: "col-opt" }
                                     td { class: "col-opt" }
                                     td {}
                                     td { class: "col-opt" }
