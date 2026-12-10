@@ -174,11 +174,14 @@ fn an_inflow_without_an_amount_waits_for_review() {
 fn the_forwarding_confirmation_shows_its_code_for_review() {
     let email = AmazonEmail::ForwardingConfirmation {
         code: Some("123456789".into()),
+        link: Some("https://mail-settings.google.com/mail/vf-x".into()),
     };
     let plan = plan(&email, &input(None, Err("unused".into())));
     assert_eq!(plan.kind, InboundEmailKind::ForwardingConfirmation);
     assert_eq!(plan.outcome, InboundEmailOutcome::NeedsReview);
-    assert!(plan.detail.unwrap().contains("123456789"));
+    let detail = plan.detail.unwrap();
+    assert!(detail.contains("123456789"));
+    assert!(detail.contains("https://mail-settings.google.com/mail/vf-x"));
 }
 
 #[test]

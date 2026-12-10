@@ -164,13 +164,17 @@ fn gmails_forwarding_confirmation_is_recognised_with_its_code() {
     let e = EmailToRead {
         subject: "(#123) Gmail Forwarding Confirmation - Receive Mail from someone",
         from_address: "forwarding-noreply@google.com",
-        text: "To allow forwarding, click the link.\nConfirmation code: 987654321\n",
+        text: "To allow forwarding, click the link below:\n\
+               https://mail-settings.google.com/mail/vf-%5BABC%5D-def123 \n\
+               Confirmation code: 987654321\n\
+               Not you? https://example.test/phish",
         date: day(),
     };
     assert_eq!(
         forwarding_confirmation(&e),
         Some(AmazonEmail::ForwardingConfirmation {
-            code: Some("987654321".into())
+            code: Some("987654321".into()),
+            link: Some("https://mail-settings.google.com/mail/vf-%5BABC%5D-def123".into()),
         })
     );
     assert_eq!(read_offline(&e), forwarding_confirmation(&e).unwrap());

@@ -190,27 +190,36 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             *amount,
             input,
         ),
-        AmazonEmail::ForwardingConfirmation { code } => Plan::review(
+        AmazonEmail::ForwardingConfirmation { code, link } => Plan::review(
             InboundEmailKind::ForwardingConfirmation,
             None,
-            code.as_ref().map_or_else(
-                || {
-                    "Gmail asks you to confirm forwarding to the budget address. Open the \
-                     email in Gmail to confirm it."
-                        .to_owned()
-                },
-                |c| {
-                    format!(
-                        "Gmail asks you to confirm forwarding to the budget address. Enter \
-                         this code in Gmail's forwarding settings: {c}"
-                    )
-                },
-            ),
+            confirmation_detail(code.as_deref(), link.as_deref()),
         ),
         AmazonEmail::Unreadable { reason } => {
             Plan::review(InboundEmailKind::Other, None, reason.clone())
         }
     }
+}
+
+/// What the owner needs to confirm Gmail forwarding: the link to open (the
+/// view shows it as a link), and the code when Gmail asks for one.
+fn confirmation_detail(code: Option<&str>, link: Option<&str>) -> String {
+    let mut detail = "Gmail asks you to confirm forwarding to the budget address.".to_owned();
+    if let Some(link) = link {
+        detail.push_str(" Open this link to confirm: ");
+        detail.push_str(link);
+    }
+    if let Some(code) = code {
+        detail.push_str(" Confirmation code: ");
+        detail.push_str(code);
+    }
+    if link.is_none() && code.is_none() {
+        detail.push_str(
+            " The email showed no link or code: in Gmail's forwarding settings, \
+             remove the address and add it again.",
+        );
+    }
+    detail
 }
 
 fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInput<'_>) -> Plan {

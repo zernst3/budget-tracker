@@ -22,6 +22,9 @@ pub struct AmazonEmailReviewDto {
     pub order_number: Option<String>,
     /// Why it needs a look, in plain words.
     pub detail: String,
+    /// For Gmail's forwarding confirmation: the Google link that confirms it
+    /// (shown as a link; only Google mail hosts qualify).
+    pub link: Option<String>,
 }
 
 /// The authenticated user's forwarded Amazon emails waiting for review, oldest
@@ -66,6 +69,14 @@ pub async fn list_amazon_email_reviews()
             }
             .to_owned(),
             order_number: r.order_number,
+            link: (r.kind == InboundEmailKind::ForwardingConfirmation)
+                .then(|| {
+                    r.detail
+                        .as_deref()
+                        .and_then(budget_domain::inbound_email::google_mail_link_in)
+                        .map(str::to_owned)
+                })
+                .flatten(),
             detail: r.detail.unwrap_or_default(),
         })
         .collect())
