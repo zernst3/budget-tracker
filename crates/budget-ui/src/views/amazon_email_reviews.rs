@@ -77,6 +77,16 @@ pub fn AmazonEmailReviews(refresh: Signal<u32>, on_changed: EventHandler<()>) ->
                             }
                             " · {item.detail}"
                         }
+                        if let Some(link) = &item.link {
+                            p {
+                                a {
+                                    href: "{link}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    "Confirm forwarding in Gmail"
+                                }
+                            }
+                        }
                     }
                 }
             }

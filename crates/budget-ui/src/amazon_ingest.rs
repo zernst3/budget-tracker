@@ -153,8 +153,8 @@ pub async fn handle(req: Request) -> Response {
     }
 
     // 4-5. Who sent it.
-    let text = msg.body_text();
     let from_address = msg.from_address();
+    let text = readable_text(&msg, &from_address);
     let to_read = EmailToRead {
         subject: &msg.subject,
         from_address: &from_address,
@@ -194,6 +194,18 @@ pub async fn handle(req: Request) -> Response {
             tracing::error!("amazon ingest: saving failed: {e}");
             reply(StatusCode::SERVICE_UNAVAILABLE, "try again later")
         }
+    }
+}
+
+/// The text the reader sees. Gmail's confirmation link may sit only in an
+/// HTML href, which the text conversion drops, so for Gmail's forwarding
+/// sender the raw HTML is appended (only Google-hosted links are ever taken
+/// from it).
+fn readable_text(msg: &MailgunMessage, from_address: &str) -> String {
+    if from_address == "forwarding-noreply@google.com" {
+        format!("{}\n{}", msg.body_text(), msg.body_html)
+    } else {
+        msg.body_text()
     }
 }
 

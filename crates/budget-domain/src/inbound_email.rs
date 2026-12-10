@@ -162,6 +162,10 @@ pub enum AmazonEmail {
     ForwardingConfirmation {
         /// The confirmation code, when the email shows one.
         code: Option<String>,
+        /// The confirmation link, when the email shows one on a Google mail
+        /// host ([`google_mail_link_in`]). Gmail's newer settings page has no
+        /// code box, so this link is the way to confirm.
+        link: Option<String>,
     },
     /// Not an email the app acts on, or one it could not read.
     Unreadable {
@@ -206,6 +210,31 @@ fn group_thousands(digits: &str) -> String {
     out
 }
 
+/// Hosts a Gmail forwarding-confirmation link may point at. Any other link
+/// is never shown to the owner as one to click.
+pub const GOOGLE_MAIL_LINK_PREFIXES: [&str; 3] = [
+    "https://mail-settings.google.com/",
+    "https://mail.google.com/",
+    "https://isolated.mail.google.com/",
+];
+
+/// The first link in `text` on a Google mail host
+/// ([`GOOGLE_MAIL_LINK_PREFIXES`]), up to the first space or delimiter.
+#[must_use]
+pub fn google_mail_link_in(text: &str) -> Option<&str> {
+    GOOGLE_MAIL_LINK_PREFIXES
+        .iter()
+        .filter_map(|prefix| text.find(prefix))
+        .min()
+        .map(|start| {
+            let rest = &text[start..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+}
+
 /// Stores [`InboundEmail`] records.
 #[async_trait::async_trait]
 pub trait InboundEmailRepository: Send + Sync {
@@ -241,6 +270,24 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn only_google_mail_links_are_taken_whole() {
+        let text = "Phish: https://evil.test/x then\n<a href=\"https://mail-settings.google.com/mail/vf-%5BA%5D-b1\">confirm</a>";
+        assert_eq!(
+            google_mail_link_in(text),
+            Some("https://mail-settings.google.com/mail/vf-%5BA%5D-b1")
+        );
+        assert_eq!(
+            google_mail_link_in("see https://isolated.mail.google.com/mail/vf-z) ok"),
+            Some("https://isolated.mail.google.com/mail/vf-z")
+        );
+        assert_eq!(
+            google_mail_link_in("https://mail.google.com.evil.test/x"),
+            None
+        );
+        assert_eq!(google_mail_link_in("no links here"), None);
+    }
 
     #[test]
     fn an_amount_must_appear_as_written() {

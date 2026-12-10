@@ -39,7 +39,7 @@ pub struct EmailToRead<'a> {
 const GMAIL_FORWARDING_SENDER: &str = "forwarding-noreply@google.com";
 
 /// Gmail's one-time forwarding confirmation, if `email` is one: with its
-/// confirmation code when the email shows one.
+/// confirmation code and confirmation link when the email shows them.
 #[must_use]
 pub fn forwarding_confirmation(email: &EmailToRead<'_>) -> Option<AmazonEmail> {
     if email.from_address != GMAIL_FORWARDING_SENDER {
@@ -56,7 +56,8 @@ pub fn forwarding_confirmation(email: &EmailToRead<'_>) -> Option<AmazonEmail> {
             .collect();
         (digits.len() >= 6).then_some(digits)
     });
-    Some(AmazonEmail::ForwardingConfirmation { code })
+    let link = budget_domain::inbound_email::google_mail_link_in(email.text).map(str::to_owned);
+    Some(AmazonEmail::ForwardingConfirmation { code, link })
 }
 
 /// The model's answer, before verification.
