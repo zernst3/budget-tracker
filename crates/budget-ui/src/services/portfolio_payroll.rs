@@ -493,14 +493,18 @@ pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, 
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r"
-        SELECT institution_name, provider, status, last_error, last_synced_at
+        SELECT institution_name, provider, status, error_message, last_synced_at
         FROM external_sync_connections
         WHERE user_id = $1 AND provider IN ('plaid', 'snaptrade')
         ORDER BY institution_name ASC
         ",
         vec![user.id().value().into()],
     );
-    if let Ok(rows) = db.query_all(stmt).await {
+    let rows = db.query_all(stmt).await.map_err(|e| {
+        tracing::warn!(error = %e, "brokerage connections: query failed");
+        ServerFnError::new("could not read connection health")
+    })?;
+    {
         for row in rows {
             let institution_name: String = row.try_get("", "institution_name").unwrap_or_default();
             let provider: String = row
@@ -509,7 +513,7 @@ pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, 
             let status: String = row
                 .try_get("", "status")
                 .unwrap_or_else(|_| "reauth_required".to_owned());
-            let last_error: Option<String> = row.try_get("", "last_error").ok().flatten();
+            let last_error: Option<String> = row.try_get("", "error_message").ok().flatten();
             let last_synced_at: Option<DateTime<Utc>> =
                 row.try_get("", "last_synced_at").ok().flatten();
             if !institution_name.is_empty() {
@@ -525,12 +529,20 @@ pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, 
     }
 
     // Also surface any account toggled to `Via API` (`api_managed = true`) that
-    // does not yet have a connected `external_sync_connections` entry.
+    // no connection covers. Plaid records one row per institution ("Fidelity"),
+    // not per account ("Fidelity ••••5207 — …"), so an account at an institution
+    // with a Plaid row is covered: its health is that row's (listed above).
+    let plaid_institutions: Vec<String> = out
+        .iter()
+        .filter(|c| c.provider == "plaid")
+        .map(|c| c.institution_name.clone())
+        .collect();
     if let Ok(settings) = load_settings_for_user(db, user.id()).await {
         for s in settings.into_iter().filter(|s| s.api_managed) {
             let already_listed = out
                 .iter()
-                .any(|c| c.institution_name.eq_ignore_ascii_case(&s.account_label));
+                .any(|c| c.institution_name.eq_ignore_ascii_case(&s.account_label))
+                || covered_by_plaid(&s.account_label, &plaid_institutions);
             if !already_listed {
                 out.push(BrokerageConnectionDto {
                     institution_name: s.account_label,
@@ -549,6 +561,42 @@ pub async fn get_brokerage_connections() -> Result<Vec<BrokerageConnectionDto>, 
     Ok(out)
 }
 
+/// Whether `institution_name` has a Plaid connection row for `user_id`.
+#[cfg(feature = "server")]
+async fn is_plaid_institution(user_id: budget_domain::ids::UserId, institution_name: &str) -> bool {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    use crate::server_state::PortfolioState;
+
+    let Ok(state) = PortfolioState::extract().await else {
+        return false;
+    };
+    let Some(db) = state.settings_db.as_deref() else {
+        return false;
+    };
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT 1 FROM external_sync_connections
+        WHERE user_id = $1 AND provider = 'plaid' AND institution_name = $2
+        LIMIT 1
+        ",
+        vec![user_id.value().into(), institution_name.to_owned().into()],
+    );
+    matches!(db.query_one(stmt).await, Ok(Some(_)))
+}
+
+/// Whether `account_label` (`"{institution} ••••{mask}…"`) belongs to an
+/// institution with a Plaid connection row.
+#[must_use]
+pub fn covered_by_plaid(account_label: &str, plaid_institutions: &[String]) -> bool {
+    plaid_institutions.iter().any(|inst| {
+        account_label
+            .strip_prefix(inst.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
 /// Start a 1-click `SnapTrade` brokerage re-authorization flow for
 /// `institution_name` (`BUDGET-AUTH-GATE-1`).
 ///
@@ -565,7 +613,19 @@ pub async fn start_brokerage_reauth(
 ) -> Result<ReauthStartDto, ServerFnError> {
     use crate::services::gate::require_authed_user;
 
-    let _user = require_authed_user().await?;
+    let user = require_authed_user().await?;
+    // A Plaid connection is repaired with Plaid Link's update mode, which keeps
+    // the same Item and token (no new Item); this server cannot open Link itself.
+    if is_plaid_institution(user.id(), &institution_name).await {
+        return Ok(ReauthStartDto {
+            auth_url: None,
+            message: format!(
+                "{institution_name} syncs through Plaid. To sign in again, run Plaid Link in \
+                 update mode for its existing connection (docs/PLAID_TOKEN_RUNBOOK.md, Phase 3). \
+                 It keeps the same token and uses no new Item; then click Sync Plaid."
+            ),
+        });
+    }
     let client_id = std::env::var("SNAPTRADE_CLIENT_ID")
         .ok()
         .filter(|v| !v.trim().is_empty());
@@ -659,7 +719,7 @@ pub fn plaid_owned_account_message(label: &str) -> String {
 }
 
 #[cfg(feature = "server")]
-async fn load_settings_for_user(
+pub(crate) async fn load_settings_for_user(
     db: &sea_orm::DatabaseConnection,
     user_id: budget_domain::ids::UserId,
 ) -> Result<Vec<PayrollContributionSettingDto>, String> {
@@ -998,6 +1058,19 @@ pub(crate) async fn apply_pending_payroll_contributions_for_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaid_covers_every_account_at_its_institution() {
+        let plaid = vec!["Fidelity".to_owned(), "Charles Schwab".to_owned()];
+        assert!(covered_by_plaid(
+            "Fidelity ••••5207 — S&P GLOBAL, INC 401K",
+            &plaid
+        ));
+        assert!(covered_by_plaid("Charles Schwab ••••771", &plaid));
+        assert!(!covered_by_plaid("Morgan Stanley ••••3329", &plaid));
+        // A different institution that merely starts with the same letters is not.
+        assert!(!covered_by_plaid("FidelityX ••••1", &plaid));
+    }
 
     #[test]
     fn compute_reinvested_shares_uses_exact_decimal_rounding() {

@@ -273,8 +273,10 @@ pub trait TransactionRepository: Send + Sync {
 
     /// Every OPEN pending charge for a user, the candidates a closed (`Settled`)
     /// CSV/bank row may settle in `/pending` triage (`BUDGET-NO-DOUBLE-CHARGE-1`):
-    /// rows with `status = 'pending'` (categorized or not, never a rollover or
-    /// transfer) plus unmatched `status = 'expected'` placeholders. Ordered by date
+    /// rows with `status = 'pending'` (categorized, transfer or neither; never a
+    /// rollover) plus unmatched `status = 'expected'` placeholders. Transfer rows
+    /// match only on an exact amount and shared merchant words
+    /// ([`crate::pending_match::MatchCandidate::is_transfer`]). Ordered by date
     /// ascending and scoped to `user_id`.
     ///
     /// The default implementation fails loudly so an in-memory test fake that has

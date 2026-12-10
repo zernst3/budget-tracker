@@ -66,6 +66,14 @@ pub struct InlineEditRequest {
     ///   - `Some("")` = clear the comment (blank ≡ absent),
     ///   - `Some(text)` = set the comment to `text`.
     pub comment: Option<String>,
+    /// The owner's own name for the row (`transactions.local_name`, m0021):
+    ///   - `None` = leave it unchanged,
+    ///   - `Some("")`, blank, or the bank's own text = clear it (show the bank's),
+    ///   - `Some(text)` = show `text` in place of the bank's description.
+    ///
+    /// The bank's `description` is never changed: matching keys off it.
+    #[serde(default)]
+    pub local_name: Option<String>,
 }
 
 /// The outcome of a successful inline edit.
@@ -78,6 +86,9 @@ pub struct InlineEditResult {
     pub category_id: Option<String>,
     /// The comment now on the transaction (after the edit).
     pub comment: Option<String>,
+    /// The local name now on the transaction (after the edit).
+    #[serde(default)]
+    pub local_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -306,11 +317,12 @@ pub async fn update_transaction_inline(
 
     // 4. Early exit: if neither field is being changed, return the current
     //    state without touching the DB.
-    if request.category_id.is_none() && request.comment.is_none() {
+    if request.category_id.is_none() && request.comment.is_none() && request.local_name.is_none() {
         return Ok(InlineEditResult {
             transaction_id: txn.id.to_string(),
             category_id: txn.category_id.map(|c| c.to_string()),
             comment: txn.comment,
+            local_name: txn.local_name,
         });
     }
 
@@ -358,6 +370,11 @@ pub async fn update_transaction_inline(
         };
     }
 
+    // 6b. Apply the local-name change. The bank's `description` is untouched.
+    if let Some(raw_name) = request.local_name {
+        txn.local_name = normalize_local_name(&raw_name, &txn.description);
+    }
+
     // 7. Stamp `updated_at` and persist.
     //    This is a single-row, single-table write — no cross-aggregate
     //    coordination required — so `uow: None` is correct
@@ -374,7 +391,21 @@ pub async fn update_transaction_inline(
         transaction_id: txn.id.to_string(),
         category_id: txn.category_id.map(|c| c.to_string()),
         comment: txn.comment,
+        local_name: txn.local_name,
     })
+}
+
+/// The `local_name` to store for an edit: trimmed, and `None` when blank or
+/// equal to the bank's own text (nothing to rename), so clearing the cell or
+/// typing the bank's text back shows the bank's description again.
+#[must_use]
+pub fn normalize_local_name(raw: &str, bank_description: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name == bank_description.trim() {
+        None
+    } else {
+        Some(name.chars().take(200).collect())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +771,7 @@ mod tests {
             is_carryover_correction: false,
             split_parent_id: None,
             held_label: None,
+            local_name: None,
             matched_transaction_id: None,
             comment,
             is_transfer: false,
@@ -1116,5 +1148,21 @@ mod tests {
             reloaded.category_id, original_cat,
             "transaction category unchanged after cross-budget rejection"
         );
+    }
+}
+
+#[cfg(test)]
+mod local_name_tests {
+    use super::normalize_local_name;
+
+    #[test]
+    fn a_local_name_is_trimmed_and_cleared_when_blank_or_the_bank_text() {
+        let bank = "MSFT *  E0400ABCDE 800-642-7676 WA";
+        assert_eq!(
+            normalize_local_name("  Microsoft 365 ", bank).as_deref(),
+            Some("Microsoft 365")
+        );
+        assert_eq!(normalize_local_name("   ", bank), None);
+        assert_eq!(normalize_local_name(bank, bank), None);
     }
 }

@@ -19,6 +19,7 @@ mod pending;
 mod portfolio_intake_panel;
 mod portfolio_review;
 mod pre_plaid_pending;
+mod review_market_news;
 mod split_hold;
 
 pub use account::AccountView;

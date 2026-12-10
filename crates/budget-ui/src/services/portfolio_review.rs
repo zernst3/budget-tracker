@@ -332,6 +332,59 @@ pub struct ReviewResultDto {
     /// `&'static str` field type).
     #[serde(skip, default = "default_disclaimer")]
     pub disclaimer: &'static str,
+    /// The same-day headlines the review was given (non-citable context),
+    /// linked so the owner can read each one.
+    #[serde(default)]
+    pub news: Vec<ReviewNewsDto>,
+    /// The market-wide headlines the review was given (ticker is empty).
+    #[serde(default)]
+    pub market_news: Vec<ReviewNewsDto>,
+    /// Google Search research for holdings that moved with no headline: shown
+    /// unmodified, in its own block, with its Search Suggestions (Google's
+    /// terms for grounded results). `None` when nothing was researched.
+    #[serde(default)]
+    pub web_research: Option<WebResearchDto>,
+    /// Why there is no web research when one was attempted (nothing sourced
+    /// found, or the search was unavailable).
+    #[serde(default)]
+    pub web_research_note: Option<String>,
+}
+
+/// One same-day headline shown under the review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewNewsDto {
+    /// The holding.
+    pub ticker: String,
+    /// The provider's item id (the review cites it as `[news:ID]`).
+    pub id: String,
+    /// The headline.
+    pub headline: String,
+    /// The publisher.
+    pub source: String,
+    /// The article link.
+    pub url: String,
+    /// Publish time (RFC 3339, UTC).
+    pub published_at: String,
+}
+
+/// A grounded Google Search answer, shown as is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebResearchDto {
+    /// The answer text, unmodified.
+    pub text: String,
+    /// The pages it was grounded in.
+    pub sources: Vec<WebSourceDto>,
+    /// Google's Search Suggestions HTML, rendered in a sandboxed frame.
+    pub search_suggestions_html: Option<String>,
+}
+
+/// One source page of a grounded answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSourceDto {
+    /// The page title (the site name).
+    pub title: String,
+    /// The link.
+    pub uri: String,
 }
 
 /// The serde default for [`ReviewResultDto::disclaimer`] — the standing
@@ -1151,7 +1204,80 @@ pub fn review_run_to_dto(run: &budget_domain::portfolio::ReviewRun) -> ReviewRes
         terminal_state: terminal_state_to_dto(&run.terminal_state),
         recommendations,
         disclaimer: PORTFOLIO_REVIEW_DISCLAIMER,
+        news: run
+            .snapshot
+            .news
+            .iter()
+            .map(|n| ReviewNewsDto {
+                ticker: n.ticker.as_str().to_owned(),
+                id: n.id.clone(),
+                headline: n.headline.clone(),
+                source: n.source.clone(),
+                url: n.url.clone(),
+                published_at: n.published_at.to_rfc3339(),
+            })
+            .collect(),
+        market_news: run
+            .snapshot
+            .market_news
+            .iter()
+            .map(|h| ReviewNewsDto {
+                ticker: String::new(),
+                id: h.id.clone(),
+                headline: h.headline.clone(),
+                source: h.source.clone(),
+                url: h.url.clone(),
+                published_at: h.published_at.to_rfc3339(),
+            })
+            .collect(),
+        web_research: None,
+        web_research_note: None,
     }
+}
+
+/// A move of at least this many percent today is worth explaining.
+#[cfg(feature = "server")]
+const NOTABLE_MOVE_PCT: i64 = 1;
+
+/// The holdings that moved notably today (live market quote, |change| >= 1%)
+/// and got no headline: what Google Search research is asked about. Biggest
+/// moves first, one entry per ticker, at most
+/// [`budget_infrastructure::MAX_RESEARCHED_MOVES`].
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn unexplained_moves(
+    snapshot: &budget_domain::portfolio::PortfolioSnapshot,
+) -> Vec<budget_infrastructure::HoldingMove> {
+    use budget_domain::portfolio::PriceProvenance;
+    use rust_decimal::Decimal;
+
+    let mut moves: Vec<(String, Decimal)> = Vec::new();
+    for pp in &snapshot.positions {
+        let ticker = pp.position.ticker.as_str();
+        let Some(q) = pp.quote.as_ref() else { continue };
+        let live = matches!(&q.provenance,
+            PriceProvenance::Market { source } if source != "plaid" && source != "sp500_proxy");
+        let Some(pct) = q.daily_change_pct else {
+            continue;
+        };
+        if !live
+            || pct.abs() < Decimal::from(NOTABLE_MOVE_PCT)
+            || snapshot.news.iter().any(|n| n.ticker.as_str() == ticker)
+            || moves.iter().any(|(t, _)| t == ticker)
+        {
+            continue;
+        }
+        moves.push((ticker.to_owned(), pct));
+    }
+    moves.sort_by(|a, b| b.1.abs().cmp(&a.1.abs()).then(a.0.cmp(&b.0)));
+    moves
+        .into_iter()
+        .take(budget_infrastructure::MAX_RESEARCHED_MOVES)
+        .map(|(ticker, pct)| budget_infrastructure::HoldingMove {
+            ticker,
+            change_pct: pct.round_dp(2).to_string(),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1810,6 +1936,21 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     } else {
         std::collections::BTreeMap::new()
     };
+    // Accounts Plaid syncs (and only while Portfolio Plaid mode is on): their
+    // stored unit price is Plaid's own daily price, shown as is (dated), not an
+    // S&P 500 estimate.
+    let plaid_managed: std::collections::BTreeSet<String> =
+        if let Some(db) = state.settings_db.as_deref() {
+            crate::services::portfolio_payroll::load_settings_for_user(db, user.id())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.api_managed)
+                .map(|s| s.account_label)
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
 
     let needs_spy_proxy = snapshot.positions.iter().any(|pp| {
         pp.quote.is_none()
@@ -1855,8 +1996,11 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
                 pp.position.ticker.as_str().to_owned(),
             ))
         {
-            let proxy =
-                compute_fallback_proxy_quote(manual_unit, bench_base, spy_quote.as_ref(), now);
+            let proxy = if plaid_managed.contains(&pp.position.account_label) {
+                plaid_price_quote(manual_unit, pp.position.baseline_as_of)
+            } else {
+                compute_fallback_proxy_quote(manual_unit, bench_base, spy_quote.as_ref(), now)
+            };
             let mv = budget_domain::money::Money::from_decimal(
                 proxy.price.as_decimal() * pp.position.shares,
             )
@@ -1976,6 +2120,30 @@ fn apply_live_ws_tick_to_quote(
     }
     q.price = tick.price;
     q.as_of = tick.as_of;
+}
+
+/// The quote for a Plaid-synced holding the market feed cannot price (a 401(k)
+/// fund): Plaid's own unit price from the last sync, dated to that sync. It is
+/// reported, not estimated, so it carries no S&P 500 scaling and no daily
+/// change (Plaid gives one price a day).
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn plaid_price_quote(
+    plaid_unit_price: rust_decimal::Decimal,
+    synced_at: chrono::DateTime<chrono::Utc>,
+) -> budget_domain::portfolio::PriceQuote {
+    use budget_domain::money::Money;
+    use budget_domain::portfolio::{PriceProvenance, PriceQuote};
+
+    PriceQuote {
+        price: Money::from_decimal(plaid_unit_price).round_to_cents(),
+        provenance: PriceProvenance::Market {
+            source: "plaid".to_owned(),
+        },
+        as_of: synced_at,
+        daily_change: None,
+        daily_change_pct: None,
+    }
 }
 
 /// Pure generalized fallback quote for ANY holding whose ticker has no live
@@ -2231,7 +2399,64 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
         .await
         .map_err(|e| internal_error(e.to_string()))?;
 
-    Ok(review_run_to_dto(&run))
+    let mut dto = review_run_to_dto(&run);
+    // Holdings that moved with no headline: ask Google Search (real path only;
+    // the mock path makes no network calls). A failure here never fails the
+    // review; it is reported in a note.
+    if let crate::server_state::PortfolioAdvisorMode::Real { vault } = &state.advisor_mode {
+        let moves = unexplained_moves(&run.snapshot);
+        if !moves.is_empty() {
+            let tickers: Vec<&str> = moves.iter().map(|m| m.ticker.as_str()).collect();
+            let research = budget_infrastructure::GeminiWebResearch::new(
+                std::sync::Arc::clone(vault),
+                model_id,
+            )
+            .explain_moves(&moves, run.snapshot.captured_at.date_naive())
+            .await;
+            match research {
+                Ok(Some(r)) => {
+                    dto.web_research = Some(WebResearchDto {
+                        text: r.text,
+                        sources: r
+                            .sources
+                            .into_iter()
+                            .map(|s| WebSourceDto {
+                                title: s.title,
+                                uri: s.uri,
+                            })
+                            .collect(),
+                        search_suggestions_html: r.search_suggestions_html,
+                    });
+                }
+                Ok(None) => {
+                    dto.web_research_note = Some(format!(
+                        "Google Search found no sourced explanation today for: {}.",
+                        tickers.join(", ")
+                    ));
+                }
+                Err(budget_domain::portfolio::AdvisorError::RateLimited(e)) => {
+                    // Seen live 2026-12-10: a key whose plan has no search
+                    // grounding quota gets 429 on every grounded call while plain
+                    // calls work.
+                    tracing::warn!(error = %e, "review: web research refused by quota");
+                    dto.web_research_note = Some(format!(
+                        "Google Search research for {} was refused by the Gemini API quota. \
+                         Search grounding needs quota on the Gemini API project (billing \
+                         enabled); the review itself is unaffected.",
+                        tickers.join(", ")
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "review: web research failed");
+                    dto.web_research_note = Some(format!(
+                        "Google Search research was unavailable this time (for {}).",
+                        tickers.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    Ok(dto)
 }
 
 // ---------------------------------------------------------------------------
@@ -2416,6 +2641,23 @@ mod tests {
     }
 
     #[test]
+    fn a_plaid_price_is_reported_dated_and_never_estimated() {
+        use budget_domain::portfolio::PriceProvenance;
+        let synced = chrono::Utc::now();
+        let q = plaid_price_quote(rust_decimal::Decimal::new(22_69, 2), synced);
+        assert_eq!(q.price.as_decimal(), rust_decimal::Decimal::new(22_69, 2));
+        assert_eq!(
+            q.provenance,
+            PriceProvenance::Market {
+                source: "plaid".to_owned()
+            }
+        );
+        assert_eq!(provenance_to_string(&q.provenance), "market:plaid");
+        assert_eq!(q.as_of, synced);
+        assert!(q.daily_change.is_none() && q.daily_change_pct.is_none());
+    }
+
+    #[test]
     fn fallback_proxy_quote_scales_csv_unit_price_by_spy_move() {
         let now = chrono::Utc::now();
         let spy = PriceQuote {
@@ -2526,6 +2768,8 @@ mod tests {
             },
             total_invested: Money::from_minor(total_invested_cents),
             captured_at: Utc::now(),
+            market_news: Vec::new(),
+            news: Vec::new(),
         }
     }
 
@@ -2640,6 +2884,46 @@ mod tests {
         snap.buffer_total = Money::from_minor(500_000);
         snap.net_worth.total = Money::from_minor(680_000);
         snap
+    }
+
+    #[test]
+    fn only_notable_unexplained_live_moves_are_researched_biggest_first() {
+        fn moved(ticker: &str, pct: i64, source: &str) -> PricedPosition {
+            let mut pp = priced(ticker, 1, Some(10_000), true);
+            if let Some(q) = pp.quote.as_mut() {
+                q.daily_change_pct = Some(rust_decimal::Decimal::new(pct, 2));
+                q.provenance = PriceProvenance::Market {
+                    source: source.to_owned(),
+                };
+            }
+            pp
+        }
+        let mut snap = snapshot(
+            vec![
+                moved("AAPL", -150, "finnhub"), // -1.50%, has a headline below
+                moved("MSFT", -241, "finnhub"), // -2.41%
+                moved("NVDA", 310, "stooq"),    // +3.10%
+                moved("VOO", 40, "finnhub"),    // +0.40%: too small
+                moved("ONMX", -500, "plaid"),   // Plaid-priced fund: no ticker news
+                moved("MSFT", -241, "finnhub"), // same ticker in a second account
+            ],
+            50_000,
+        );
+        snap.news = vec![budget_domain::market_news::NewsItem {
+            ticker: Ticker::try_new("AAPL").unwrap(),
+            id: "1".to_owned(),
+            headline: "AAPL slips".to_owned(),
+            summary: String::new(),
+            source: "Reuters".to_owned(),
+            url: "https://example.test/1".to_owned(),
+            published_at: Utc::now(),
+        }];
+        let moves = unexplained_moves(&snap);
+        let got: Vec<(&str, &str)> = moves
+            .iter()
+            .map(|m| (m.ticker.as_str(), m.change_pct.as_str()))
+            .collect();
+        assert_eq!(got, [("NVDA", "3.10"), ("MSFT", "-2.41")]);
     }
 
     fn rec(subject: ClaimSubject, cited_cents: i64) -> Recommendation {

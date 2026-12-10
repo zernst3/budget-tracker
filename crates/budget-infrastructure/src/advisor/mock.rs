@@ -115,6 +115,8 @@ mod tests {
             },
             total_invested: Money::ZERO,
             captured_at: Utc::now(),
+            market_news: Vec::new(),
+            news: Vec::new(),
         }
     }
 

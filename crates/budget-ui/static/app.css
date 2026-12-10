@@ -28,76 +28,8 @@ body {
   flex-direction: column;
 }
 
-/* ----- Nav bar ----- */
-.nav-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 1rem;
-  padding: 0.6rem 1.25rem;
-  background: #1f2937;
-  color: #f9fafb;
-  position: sticky;
-  top: 0;
-  z-index: 100;
-}
-
-.nav-bar__brand {
-  font-weight: 700;
-  font-size: 1rem;
-  color: #f9fafb;
-  text-decoration: none;
-  letter-spacing: 0.02em;
-}
-
-.nav-bar__links {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem;
-}
-
-/* Active nav link: highlighted with a lighter background */
-.nav-bar__link {
-  color: #d1d5db;
-  text-decoration: none;
-  padding: 0.3rem 0.7rem;
-  border-radius: 4px;
-  font-size: 0.875rem;
-  transition: background 0.12s, color 0.12s;
-}
-
-.nav-bar__link:hover {
-  background: rgba(255,255,255,0.1);
-  color: #f9fafb;
-}
-
-/* "active" class is applied by Dioxus Link when the href matches the current
-   route (the router adds `aria-current="page"` and the `active` class). */
-.nav-bar__link.active,
-.nav-bar__link[aria-current="page"] {
-  background: rgba(255,255,255,0.15);
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.nav-bar__signout {
-  margin-left: 0.5rem;
-  padding: 0.3rem 0.75rem;
-  font-size: 0.85rem;
-  cursor: pointer;
-  background: transparent;
-  color: #d1d5db;
-  border: 1px solid rgba(255,255,255,0.25);
-  border-radius: 4px;
-  transition: background 0.12s, color 0.12s;
-}
-
-.nav-bar__signout:hover {
-  background: rgba(255,255,255,0.1);
-  color: #f9fafb;
-}
+/* ----- Nav (taskbar + Start menu) -----
+   The taskbar in components/nav.rs is styled entirely by xp.css. */
 
 /* ----- Page layout ----- */
 .page-content {
@@ -2120,4 +2052,100 @@ body {
   padding-left: 1.1rem;
   font-size: 0.9rem;
   color: #334155;
+}
+
+/* ===== Sticky table headers (every table) ===================================
+   A sticky header pins to its nearest scroll box. Each table here sits in a
+   wrapper that scrolls sideways (so wide tables fit a phone), and that wrapper
+   is the scroll box, so it also scrolls up and down, capped at most of the
+   screen: a long table scrolls inside it and its header stays in view. Chorale
+   tables (the ledger days) pin their own headers inside their own scroll box.
+   The header cells need an opaque background so rows pass under them. */
+.envelope-table-wrap,
+.portfolio-table-wrap,
+.table-scroll {
+  max-height: min(75vh, 46rem);
+  max-height: min(75dvh, 46rem);
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.envelope-table > thead th,
+.positions-table > thead th,
+.held-money__rows > thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f8fafc;
+  box-shadow: inset 0 -1px 0 #e2e8f0;
+}
+
+/* ===== Review: today's market news ======================================== */
+.review-news {
+  margin-top: 1rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.review-news__title {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+}
+
+.review-news__list,
+.review-news__sources {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.9rem;
+}
+
+.review-news__item {
+  margin-bottom: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+.review-news__ticker {
+  display: inline-block;
+  min-width: 3.5rem;
+  margin-right: 0.4rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-news__meta,
+.review-news__note {
+  color: #64748b;
+  font-size: 0.82rem;
+}
+
+.review-news__web {
+  margin-top: 0.8rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid #e2e8f0;
+}
+
+.review-news__web h4 {
+  margin: 0 0 0.4rem;
+  font-size: 0.92rem;
+}
+
+.review-news__web-text {
+  white-space: pre-wrap;
+  font-size: 0.9rem;
+}
+
+.review-news__suggestions {
+  display: block;
+  width: 100%;
+  height: 4.5rem;
+  margin-top: 0.5rem;
+  border: 0;
+}
+
+.review-news__subtitle {
+  margin: 0.8rem 0 0.35rem;
+  font-size: 0.92rem;
 }

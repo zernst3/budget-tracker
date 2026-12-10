@@ -423,6 +423,7 @@ mod tests {
             is_carryover_correction: false,
             split_parent_id: None,
             held_label: None,
+            local_name: None,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1: default false — not a transfer.

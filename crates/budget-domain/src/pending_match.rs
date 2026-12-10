@@ -71,6 +71,11 @@ pub struct MatchCandidate {
     pub amount: Money,
     /// Merchant / bank description.
     pub description: String,
+    /// The row is already triaged as a transfer (a card payment entered by
+    /// hand before it posted). Such a row matches only on the exact amount AND
+    /// shared merchant words: a same-amount expense taking it over would inherit
+    /// the transfer flag and drop out of the budget.
+    pub is_transfer: bool,
 }
 
 impl From<&crate::transaction::Transaction> for MatchCandidate {
@@ -80,6 +85,7 @@ impl From<&crate::transaction::Transaction> for MatchCandidate {
             date: t.date,
             amount: t.amount,
             description: t.description.clone(),
+            is_transfer: t.is_transfer,
         }
     }
 }
@@ -187,6 +193,11 @@ pub fn score_pending_match(closed: &MatchCandidate, open: &MatchCandidate) -> Op
 
     let closed_abs = closed.amount.abs().round_to_cents();
     let open_abs = open.amount.abs().round_to_cents();
+    // A transfer row (or a transfer settling one) is paired only on the exact
+    // amount and shared merchant words (see `MatchCandidate::is_transfer`).
+    if (open.is_transfer || closed.is_transfer) && (closed_abs != open_abs || merchant == 0) {
+        return None;
+    }
     let amount_score = if closed_abs == open_abs {
         EXACT_AMOUNT_SCORE
     } else {
@@ -256,11 +267,46 @@ mod tests {
 
     fn cand(desc: &str, cents: i64, y: i32, m: u32, d: u32) -> MatchCandidate {
         MatchCandidate {
+            is_transfer: false,
             id: TransactionId::generate(),
             date: NaiveDate::from_ymd_opt(y, m, d).unwrap(),
             amount: Money::from_minor(cents),
             description: desc.to_owned(),
         }
+    }
+
+    fn transfer(desc: &str, cents: i64, y: i32, m: u32, d: u32) -> MatchCandidate {
+        MatchCandidate {
+            is_transfer: true,
+            ..cand(desc, cents, y, m, d)
+        }
+    }
+
+    #[test]
+    fn a_pasted_card_payment_triaged_as_transfer_is_taken_over() {
+        // The 2026-12-10 switch: a pasted, transfer-triaged store card payment
+        // and Plaid's own copy of it.
+        let pasted = transfer("AMZ_STORECRD_PMT PAYMENT ON 12/09", -26_150, 2026, 12, 9);
+        let plaid = cand(
+            "ACH HOLD AMZ_STORECRD_PMT PAYMENT ON 12/09",
+            -26_150,
+            2026,
+            12,
+            9,
+        );
+        let pairs =
+            suggest_pending_matches(std::slice::from_ref(&plaid), std::slice::from_ref(&pasted));
+        assert_eq!(pairs.get(&plaid.id), Some(&pasted.id));
+    }
+
+    #[test]
+    fn a_same_amount_expense_never_takes_over_a_transfer() {
+        let pasted = transfer("AMZ_STORECRD_PMT PAYMENT", -26_150, 2026, 12, 9);
+        let expense = cand("BLUE BOTTLE COFFEE", -26_150, 2026, 12, 9);
+        assert_eq!(score_pending_match(&expense, &pasted), None);
+        // Shared words but a different amount: still not a transfer match.
+        let near = cand("AMZ_STORECRD_PMT PAYMENT", -26_000, 2026, 12, 9);
+        assert_eq!(score_pending_match(&near, &pasted), None);
     }
 
     #[test]

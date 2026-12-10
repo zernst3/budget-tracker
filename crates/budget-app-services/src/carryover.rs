@@ -243,6 +243,7 @@ impl CarryoverService {
             is_carryover_correction: true,
             split_parent_id: None,
             held_label: None,
+            local_name: None,
             matched_transaction_id: None,
             comment: Some(reason.to_owned()),
             is_transfer: false,

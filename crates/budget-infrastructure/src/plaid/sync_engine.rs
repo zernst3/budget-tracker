@@ -198,6 +198,7 @@ impl SyncApplier {
         // parts point at this id) and held money keeps its balance name.
         txn.split_parent_id = stored.split_parent_id;
         txn.held_label.clone_from(&stored.held_label);
+        txn.local_name.clone_from(&stored.local_name);
         txn.created_at = stored.created_at;
     }
 

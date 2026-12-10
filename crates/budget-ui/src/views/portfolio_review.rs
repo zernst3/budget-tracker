@@ -309,6 +309,11 @@ pub fn PortfolioReviewView() -> Element {
                                             positions.restart();
                                             balances.restart();
                                             connections.restart();
+                                            // The sync marks the accounts it manages
+                                            // (`api_managed`); reload so Configurations
+                                            // shows "Via Plaid" without a page reload.
+                                            let mut ps = payroll_settings;
+                                            ps.restart();
                                             if let Ok(fresh) = portfolio_snapshot().await {
                                                 cached_snapshot.set(Some(fresh));
                                             }
@@ -1623,6 +1628,14 @@ fn ReviewResult(review: ReviewResultDto) -> Element {
                         InsightCard { key: "{i}", rec: rec.clone() }
                     }
                 }
+            }
+
+            // Same-day headlines and Google Search research (Phase 7).
+            super::review_market_news::ReviewMarketNews {
+                news: review.news.clone(),
+                market_news: review.market_news.clone(),
+                web_research: review.web_research.clone(),
+                web_research_note: review.web_research_note.clone(),
             }
 
             // The standing not-financial-advice disclaimer (N3) — always rendered.

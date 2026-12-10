@@ -151,6 +151,9 @@ pub struct Model {
     /// balance this row belongs to, e.g. "Sublet security deposit". The row is a
     /// transfer, excluded from budget math. NULL otherwise.
     pub held_label: Option<String>,
+    /// The owner's own name for the row (migration m0021). `description` keeps
+    /// the bank's text for matching; this is only displayed. NULL = not renamed.
+    pub local_name: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

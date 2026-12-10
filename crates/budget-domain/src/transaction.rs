@@ -143,6 +143,11 @@ pub struct Transaction {
     /// expense; the label's sum is what is still held (positive: held for someone
     /// else; negative: owed back to the user). `None` otherwise.
     pub held_label: Option<String>,
+    /// The owner's own name for the row (migration m0021), shown in place of
+    /// `description` when set. `description` keeps the bank's text, which is
+    /// what every matcher reads; nothing matches on this, and no sync or
+    /// take-over overwrites it. `None` = not renamed.
+    pub local_name: Option<String>,
     /// When the row was created (UTC, `DOMAIN-7`).
     pub created_at: DateTime<Utc>,
     /// When the row was last updated (UTC, `DOMAIN-7`).
@@ -209,6 +214,17 @@ impl Transaction {
 }
 
 impl Transaction {
+    /// The name to show: the owner's `local_name` when set (and not blank),
+    /// otherwise the bank's `description`. Never use this for matching.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.local_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.description)
+    }
+
     /// Whether this row is held money (not the user's to spend, §2.11).
     #[must_use]
     pub const fn is_held(&self) -> bool {
@@ -276,6 +292,7 @@ mod tests {
             is_carryover_correction: false,
             split_parent_id: None,
             held_label: None,
+            local_name: None,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,

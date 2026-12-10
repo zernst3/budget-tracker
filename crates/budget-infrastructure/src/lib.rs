@@ -76,8 +76,8 @@ pub use portfolio_sources::{ManualCashBalanceSource, ManualPositionSource};
 // with NO API key (Stooq + manual); the Finnhub key (vault secret
 // `FINNHUB_API_KEY_SECRET`) only upgrades to real-time quotes.
 pub use market_data::{
-    ChainMarketDataProvider, FINNHUB_API_KEY_SECRET, FinnhubMarketData, ManualPriceSource,
-    MockMarketDataProvider, MockQuote, StooqMarketData,
+    ChainMarketDataProvider, FINNHUB_API_KEY_SECRET, FinnhubMarketData, FinnhubNews,
+    ManualPriceSource, MockMarketDataProvider, MockQuote, StooqMarketData,
 };
 
 // Dividend-data adapters for DRIP & real-time tracking (`§Phase 7`): the
@@ -106,6 +106,7 @@ pub use advisor::{
     parse_trade_confirmation_heuristic, propose_budget_action_heuristic, suggest_triage_heuristic,
     suggest_triage_heuristic_with_history, validate_pending_matches,
 };
+pub use advisor::{GeminiWebResearch, HoldingMove, MAX_RESEARCHED_MOVES, WebResearch, WebSource};
 
 // Plaid integration (build step 8, SPEC §6): the reqwest HTTP client + the
 // cursor-sync/reconcile engine. Both implement domain ports so the service layer

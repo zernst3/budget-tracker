@@ -196,13 +196,16 @@ impl TransactionRepository for PostgresTransactionRepository {
         use sea_orm::Condition;
 
         // BUDGET-NO-DOUBLE-CHARGE-1: the open charges a closed CSV/bank row may
-        // settle at triage — `pending` rows (categorized or not) plus UNMATCHED
-        // `expected` placeholders. Rollover and transfer rows are never candidates.
+        // settle at triage — `pending` rows (categorized, transfer, or neither)
+        // plus UNMATCHED `expected` placeholders. Rollover rows are never
+        // candidates. Transfer rows are, so a card payment pasted and triaged
+        // before it posted is taken over instead of duplicated; the matcher pairs
+        // them only on an exact amount and shared merchant words
+        // (`pending_match::MatchCandidate::is_transfer`).
         // One query, scoped to the user (SQL-DB-NPLUSONE-1, SPEC §9.1).
         let models = transactions::Entity::find()
             .filter(transactions::Column::UserId.eq(user_id.value()))
             .filter(transactions::Column::IsRollover.eq(false))
-            .filter(transactions::Column::IsTransfer.eq(false))
             .filter(
                 Condition::any()
                     .add(transactions::Column::Status.eq(transactions::TransactionStatus::Pending))
