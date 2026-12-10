@@ -12,6 +12,7 @@
 use dioxus::prelude::*;
 
 use super::retirement_accounts::AccountProfilesTable;
+use super::retirement_projections::ProjectionsSection;
 use crate::services::retirement_goals::{
     CashFlowDto, GoalsFormDto, RetirementGoalsPageDto, SnapshotStatusDto, TriState,
     get_retirement_goals, monthly_withdrawal_hint, save_retirement_goals,
@@ -49,8 +50,9 @@ pub fn RetirementGoalsCard() -> Element {
 
 #[component]
 fn GoalsBody(dto: RetirementGoalsPageDto, refresh: Signal<u32>) -> Element {
+    let goals_saved = use_signal(|| 0_u32);
     rsx! {
-        GoalsForm { initial: dto.goals.clone(), saved: dto.goals_saved }
+        GoalsForm { initial: dto.goals.clone(), saved: dto.goals_saved, save_count: goals_saved }
         h3 { class: "account-card__title", style: "margin-top: 1.5rem;", "Investment accounts" }
         AccountProfilesTable {
             rows: dto.accounts.clone(),
@@ -61,6 +63,7 @@ fn GoalsBody(dto: RetirementGoalsPageDto, refresh: Signal<u32>) -> Element {
         h3 { class: "account-card__title", style: "margin-top: 1.5rem;", "From your data" }
         CashFlowLine { cash_flow: dto.cash_flow.clone() }
         SnapshotLine { status: dto.snapshots.clone() }
+        ProjectionsSection { goals_saved, profiles_saved: refresh }
     }
 }
 
@@ -68,7 +71,7 @@ fn GoalsBody(dto: RetirementGoalsPageDto, refresh: Signal<u32>) -> Element {
 const ROW_STYLE: &str = "display: flex; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;";
 
 #[component]
-fn GoalsForm(initial: GoalsFormDto, saved: bool) -> Element {
+fn GoalsForm(initial: GoalsFormDto, saved: bool, mut save_count: Signal<u32>) -> Element {
     let form = use_signal(|| initial.clone());
     let mut saving = use_signal(|| false);
     let mut banner: Signal<Option<Result<String, String>>> = use_signal(|| None);
@@ -86,6 +89,8 @@ fn GoalsForm(initial: GoalsFormDto, saved: bool) -> Element {
                 Ok(stored) => {
                     form_w.set(stored);
                     banner.set(Some(Ok("Goals saved.".to_owned())));
+                    // Recompute the projections from the saved goals.
+                    save_count += 1;
                 }
                 Err(e) => banner.set(Some(Err(format!("Not saved: {e}")))),
             }

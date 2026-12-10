@@ -36,6 +36,9 @@ pub mod portfolio_intake;
 pub mod portfolio_payroll;
 pub mod portfolio_review;
 pub mod retirement_goals;
+pub mod retirement_projections;
+#[cfg(feature = "server")]
+mod retirement_projections_format;
 pub mod signin;
 pub mod split_hold;
 pub mod triage;
