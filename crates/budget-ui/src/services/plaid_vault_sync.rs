@@ -60,6 +60,9 @@ pub struct PlaidVaultSyncResultDto {
     pub login_required_institutions: Vec<String>,
     /// Non-fatal per-item error messages (never containing secret material).
     pub warnings: Vec<String>,
+    /// One note per connection: whether Plaid checked with the institution
+    /// just now (the pre-sync refresh), and if not, how old the data is.
+    pub freshness: Vec<String>,
 }
 
 /// Which Plaid product family a configured token reference targets.
@@ -458,6 +461,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
         positions_upserted: 0,
         login_required_institutions: Vec::new(),
         warnings: Vec::new(),
+        freshness: Vec::new(),
     };
 
     for skipped in &skipped_refs {
@@ -485,6 +489,30 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
         .chain(crate::services::data_source::load_ledger_plaid_since(user.id()).await?)
         .max()
         .unwrap_or(chrono::NaiveDate::MIN);
+    // Ask Plaid to check with every institution now, all at once, before the
+    // sync reads Plaid's data (`docs/PLAID_SYNC_DESIGN.md` §2.12): without it
+    // the sync shows whatever Plaid fetched on its own schedule, hours ago.
+    let tokens = futures::future::join_all(token_refs.iter().map(|r| {
+        let vault = Arc::clone(&vault);
+        async move { (r, vault.get_secret(&r.secret_name).await) }
+    }))
+    .await;
+    let readable: Vec<(&PlaidTokenRef, String)> = tokens
+        .into_iter()
+        .filter_map(|(r, tok)| tok.ok().filter(|t| !t.trim().is_empty()).map(|t| (r, t)))
+        .collect();
+    let checks = crate::services::plaid_freshness::refresh_all(
+        &api,
+        &readable,
+        budget_infrastructure::plaid::RefreshTiming::SYNC_BUTTON,
+    )
+    .await;
+    drop(readable);
+    result.freshness = checks
+        .iter()
+        .map(crate::services::plaid_freshness::freshness_note)
+        .collect();
+
     // A carryover correction is posted in the current month, so open it first
     // (the same lazy init the Ledger runs).
     if modes.ledger_plaid {

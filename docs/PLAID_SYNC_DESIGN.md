@@ -206,6 +206,17 @@ One bank row is sometimes several things at once. A sublet's first payment of $3
 
 ---
 
+### 2.12 Checking with the bank on every sync
+
+`/transactions/sync` and `/investments/holdings/get` return what Plaid already holds, and Plaid fetches from most institutions one to four times a day on its own schedule. On 2026-12-10, Plaid had not fetched from the bank for about 17 hours, so charges that had already posted still showed as pending and the sync had nothing new to bring in. The owner's goal is that Sync shows each account as it is at that moment.
+
+- Before syncing, the server calls `/transactions/refresh` (bank and card connections) or `/investments/refresh` (brokerages) for every configured connection at once. It then checks `/item/get` (`status.transactions.last_successful_update` or `status.investments.last_successful_update`) every 2 seconds until Plaid reports a newer fetch, for up to 30 seconds. Plaid documents a refresh as usually under 10 seconds and sometimes 30 or more.
+- The sync runs whatever happens. A refused refresh (plan without the add-on, unsupported institution) or one still running after 30 seconds only means the sync shows Plaid's older data, and the sync message says how old ("Plaid last checked Dec 9, 7:02 PM").
+- The sync message carries one note per connection, for example "Bank of America: Plaid checked for new data just now (Dec 10, 11:46 AM)".
+- Cost: both refresh add-ons are in Plaid's Trial plan (the owner checked on 2026-12-10). Paid plans bill them per request, so each Sync click then costs one refresh per connection.
+- Balances were already live: `/accounts/balance/get` asks the bank on each call.
+- Even a fresh fetch shows what the bank's data feed reports, which can trail the bank's own app (an ACH hold that posts under a new name, for example).
+
 ## 3. Decisions for sign-off
 
 | # | Decision | Recommendation | Alternatives |

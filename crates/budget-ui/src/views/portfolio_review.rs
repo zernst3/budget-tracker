@@ -319,12 +319,18 @@ pub fn PortfolioReviewView() -> Element {
                                                 cached_snapshot.set(Some(fresh));
                                             }
                                             if r.login_required_institutions.is_empty() {
-                                                reauth_notice.set(Some(format!(
+                                                let mut notice = format!(
                                                     "Plaid synced {} item(s): {} holding(s), {} cash balance(s).",
                                                     r.items_processed,
                                                     r.positions_upserted,
                                                     r.cash_balances_updated
-                                                )));
+                                                );
+                                                if !r.freshness.is_empty() {
+                                                    notice.push(' ');
+                                                    notice.push_str(&r.freshness.join(". "));
+                                                    notice.push('.');
+                                                }
+                                                reauth_notice.set(Some(notice));
                                             } else {
                                                 reauth_notice.set(Some(format!(
                                                     "Re-auth needed (Update Mode, 0 extra Items): {}. See docs/PLAID_TOKEN_RUNBOOK.md.",

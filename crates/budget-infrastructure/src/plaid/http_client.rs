@@ -283,6 +283,34 @@ pub struct PlaidInvestmentsHoldingsResponse {
     pub securities: Vec<PlaidWireSecurity>,
 }
 
+/// The part of Plaid's `/item/get` response the pre-sync refresh reads:
+/// `status.{transactions,investments}.last_successful_update`, when Plaid last
+/// fetched that product's data from the institution.
+#[derive(Debug, Clone, Deserialize)]
+struct ItemGetResponse {
+    #[serde(default)]
+    status: Option<ItemGetStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ItemGetStatus {
+    #[serde(default)]
+    transactions: Option<ItemProductStatus>,
+    #[serde(default)]
+    investments: Option<ItemProductStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ItemProductStatus {
+    #[serde(default)]
+    last_successful_update: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `/transactions/refresh` and `/investments/refresh` answer with only a
+/// `request_id`.
+#[derive(Debug, Clone, Deserialize)]
+struct RefreshResponse {}
+
 /// Response envelope from Plaid `/accounts/balance/get`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlaidAccountsBalanceResponse {
@@ -393,6 +421,43 @@ struct PlaidApiError {
 // ---------------------------------------------------------------------------
 // Port impl
 // ---------------------------------------------------------------------------
+
+#[async_trait]
+impl super::refresh::BankRefresh for HttpPlaidApi {
+    async fn last_bank_fetch(
+        &self,
+        access_token: &str,
+        product: super::refresh::RefreshProduct,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, PlaidError> {
+        use super::refresh::RefreshProduct;
+        let resp: ItemGetResponse = self
+            .post("/item/get", AccessTokenOnlyBody { access_token })
+            .await?;
+        Ok(resp
+            .status
+            .and_then(|s| match product {
+                RefreshProduct::Transactions => s.transactions,
+                RefreshProduct::Investments => s.investments,
+            })
+            .and_then(|t| t.last_successful_update))
+    }
+
+    async fn request_refresh(
+        &self,
+        access_token: &str,
+        product: super::refresh::RefreshProduct,
+    ) -> Result<(), PlaidError> {
+        use super::refresh::RefreshProduct;
+        let path = match product {
+            RefreshProduct::Transactions => "/transactions/refresh",
+            RefreshProduct::Investments => "/investments/refresh",
+        };
+        let _: RefreshResponse = self
+            .post(path, AccessTokenOnlyBody { access_token })
+            .await?;
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl PlaidApi for HttpPlaidApi {

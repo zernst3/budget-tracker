@@ -22,6 +22,7 @@
 mod http_client;
 mod local_secret;
 mod mock_client;
+mod refresh;
 mod sync_engine;
 mod wire;
 
@@ -30,6 +31,7 @@ pub use http_client::{
     PlaidEnvironment, PlaidHoldingAccount, PlaidInvestmentsHoldingsResponse, PlaidWireHolding,
     PlaidWireSecurity,
 };
+pub use refresh::{BankRefresh, RefreshOutcome, RefreshProduct, RefreshTiming, refresh_from_bank};
 pub use sync_engine::SeaOrmPlaidSyncEngine;
 
 // STAGE-1 local-testing mock (OFF by default; selected only by PLAID_MODE=mock at
