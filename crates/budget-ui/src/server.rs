@@ -361,6 +361,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     // AI Portfolio Insights state (positions / cash / review). The advisor /
     // market / vault selection inside `from_connections` is driven by `AI_MODE`
     // (`mock` | `local` | default Azure Key Vault).
+    // The Amazon email route needs the owner too; `single_user` moves below.
+    let ingest_user = single_user.as_ref().map(|u| (u.id, u.tracking_start_date));
+
     let portfolio_state = match single_user {
         Some(user) => match PortfolioState::from_connections(
             portfolio_positions_db,
@@ -380,6 +383,32 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
                 None
             }
         },
+        None => None,
+    };
+
+    // Forwarded Amazon emails (`POST /api/ingest/amazon`): mounted only when the
+    // forwarder is configured, the owner resolved and the AI reader is wired.
+    let amazon_reader = portfolio_state.as_ref().map(|ps| match &ps.advisor_mode {
+        crate::server_state::PortfolioAdvisorMode::Mock => {
+            crate::amazon_ingest::EmailReader::Offline
+        }
+        crate::server_state::PortfolioAdvisorMode::Real { vault } => {
+            crate::amazon_ingest::EmailReader::Gemini {
+                vault: std::sync::Arc::clone(vault),
+                models: crate::services::portfolio_review::allowed_model_ids(),
+            }
+        }
+    });
+    let amazon_ingest = match ingest_user {
+        Some((user_id, tracking_start_date)) => crate::amazon_ingest::AmazonIngestState::from_env(
+            user_id,
+            tracking_start_date,
+            amazon_reader,
+            Database::connect(&database_url)
+                .await
+                .context("connecting to the database (Amazon email)")?,
+        )
+        .map_err(|e| anyhow::anyhow!("configuring the Amazon email route: {e}"))?,
         None => None,
     };
 
@@ -470,6 +499,13 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         // Quietly accept Dioxus's debug hot-reload probe (`/_dioxus`) when running
         // the compiled debug binary directly so DevTools stays free of WS errors.
         .route("/_dioxus", get(crate::finnhub_ws::noop_dev_ws))
+        // Mailgun's inbound route for forwarded Amazon emails. Outside sign-in;
+        // the handler checks Mailgun's signature and the sender itself, and
+        // answers 404 unless `AmazonIngestState` is mounted below.
+        .route(
+            "/api/ingest/amazon",
+            axum::routing::post(crate::amazon_ingest::handle),
+        )
         // Dioxus fullstack app: SSR HTML + client bundle + server functions
         .serve_dioxus_application(config, crate::App)
         // Revalidate unversioned WASM/JS bundles on reload so browsers never
@@ -491,6 +527,11 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .layer(Extension(state))
         .layer(Extension(signin_state))
         .layer(session_layer);
+
+    let router = match amazon_ingest {
+        Some(state) => router.layer(Extension(state)),
+        None => router,
+    };
 
     // Mount the AI Portfolio Insights state only when it resolved (see above).
     let router = match portfolio_state {

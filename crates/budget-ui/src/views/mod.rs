@@ -2,6 +2,7 @@
 //! primitives from [`crate::components`]; primitives never compose views.
 
 mod account;
+mod amazon_email_reviews;
 mod annual_actuals_card;
 mod assistant_panel;
 mod backup_card;

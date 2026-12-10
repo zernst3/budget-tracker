@@ -124,6 +124,18 @@ variable "mailgun_key_vault_url" {
   default     = "https://kvsharedupp3t9.vault.azure.net/"
 }
 
+variable "amazon_email_forwarder" {
+  description = "The owner's Gmail address that forwards Amazon's order emails (AMAZON_EMAIL_FORWARDER, docs/AMAZON_EMAIL_INGEST.md). Empty leaves POST /api/ingest/amazon unmounted. The Mailgun webhook signing key is the secret mailgun-webhook-signing-key in mailgun_key_vault_url. Set in terraform.tfvars (gitignored)."
+  type        = string
+  default     = ""
+}
+
+variable "amazon_email_account_id" {
+  description = "Optional ledger account id (UUID) of the Amazon Store Card; email rows land on it (AMAZON_EMAIL_ACCOUNT_ID). Empty: rows carry no account."
+  type        = string
+  default     = ""
+}
+
 variable "custom_domain" {
   description = "Public host name. Passkeys (WebAuthn RP ID) and cookies are bound to it, so it must not change once passkeys exist."
   type        = string

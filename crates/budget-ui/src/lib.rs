@@ -46,6 +46,10 @@ pub mod views;
 // heavy deps it uses live in the not-wasm32 target block, so the wasm graph stays
 // clean regardless; the feature gate just strips the server bodies on the client.
 // The `budget-server` host builds it and mounts it as an Axum `Extension` layer.
+// `POST /api/ingest/amazon`: Mailgun's inbound route for forwarded Amazon
+// emails (`docs/AMAZON_EMAIL_INGEST.md`). Server-only, like `backup`.
+#[cfg(feature = "server")]
+pub mod amazon_ingest;
 #[cfg(feature = "server")]
 pub mod backup;
 #[cfg(feature = "server")]

@@ -196,7 +196,9 @@ dioxus-cli-config = "0.7"
 
 # The Axum host. Pinned to 0.8 to match the version dioxus-server + the AuthedUser
 # extractor (budget-infrastructure) resolve against.
-axum = { version = "0.8", features = ["ws"] }
+# `multipart`: Mailgun posts an email with attachments as multipart/form-data
+# (`amazon_ingest`). Its multer dependency is already in Cargo.lock.
+axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio = { workspace = true }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

@@ -115,6 +115,13 @@ resource "azurerm_container_app_environment" "main" {
   location                   = azurerm_resource_group.main.location
   log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
   tags                       = local.tags
+
+  # Azure gave this environment the built-in Consumption workload profile.
+  # Declared here so Terraform stops planning to remove it from the live app.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
 }
 
 # ---- Container App (scale-to-zero monolith) ---------------------------------
@@ -128,6 +135,7 @@ resource "azurerm_container_app" "main" {
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.main.id
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
   tags                         = local.tags
 
   identity {
@@ -279,6 +287,21 @@ resource "azurerm_container_app" "main" {
         content {
           name        = env.key
           secret_name = env.value
+        }
+      }
+
+      # Forwarded Amazon emails (docs/AMAZON_EMAIL_INGEST.md): set only when
+      # configured, so an empty value leaves the route unmounted.
+      dynamic "env" {
+        for_each = {
+          for k, v in {
+            AMAZON_EMAIL_FORWARDER  = var.amazon_email_forwarder
+            AMAZON_EMAIL_ACCOUNT_ID = var.amazon_email_account_id
+          } : k => v if v != ""
+        }
+        content {
+          name  = env.key
+          value = env.value
         }
       }
 

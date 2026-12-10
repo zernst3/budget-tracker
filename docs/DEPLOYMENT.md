@@ -15,9 +15,28 @@ Status as of 2026-12-09. The cost reasoning behind these choices is in `docs/AZU
 | Connection URLs in Key Vault `budgettrackerprodkv`: `database-url` (pooled, for the app) and `database-url-direct` (for the transfer) | Key Vault | byte-for-byte check against Neon's values |
 | Terraform: the retired Neon-on-Azure resource is gone; `DATABASE_URL` comes from the vault secret by URI; `AZURE_CLIENT_ID` is set | `infra/` | `terraform validate` |
 
+## Still to do (as of 2026-12-09, after the first deploy)
+
+Deployed and running: the image is in GHCR (public); the app, its environment and its log workspace exist; the data was copied to Neon (19 tables, 395 transactions, money total matched); migrations m0018 and m0019 ran on first start. The local database `budget_prod` is now a read-only fallback: do not run the local app against it.
+
+1. **DNS at Squarespace** for `zachary-ernst.dev`:
+
+   | Type | Host | Value |
+   |---|---|---|
+   | CNAME | `budget` | `budget-tracker-prod-app.happymoss-757262ce.eastus.azurecontainerapps.io` |
+   | TXT | `asuid.budget` | `8F13A9F2CEFA9530D3D6219BC5C95DFFEDC577DA6AF6EC8628FEC53A09F69EAF` |
+
+2. **Second apply** with `custom_domain_dns_ready = true` once both records resolve (binds the domain, issues the managed certificate).
+3. **First sign-in** at https://budget.zachary-ernst.dev: email `zach@local.dev`, password, emailed code. Then add a passkey on each device under **Settings → Passkeys**.
+4. **Plaid tokens and the switch:** tokens via `scripts/plaid-link.sh` (`docs/PLAID_TOKEN_RUNBOOK.md`). Then set `plaid_enabled = true`, `plaid_environment = "production"` and `plaid_token_refs` in `infra/terraform.tfvars`, apply, and follow `docs/PLAID_SWITCH_RUNBOOK.md`.
+5. **CI deploys:** the deploy job is skipped until GitHub can sign in to Azure (see "GitHub setup" below). Until then, a release is `az containerapp update -g budget-tracker-prod-rg -n budget-tracker-prod-app --image ghcr.io/zernst3/budget-tracker:<commit sha>`.
+6. **Cloud database backups:** `scripts/backup.sh` only backs up the local database. It also defaults to the container name `budget-local-pg`, but the local database runs in `budget-prod-db`, so pass `PG_DOCKER_CONTAINER=budget-prod-db` or fix the default. A scheduled dump of the Neon database is not set up yet.
+7. **Sibling repos:** `rust-portfolio` and `itinerary-app` each have one local commit on `main` (they read the Mailgun key from the shared vault; already applied). Pushing `main` there starts their deploy workflows, which is harmless but not needed.
+8. **Later:** one remote Terraform state for all four repos, one shared GitHub OIDC app, removing a passkey (no button yet), moving the Gemini key (same as itinerary's) to the shared vault, and the portfolio review redesign (`docs/PORTFOLIO_REVIEW_REDESIGN.md`).
+
 ## Going live at budget.zachary-ernst.dev
 
-Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `LOGIN_CODE_EMAILS` / `MAILGUN_DOMAIN` / `MAILGUN_KEY_VAULT_URL`, `PLAID_ENV`, `PLAID_TOKEN_REFS`. `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
+Terraform (`infra/`) now sets every container setting: `DATABASE_URL` and Plaid's credentials by Key Vault reference, `AZURE_CLIENT_ID`, `BUDGET_USER_EMAIL`, `WEBAUTHN_RP_ID` / `WEBAUTHN_RP_ORIGIN` for the domain, `LOGIN_CODE_EMAILS` / `MAILGUN_DOMAIN` / `MAILGUN_KEY_VAULT_URL`, `PLAID_ENV`, `PLAID_TOKEN_REFS`, and, when `amazon_email_forwarder` is set, `AMAZON_EMAIL_FORWARDER` / `AMAZON_EMAIL_ACCOUNT_ID` for forwarded Amazon emails (`docs/AMAZON_EMAIL_INGEST.md`; signing key `mailgun-webhook-signing-key` in the shared vault). `AI_MODE` stays unset, so Gemini and Finnhub keys are read from Key Vault (`gemini-api-key`, `finnhub-api-key`). The plan against the live state adds 3 resources (log workspace, Container Apps environment, app) and changes nothing that exists.
 
 1. **The image exists in GHCR**: merge to `main` so CI pushes `ghcr.io/zernst3/budget-tracker:latest`, and make the package public (or set `ghcr_pull_token`).
 2. **Secrets in the vault** (values never printed; `database-url` and `database-url-direct` are already there): `plaid-client-id`, `plaid-secret`, `gemini-api-key`, `finnhub-api-key`, `mailgun-api-key` (a Mailgun sending key for `mg.zachary-ernst.dev`; see "Signing in" below).

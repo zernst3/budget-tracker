@@ -18,6 +18,7 @@
 //! - [`assistant`] — [`GeminiBudgetAssistant`] + deterministic offline parser
 //!   for natural-language Propose -> Confirm budget actions.
 
+pub mod amazon_email;
 pub mod assistant;
 pub mod gemini;
 pub mod mock;
@@ -285,6 +286,7 @@ mod no_fabrication_tests {
 
     const SOURCES: &[(&str, &str)] = &[
         ("mod.rs", include_str!("mod.rs")),
+        ("amazon_email.rs", include_str!("amazon_email.rs")),
         ("assistant.rs", include_str!("assistant.rs")),
         ("gemini.rs", include_str!("gemini.rs")),
         ("trade_intake.rs", include_str!("trade_intake.rs")),

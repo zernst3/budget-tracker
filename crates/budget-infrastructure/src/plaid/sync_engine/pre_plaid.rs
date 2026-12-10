@@ -50,7 +50,9 @@ pub(super) struct Adoption {
 }
 
 /// Whether `row` is a charge entered outside Plaid that Plaid may take over: no
-/// Plaid id (a CSV import's `csv:` duplicate-check key is not one), not a system row (rollover, carryover correction, fund draw), and
+/// Plaid id (a CSV import's `csv:` duplicate-check key is not one), not created
+/// from a forwarded email (an account Plaid does not cover), not a system row
+/// (rollover, carryover correction, fund draw), and
 /// either still pending or settled on the cutover day itself.
 #[must_use]
 pub(super) fn is_pre_plaid_charge(row: &Transaction, cutover: NaiveDate) -> bool {
@@ -58,6 +60,7 @@ pub(super) fn is_pre_plaid_charge(row: &Transaction, cutover: NaiveDate) -> bool
         || (row.status == TransactionStatus::Settled
             && row.date == cutover
             && !row.carries_plaid_id()
+            && !row.came_from_email()
             && !row.is_carryover()
             && !row.is_fund_draw)
 }
