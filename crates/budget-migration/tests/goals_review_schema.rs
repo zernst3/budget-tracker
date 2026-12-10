@@ -47,9 +47,10 @@ async fn must(db: &DatabaseConnection, sql: &str) {
 }
 
 async fn must_fail(db: &DatabaseConnection, sql: &str, why: &str) {
-    if exec(db, sql).await.is_ok() {
-        panic!("expected a constraint violation ({why}): {sql}");
-    }
+    assert!(
+        exec(db, sql).await.is_err(),
+        "expected a constraint violation ({why}): {sql}"
+    );
 }
 
 async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
