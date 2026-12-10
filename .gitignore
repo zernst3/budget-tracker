@@ -16,6 +16,8 @@ crash.log
 /backups/
 /imports/
 *.dump
+# Encrypted Plaid token backups (scripts/plaid-token-backup.sh): keep them outside the repo
+*.enc
 
 # OS
 .DS_Store
