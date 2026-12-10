@@ -53,7 +53,7 @@ use dioxus::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::Route;
-use crate::components::{KeyColumnsToggle, NavBar, use_key_columns};
+use crate::components::{KeyColumnsToggle, NavBar, WindowControls, use_key_columns};
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
     MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
@@ -548,6 +548,7 @@ pub fn LedgerView() -> Element {
             NavBar { on_signout }
 
             main { class: "page-content",
+                WindowControls {}
                 h1 { class: "page-title", "Ledger" }
 
                 MonthNavBar {

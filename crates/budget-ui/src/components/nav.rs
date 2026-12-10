@@ -7,75 +7,44 @@
 //! screen (on desktop and phone alike):
 //!
 //!   - A green **Start** button that opens and closes the Start menu.
-//!   - One taskbar button per authenticated route (Ledger, Pending, Portfolio,
-//!     Settings). The active route gets the `.active` class from the Dioxus
-//!     router. On phones only the active one shows, like a single open window.
+//!   - One taskbar button per **open window** (`components::desktop`): a page
+//!     gets a button once it is opened, in the order pages were opened. The
+//!     window in front (the current route) shows pressed. A click on another
+//!     window's button brings it to the front (restoring it if minimised); a
+//!     click on the front window's button minimises it, as in Windows XP. On
+//!     phones only the current page's button shows and a tap never minimises:
+//!     the one-page taskbar stays as it was.
 //!   - A tray on the right with a clock.
+//!
+//! After sign-in at desktop widths nothing is open: the bare `/desktop` shows
+//! the wallpaper, Start and the clock.
 //!
 //! The **Start menu** is a two-column panel above the Start button: the route
 //! links (with a one-line hint each) on the left, the wallpaper credit on the
-//! right, and "Sign out" in its footer. It closes on a link tap, on a tap
-//! outside it, on Escape, or on a second Start tap.
+//! right, and "Sign out" in its footer. A link opens (or brings forward) that
+//! page's window. It closes on a link tap, on a tap outside it, on Escape, or
+//! on a second Start tap.
 //!
-//! "Sign out" delegates to the parent view via the `on_signout:
-//! EventHandler<()>` prop, so the view owns the navigation-after-logout and the
-//! nav has no server-function call of its own.
+//! "Sign out" forgets the open windows, then delegates to the parent view via
+//! the `on_signout: EventHandler<()>` prop, so the view owns the
+//! navigation-after-logout and the nav has no server-function call of its own.
 //!
 //! ## Styling
 //!
-//! The layout comes from `app.css`; the XP look from `xp.css` (both served at
-//! `/app.css`). CSS classes: `.taskbar`, `.taskbar__start`, `.taskbar__task`
-//! (active = `.active`), `.taskbar__tray`, `.start-menu`, `.start-menu__item`,
-//! `.start-menu__signout`, `.start-menu-backdrop`.
+//! The layout comes from `app.css`; the XP look from `xp.css` and
+//! `xp-taskbar.css` (all served at `/app.css`). CSS classes: `.taskbar`,
+//! `.taskbar__start`, `.taskbar__task` (front window = `.active`),
+//! `.taskbar__tray`, `.start-menu`, `.start-menu__item`, `.start-menu__signout`,
+//! `.start-menu-backdrop`.
 
 use dioxus::prelude::*;
 
 use crate::Route;
+use crate::components::desktop::{TaskbarClick, WindowId, use_desktop, use_show_current_window};
+use crate::components::use_key_columns;
 
 /// The DOM id of the Start menu panel (the Start button's `aria-controls`).
 const START_MENU_ID: &str = "start-menu";
-
-/// One authenticated destination in the taskbar and the Start menu.
-struct NavItem {
-    /// The route the link opens.
-    to: Route,
-    /// Short label (taskbar button and Start menu entry).
-    label: &'static str,
-    /// One-line hint under the label in the Start menu.
-    hint: &'static str,
-    /// Decorative glyph beside the label (hidden from screen readers).
-    glyph: &'static str,
-}
-
-/// Every authenticated route, in menu order.
-fn nav_items() -> [NavItem; 4] {
-    [
-        NavItem {
-            to: Route::LedgerView {},
-            label: "Ledger",
-            hint: "This month's budget and transactions",
-            glyph: "📒",
-        },
-        NavItem {
-            to: Route::PendingView {},
-            label: "Pending",
-            hint: "Triage new and pending charges",
-            glyph: "📥",
-        },
-        NavItem {
-            to: Route::PortfolioReviewView {},
-            label: "Portfolio",
-            hint: "Accounts, holdings and net worth",
-            glyph: "📈",
-        },
-        NavItem {
-            to: Route::AccountView {},
-            label: "Settings",
-            hint: "Budget, passkeys and backups",
-            glyph: "⚙️",
-        },
-    ]
-}
 
 /// Application navigation: the XP-style taskbar plus its Start menu.
 ///
@@ -93,6 +62,15 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
     let mut menu_open = use_signal(|| false);
     let open = menu_open();
     let clock = use_taskbar_clock();
+
+    // The window in front is the current route's; make sure it is open.
+    let focused = WindowId::from_route(&use_route::<Route>());
+    use_show_current_window(focused);
+    let mut desktop = use_desktop();
+    let mut windows = desktop.state;
+    let buttons = windows.read().taskbar_buttons(focused);
+    let narrow = use_key_columns().narrow;
+    let nav = use_navigator();
 
     rsx! {
         div {
@@ -114,6 +92,8 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
                     on_close: move |()| menu_open.set(false),
                     on_signout: move |()| {
                         menu_open.set(false);
+                        // Sign-out forgets the open windows.
+                        desktop.clear();
                         on_signout.call(());
                     },
                 }
@@ -138,14 +118,32 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
                 }
 
                 div { class: "taskbar__tasks",
-                    for item in nav_items() {
-                        Link {
-                            key: "{item.label}",
-                            to: item.to,
-                            class: "taskbar__task",
-                            active_class: "active",
-                            span { class: "taskbar__task-glyph", "aria-hidden": "true", "{item.glyph}" }
-                            span { class: "taskbar__task-label", "{item.label}" }
+                    for id in buttons {
+                        button {
+                            key: "{id.key()}",
+                            r#type: "button",
+                            class: if focused == Some(id) { "taskbar__task active" } else { "taskbar__task" },
+                            "aria-pressed": if focused == Some(id) { "true" } else { "false" },
+                            title: "{id.label()}",
+                            onclick: move |_| {
+                                // A phone keeps its one-page taskbar: never minimise there.
+                                let click = if narrow() {
+                                    TaskbarClick::Show
+                                } else {
+                                    windows.peek().taskbar_click(id, focused)
+                                };
+                                match click {
+                                    TaskbarClick::Show => {
+                                        nav.push(id.route());
+                                    }
+                                    TaskbarClick::Minimize => {
+                                        let next = windows.with_mut(|s| s.minimize(id));
+                                        nav.push(next.map_or(Route::DesktopView {}, WindowId::route));
+                                    }
+                                }
+                            },
+                            span { class: "taskbar__task-glyph", "aria-hidden": "true", "{id.glyph()}" }
+                            span { class: "taskbar__task-label", "{id.label()}" }
                         }
                     }
                 }
@@ -175,17 +173,17 @@ fn StartMenu(on_close: EventHandler<()>, on_signout: EventHandler<()>) -> Elemen
 
             div { class: "start-menu__body",
                 ul { class: "start-menu__programs",
-                    for item in nav_items() {
-                        li { key: "{item.label}",
+                    for id in WindowId::ALL {
+                        li { key: "{id.key()}",
                             Link {
-                                to: item.to,
+                                to: id.route(),
                                 class: "start-menu__item",
                                 active_class: "active",
                                 onclick: move |_| on_close.call(()),
-                                span { class: "start-menu__glyph", "aria-hidden": "true", "{item.glyph}" }
+                                span { class: "start-menu__glyph", "aria-hidden": "true", "{id.glyph()}" }
                                 span { class: "start-menu__text",
-                                    span { class: "start-menu__label", "{item.label}" }
-                                    span { class: "start-menu__hint", "{item.hint}" }
+                                    span { class: "start-menu__label", "{id.label()}" }
+                                    span { class: "start-menu__hint", "{id.hint()}" }
                                 }
                             }
                         }

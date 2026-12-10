@@ -10,6 +10,10 @@
 //!   reimplementing a nav header inline (`RUST-DIOXUS-14`). Styled via
 //!   `/app.css` (FE3).
 //!
+//! - [`desktop`] — the XP desktop's window manager: which pages are open as
+//!   windows, minimised or in front ([`DesktopContext`]), and the title-bar
+//!   [`WindowControls`] (minimise, close).
+//!
 //! - [`key_columns`] — the phone-width "Key columns" switch
 //!   ([`KeyColumnsToggle`]) and its cross-tree context: collapses wide tables to
 //!   their essential columns.
@@ -23,10 +27,12 @@
 //! register / authenticate ceremonies in the browser.
 
 pub mod confirm_dialog;
+pub mod desktop;
 pub mod key_columns;
 pub mod nav;
 pub mod webauthn;
 
 pub use confirm_dialog::ConfirmDialog;
+pub use desktop::{DesktopContext, WindowControls, use_desktop};
 pub use key_columns::{KeyColumnsToggle, OPTIONAL_COL, use_key_columns};
 pub use nav::NavBar;

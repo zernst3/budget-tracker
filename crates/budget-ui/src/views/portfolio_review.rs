@@ -34,7 +34,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
 use crate::Route;
-use crate::components::{KeyColumnsToggle, NavBar};
+use crate::components::{KeyColumnsToggle, NavBar, WindowControls};
 use crate::services::plaid_vault_sync::{plaid_vault_sync_status, sync_plaid_vault_accounts};
 use crate::services::portfolio_assistant::{
     PortfolioActionDto, PortfolioAssistantProposalDto, confirm_portfolio_action,
@@ -224,6 +224,7 @@ pub fn PortfolioReviewView() -> Element {
     rsx! {
         NavBar { on_signout }
         main { class: "page-content portfolio-review",
+            WindowControls {}
             DataSourceToggle {
                 surface: DataSourceSurface::Portfolio,
                 modes: current_modes,
