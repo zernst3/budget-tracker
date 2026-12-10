@@ -41,7 +41,6 @@ use dioxus::prelude::*;
 
 use crate::Route;
 use crate::components::desktop::{TaskbarClick, WindowId, use_desktop, use_show_current_window};
-use crate::components::use_key_columns;
 
 /// The DOM id of the Start menu panel (the Start button's `aria-controls`).
 const START_MENU_ID: &str = "start-menu";
@@ -72,7 +71,6 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
     // The front window is maximised: `.taskbar-root--maximized ~ .page-content`
     // (xp-taskbar.css) fills the desktop with it.
     let maximized = focused.is_some_and(|id| windows.read().is_maximized(id));
-    let narrow = use_key_columns().narrow;
     let nav = use_navigator();
 
     rsx! {
@@ -129,12 +127,7 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
                             "aria-pressed": if focused == Some(id) { "true" } else { "false" },
                             title: "{id.label()}",
                             onclick: move |_| {
-                                // A phone keeps its one-page taskbar: never minimise there.
-                                let click = if narrow() {
-                                    TaskbarClick::Show
-                                } else {
-                                    windows.peek().taskbar_click(id, focused)
-                                };
+                                let click = windows.peek().taskbar_click(id, focused);
                                 match click {
                                     TaskbarClick::Show => {
                                         nav.push(id.route());

@@ -25,9 +25,11 @@
 //! the window that comes to the front next, or `None` for the bare desktop, and
 //! the caller navigates there. Every rule is a pure method, unit-tested below.
 //!
-//! Phones keep their one-page taskbar: `mobile.css` shows only the focused
-//! window's button and hides the title-bar buttons, and sign-in still lands on
-//! the Ledger there ([`landing_route`]).
+//! Phones work the same way (owner request 2026-12-10): sign-in lands on the
+//! empty desktop ([`landing_route`]), the taskbar shows every open window, and
+//! each window has minimise and close. Maximise is left out on a phone (the
+//! window already fills the screen): `xp-taskbar.css` hides that button and
+//! the double-click strip.
 //!
 //! ## Storage (`UI-CONSENT-GATED-1`)
 //!
@@ -152,15 +154,10 @@ impl WindowId {
     }
 }
 
-/// Where sign-in lands: the empty desktop at desktop widths, the Ledger on a
-/// phone (which keeps its one-page taskbar).
+/// Where sign-in lands: the empty desktop, on every screen size.
 #[must_use]
-pub const fn landing_route(narrow: bool) -> Route {
-    if narrow {
-        Route::LedgerView {}
-    } else {
-        Route::DesktopView {}
-    }
+pub const fn landing_route() -> Route {
+    Route::DesktopView {}
 }
 
 /// What a click on a taskbar button does.
@@ -671,8 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_lands_on_the_desktop_except_on_phones() {
-        assert!(landing_route(false) == Route::DesktopView {});
-        assert!(landing_route(true) == Route::LedgerView {});
+    fn sign_in_lands_on_the_empty_desktop() {
+        assert!(landing_route() == Route::DesktopView {});
     }
 }
