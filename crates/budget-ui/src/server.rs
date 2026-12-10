@@ -137,6 +137,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let backup_db = connect()
         .await
         .context("connecting to the database (backup fingerprint)")?;
+    let data_export_db = connect()
+        .await
+        .context("connecting to the database (spreadsheet export)")?;
     let data_source_modes_db = connect()
         .await
         .context("connecting to the database (data source modes)")?;
@@ -327,6 +330,11 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         crate::backup::BackupConfig::from_env(database_url.clone()),
     );
     std::sync::Arc::clone(&backup_state.manager).spawn_background_loop();
+
+    // Spreadsheet backup download (backlog item 10): needs no pg_dump, so it
+    // works in the cloud image.
+    let data_export_state =
+        crate::services::data_export::DataExportState::from_connection(data_export_db);
 
     // Month-view state: repos + lifecycle service for the B4 server functions.
     let month_view_state = MonthViewState::from_connections_with_income(
@@ -569,6 +577,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         // function handlers downstream.
         .layer(Extension(live_quotes_hub))
         .layer(Extension(backup_state))
+        .layer(Extension(data_export_state))
         .layer(Extension(settings_state))
         .layer(Extension(data_source_state))
         .layer(Extension(triage_state))

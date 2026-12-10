@@ -24,6 +24,7 @@ pub mod auth;
 pub mod budget;
 pub mod carryover;
 pub mod category;
+pub mod data_export;
 pub mod data_source;
 pub mod enums;
 pub mod error;
@@ -60,6 +61,7 @@ pub use auth::{
 pub use budget::Budget;
 pub use carryover::{CarryoverCorrector, RowChange};
 pub use category::Category;
+pub use data_export::{DataExportRepository, ExportCell, ExportSheet};
 pub use data_source::DataSourceModes;
 pub use enums::{
     AccountType, Cadence, CategoryGrp, FundKind, IncomeKind, IncomeMode, MonthStatus,

@@ -21,6 +21,7 @@ mod portfolio_review;
 mod pre_plaid_pending;
 mod review_market_news;
 mod split_hold;
+mod spreadsheet_backup_card;
 
 pub use account::AccountView;
 pub use annual_actuals_card::AnnualActualsCard;
@@ -37,3 +38,4 @@ pub use paste_pending_dialog::PastePendingDialog;
 pub use pending::PendingView;
 pub use portfolio_intake_panel::PortfolioIntakePanel;
 pub use portfolio_review::PortfolioReviewView;
+pub use spreadsheet_backup_card::SpreadsheetBackupCard;
