@@ -2,6 +2,17 @@
 //! §4, stage 2): trailing 12-month average monthly spending and income, and
 //! the savings rate, computed in code from the ledger.
 //!
+//! ## Not the Cash flow page's figures
+//!
+//! [`crate::cash_flow`] (the `/cash-flow` page) answers a different question:
+//! how much cash left or reached the bank this month, so a purchase paid from
+//! a fund or the buffer still counts there as money out. This module answers
+//! what the budget spent, for a savings rate, so it leaves out fund draws and
+//! buffer-financed rows and nets refunds into spending. Both treat transfers
+//! (card payments included) as not spending, and both count income only once
+//! it has posted. The two names were split when both features landed in one
+//! release (2026-12-11); keep each definition next to its own question.
+//!
 //! ## The window
 //!
 //! The 12 calendar months BEFORE the current one ([`trailing_window`]). The

@@ -24,7 +24,7 @@ pub mod account_snapshot;
 pub mod auth;
 pub mod budget;
 pub mod carryover;
-pub mod cash_flow;
+pub mod trailing_cash_flow;
 pub mod category;
 pub mod data_export;
 pub mod data_source;

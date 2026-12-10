@@ -351,7 +351,7 @@ mod server {
 
     use budget_app_services::{InvestmentAccountRow, ProfileInput, ServiceError};
     use budget_domain::account_snapshot::AccountValueSnapshot;
-    use budget_domain::cash_flow::{LedgerCashFlow, YearMonth};
+    use budget_domain::trailing_cash_flow::{LedgerCashFlow, YearMonth};
     use budget_domain::error::{DomainError, ValidationError};
     use budget_domain::ids::{AccountId, UserId};
     use budget_domain::money::Money;

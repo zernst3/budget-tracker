@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 
-use budget_domain::cash_flow::{
+use budget_domain::trailing_cash_flow::{
     LedgerCashFlow, LedgerMonth, YearMonth, trailing_cash_flow, trailing_window,
 };
 use budget_domain::ids::{MonthId, TransactionId, UserId};
