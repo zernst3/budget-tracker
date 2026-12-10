@@ -61,6 +61,8 @@ impl From<&PendingTransaction> for pending_match::MatchCandidate {
             date: p.date,
             amount: p.amount,
             description: p.description.clone(),
+            // An inbox row is untriaged, so never a transfer yet.
+            is_transfer: false,
         }
     }
 }

@@ -309,6 +309,11 @@ pub fn PortfolioReviewView() -> Element {
                                             positions.restart();
                                             balances.restart();
                                             connections.restart();
+                                            // The sync marks the accounts it manages
+                                            // (`api_managed`); reload so Configurations
+                                            // shows "Via Plaid" without a page reload.
+                                            let mut ps = payroll_settings;
+                                            ps.restart();
                                             if let Ok(fresh) = portfolio_snapshot().await {
                                                 cached_snapshot.set(Some(fresh));
                                             }

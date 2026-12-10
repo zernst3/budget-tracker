@@ -746,12 +746,17 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             if h.quantity <= Decimal::ZERO {
                                 continue;
                             }
-                            let Some((ticker, is_synthetic)) =
+                            let Some((ticker, _synthetic)) =
                                 derive_plaid_ticker(ticker_opt, sec_name, &h.security_id)
                             else {
                                 continue;
                             };
-                            if is_synthetic && h.institution_price > Decimal::ZERO {
+                            // Store Plaid's daily price for EVERY holding, not only
+                            // no-ticker CITs: a fund Plaid gives a ticker the market
+                            // feed cannot quote (the Fidelity 401(k)'s `ONMX`) needs
+                            // it too. It is used only when a holding has no live
+                            // quote, and each sync re-bases the S&P 500 proxy.
+                            if h.institution_price > Decimal::ZERO {
                                 fallback_unit_prices.push((
                                     label.clone(),
                                     ticker.as_str().to_owned(),
@@ -804,8 +809,11 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             }
                         }
 
-                        // Persist institution_price + current SPY benchmark for any
-                        // no-ticker 401(k) CIT funds so live S&P 500 proxy estimation works.
+                        // Persist Plaid's institution_price for every holding. While
+                        // Plaid mode is on the snapshot shows it as Plaid's dated
+                        // price (`plaid_price_quote`); the SPY benchmark is kept so
+                        // the S&P 500 proxy still works if the account goes back to
+                        // CSV mode.
                         if !fallback_unit_prices.is_empty()
                             && let Some(db) = portfolio.settings_db.as_deref()
                         {
@@ -1077,26 +1085,40 @@ async fn record_plaid_connection_status(
     let Some(db) = db else {
         return;
     };
+    // One row per Plaid institution, keyed by the table's unique
+    // (user_id, provider, external_account_id) with `institution:{name}` as the
+    // id. Every NOT NULL column (m0010) is supplied; `last_synced_at` moves only
+    // on a healthy sync, so a login_required row keeps its last good time.
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r"
         INSERT INTO external_sync_connections
-            (user_id, provider, institution_name, status, last_error, last_synced_at, updated_at)
-        VALUES ($1, 'plaid', $2, $3, $4, NOW(), NOW())
-        ON CONFLICT (user_id, provider, institution_name)
+            (id, user_id, provider, external_account_id, institution_name,
+             account_label, account_type, status, error_message,
+             last_synced_at, last_checked_at)
+        VALUES ($1, $2, 'plaid', $3, $4, $4, 'institution', $5, $6,
+                CASE WHEN $5 = 'connected' THEN NOW() END, NOW())
+        ON CONFLICT (user_id, provider, external_account_id)
         DO UPDATE SET status = EXCLUDED.status,
-                      last_error = EXCLUDED.last_error,
-                      last_synced_at = NOW(),
-                      updated_at = NOW()
+                      error_message = EXCLUDED.error_message,
+                      last_synced_at = COALESCE(EXCLUDED.last_synced_at,
+                                                external_sync_connections.last_synced_at),
+                      last_checked_at = NOW()
         ",
         vec![
+            uuid::Uuid::new_v4().into(),
             user_id.value().into(),
+            format!("institution:{institution_name}").into(),
             institution_name.into(),
             status.into(),
             last_error.map(str::to_owned).into(),
         ],
     );
-    let _ = db.execute(stmt).await;
+    // A failed write must not fail the sync, but it must not vanish either:
+    // a missing row is what makes /portfolio ask to re-authorize.
+    if let Err(e) = db.execute(stmt).await {
+        tracing::warn!(institution = institution_name, error = %e, "plaid: could not record connection status");
+    }
 }
 
 #[cfg(test)]

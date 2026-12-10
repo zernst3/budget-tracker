@@ -259,10 +259,12 @@ fn plan_account_upsert(
             // `account_type`, and `drip_enabled` (per-position config persists,
             // §2.7); only `shares`/`cost_basis`/`baseline_as_of` move. The DRIP
             // estimate resets because current shares derive from applications with
-            // `pay_date > baseline_as_of` (§6).
+            // `pay_date > baseline_as_of` (§6). An upload with NO cost basis (Plaid
+            // reports none for a 401(k) fund) keeps the known one rather than
+            // erasing it.
             Some(prior) => updates.push(Position {
                 shares: u.shares,
-                cost_basis: u.cost_basis,
+                cost_basis: u.cost_basis.or(prior.cost_basis),
                 baseline_as_of: baseline,
                 updated_at: baseline,
                 ..prior.clone()
@@ -716,6 +718,45 @@ mod tests {
         assert_eq!(
             updated.id, existing[0].id,
             "row identity preserved (update)"
+        );
+    }
+
+    #[test]
+    fn plan_keeps_a_known_cost_basis_when_the_upload_has_none() {
+        // Plaid reports no cost basis for a 401(k) fund: the sync re-baselines the
+        // shares but must not erase the cost basis already on record.
+        let user = UserId::generate();
+        let mut prior = pos_in("ONMX", "Fidelity 401K", 3000, false);
+        prior.cost_basis = Some(Money::from_minor(5_225_048));
+        let plan = plan_account_upsert(
+            std::slice::from_ref(&prior),
+            user,
+            "Fidelity 401K",
+            AccountType::Investment,
+            &[uploaded("ONMX", 3008)],
+            fixed_now(),
+        );
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.updates[0].shares, Decimal::new(3008, 0));
+        assert_eq!(
+            plan.updates[0].cost_basis,
+            Some(Money::from_minor(5_225_048))
+        );
+
+        // An upload that does carry a cost basis still replaces it.
+        let mut with_basis = uploaded("ONMX", 3008);
+        with_basis.cost_basis = Some(Money::from_minor(5_300_000));
+        let plan = plan_account_upsert(
+            std::slice::from_ref(&prior),
+            user,
+            "Fidelity 401K",
+            AccountType::Investment,
+            &[with_basis],
+            fixed_now(),
+        );
+        assert_eq!(
+            plan.updates[0].cost_basis,
+            Some(Money::from_minor(5_300_000))
         );
     }
 

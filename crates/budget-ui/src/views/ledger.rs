@@ -13,10 +13,12 @@
 //!     (`inline: true`) of that day's transactions, **grouped by category**
 //!     (`s.grouping = [ColumnId("category")]`) with `AggregatorKind::Sum` on the
 //!     amount column (the per-category daily subtotal).
-//!   - **Inline editing** on the child transaction rows, exactly two fields
+//!   - **Inline editing** on the child transaction rows, three fields
 //!     (`SPEC §7`): `category` (an `EditorKind::Select` dropdown over the user's
-//!     category names) and `comment` (`EditorKind::Text`). Everything else
-//!     (amount, date, description) omits `.editor()` and stays read-only.
+//!     category names), `comment` (`EditorKind::Text`) and the name
+//!     (`EditorKind::Text`, the owner's local name, m0021; the bank's text stays
+//!     in its own read-only "Bank text" column). Everything else (amount, date)
+//!     omits `.editor()` and stays read-only.
 //!     `on_commit_edit` resolves the edited field by `edit.column_id` and calls
 //!     the `update_transaction_inline` BACKEND-4 server function.
 //!
@@ -93,7 +95,11 @@ struct TxnRow {
     /// Server transaction id (the inline-edit target). Not displayed.
     txn_id: String,
     date: chrono::NaiveDate,
+    /// The name shown and edited: the owner's local name, or the bank's text
+    /// when not renamed.
     description: String,
+    /// The bank's own text (read-only; matching keys off it).
+    bank_description: String,
     /// Current category NAME (the `Select` editor's value is a name); empty
     /// string when uncategorized.
     category: String,
@@ -197,11 +203,19 @@ fn txn_columns(category_options: Vec<String>) -> Vec<ColumnDef<TxnRow>> {
         })
         .render_kind(RenderKind::Date)
         .initial_width(120.0),
-        // READ-ONLY: merchant / Plaid description.
-        ColumnDef::new(ColumnId("description"), "Description", |t: &TxnRow| {
+        // EDITABLE: the name. Shows the owner's local name (m0021) or, when not
+        // renamed, the bank's text. Editing sets only the local name; clearing
+        // the cell shows the bank's text again.
+        ColumnDef::new(ColumnId("description"), "Name", |t: &TxnRow| {
             CellValue::Text(t.description.clone())
         })
+        .editor(EditorKind::Text)
         .initial_width(240.0),
+        // READ-ONLY: the bank's own text, what matching keys off.
+        ColumnDef::new(ColumnId("bank"), "Bank text", |t: &TxnRow| {
+            CellValue::Text(t.bank_description.clone())
+        })
+        .initial_width(220.0),
         // READ-ONLY: transfer badge (BUDGET-TRANSFER-EXCLUDE-1 / SPEC §4.11 D10).
         // Renders "Transfer" for internal account movements (credit-card payments,
         // checking-to-savings) and blank for ordinary rows so the column is not
@@ -283,7 +297,7 @@ fn counted_sum(rows: &[&TxnRow]) -> CellValue {
 /// Transaction columns that collapse at phone width while "Key columns" is on.
 /// The day is already the parent row's label, Type is a hint, and Comment is
 /// still editable with the setting off.
-const LEDGER_OPTIONAL_COLUMNS: [&str; 3] = ["date", "type", "comment"];
+const LEDGER_OPTIONAL_COLUMNS: [&str; 4] = ["date", "bank", "type", "comment"];
 
 /// Phone-width widths (px) for the columns that stay, sized so the three fit a
 /// 375 px iPhone inside the day row's frame.
@@ -429,7 +443,12 @@ fn build_txn_rows(
             TxnRow {
                 txn_id: t.id.clone(),
                 date: parse_iso_date(&t.date),
-                description: t.description.clone(),
+                description: t
+                    .local_name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| t.description.clone()),
+                bank_description: t.description.clone(),
                 category: t.category_name.clone().unwrap_or_default(),
                 comment: t.comment.clone().unwrap_or_default(),
                 amount_f64: money_to_cell_f64(t.amount),
@@ -1105,6 +1124,7 @@ fn DayDetail(
                             match edited_col {
                                 "category" => reverted.category = prev_row.category,
                                 "comment" => reverted.comment = prev_row.comment,
+                                "description" => reverted.description = prev_row.description,
                                 _ => {}
                             }
                             table.update_row(row_id, reverted);
@@ -1156,6 +1176,7 @@ fn plan_inline_edit(
         transaction_id: txn_id.to_owned(),
         category_id: None,
         comment: None,
+        local_name: None,
     };
     match column_id {
         "category" => {
@@ -1166,6 +1187,15 @@ fn plan_inline_edit(
         "comment" => {
             new_value.clone_into(&mut next_row.comment);
             req.comment = Some(new_value.to_owned());
+        }
+        "description" => {
+            // A blank name shows the bank's text again (the server clears it).
+            next_row.description = if new_value.trim().is_empty() {
+                prev_row.bank_description.clone()
+            } else {
+                new_value.trim().to_owned()
+            };
+            req.local_name = Some(new_value.to_owned());
         }
         _ => return None,
     }
@@ -1258,6 +1288,7 @@ fn ledger_table_key(dto: &MonthLedgerDto) -> String {
             feed(txn.amount.as_decimal().to_string().as_bytes());
             feed(txn.category_name.as_deref().unwrap_or("").as_bytes());
             feed(txn.comment.as_deref().unwrap_or("").as_bytes());
+            feed(txn.local_name.as_deref().unwrap_or("").as_bytes());
         }
     }
     format!("{}-{}-{hash:016x}", dto.year, dto.month)
@@ -1274,6 +1305,7 @@ mod inline_edit_tests {
             txn_id: "txn-1".to_owned(),
             date: chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
             description: "Trader Joe's".to_owned(),
+            bank_description: "TRADER JOE S #552".to_owned(),
             category: "Groceries".to_owned(),
             comment: "weekly run".to_owned(),
             amount_f64: -45.50,
@@ -1364,6 +1396,25 @@ mod inline_edit_tests {
             plan_inline_edit(&sample_row(), "txn-1", "category", "Nonexistent", &cats).is_none()
         );
         assert!(plan_inline_edit(&sample_row(), "txn-1", "amount", "0", &cats).is_none());
+    }
+
+    #[test]
+    fn renaming_sets_only_the_local_name_and_blank_restores_the_bank_text() {
+        let cats = HashMap::new();
+        let prev = sample_row();
+        let (next, req) =
+            plan_inline_edit(&prev, "txn-1", "description", " Microsoft 365 ", &cats).unwrap();
+        assert_eq!(next.description, "Microsoft 365");
+        assert_eq!(
+            next.bank_description, prev.bank_description,
+            "bank text untouched"
+        );
+        assert_eq!(req.local_name.as_deref(), Some(" Microsoft 365 "));
+        assert!(req.category_id.is_none() && req.comment.is_none());
+
+        let (cleared, req) = plan_inline_edit(&next, "txn-1", "description", "", &cats).unwrap();
+        assert_eq!(cleared.description, prev.bank_description);
+        assert_eq!(req.local_name.as_deref(), Some(""));
     }
 
     #[test]

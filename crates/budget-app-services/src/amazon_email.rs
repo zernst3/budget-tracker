@@ -368,6 +368,7 @@ fn new_row(
         is_carryover_correction: false,
         split_parent_id: None,
         held_label: None,
+        local_name: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

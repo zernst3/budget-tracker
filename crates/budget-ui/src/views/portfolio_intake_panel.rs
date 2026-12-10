@@ -450,26 +450,28 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
                     div { class: "intake-proposal",
                         h3 { "Proposed Baseline Replacement — {prop.account_label}" }
                         p { class: "intake-summary", "{prop.summary}" }
-                        table { class: "positions-table",
-                            thead {
-                                tr {
-                                    th { "Change" }
-                                    th { "Ticker" }
-                                    th { "Before" }
-                                    th { "After" }
-                                    th { "Cost Basis" }
-                                    th { "DRIP" }
+                        div { class: "table-scroll",
+                            table { class: "positions-table",
+                                thead {
+                                    tr {
+                                        th { "Change" }
+                                        th { "Ticker" }
+                                        th { "Before" }
+                                        th { "After" }
+                                        th { "Cost Basis" }
+                                        th { "DRIP" }
+                                    }
                                 }
-                            }
-                            tbody {
-                                for row in prop.rows.iter() {
-                                    tr { key: "diff-{row.ticker}",
-                                        td { class: "intake-badge intake-badge--{row.status}", "{row.status}" }
-                                        td { "{row.ticker}" }
-                                        td { {row.old_shares.clone().unwrap_or_else(|| "—".to_owned())} }
-                                        td { {row.new_shares.clone().unwrap_or_else(|| "—".to_owned())} }
-                                        td { {row.new_cost_basis.clone().unwrap_or_else(|| "—".to_owned())} }
-                                        td { {if row.drip_preserved { "Preserved" } else { "Off" }} }
+                                tbody {
+                                    for row in prop.rows.iter() {
+                                        tr { key: "diff-{row.ticker}",
+                                            td { class: "intake-badge intake-badge--{row.status}", "{row.status}" }
+                                            td { "{row.ticker}" }
+                                            td { {row.old_shares.clone().unwrap_or_else(|| "—".to_owned())} }
+                                            td { {row.new_shares.clone().unwrap_or_else(|| "—".to_owned())} }
+                                            td { {row.new_cost_basis.clone().unwrap_or_else(|| "—".to_owned())} }
+                                            td { {if row.drip_preserved { "Preserved" } else { "Off" }} }
+                                        }
                                     }
                                 }
                             }
@@ -533,26 +535,28 @@ pub fn PortfolioIntakePanel(props: PortfolioIntakePanelProps) -> Element {
                             p { key: "tw-{wi}", class: "error-text", "{warn}" }
                         }
                         if !prop.actions.is_empty() {
-                            table { class: "positions-table",
-                                thead {
-                                    tr {
-                                        th { "Action" }
-                                        th { "Ticker" }
-                                        th { "Shares Delta" }
-                                        th { "Resulting Shares" }
-                                        th { "Cash Delta" }
-                                        th { "Note" }
+                            div { class: "table-scroll",
+                                table { class: "positions-table",
+                                    thead {
+                                        tr {
+                                            th { "Action" }
+                                            th { "Ticker" }
+                                            th { "Shares Delta" }
+                                            th { "Resulting Shares" }
+                                            th { "Cash Delta" }
+                                            th { "Note" }
+                                        }
                                     }
-                                }
-                                tbody {
-                                    for (ai, act) in prop.actions.iter().enumerate() {
-                                        tr { key: "act-{ai}",
-                                            td { "{act.kind}" }
-                                            td { {act.ticker.clone().unwrap_or_else(|| "—".to_owned())} }
-                                            td { {act.shares_delta.clone().unwrap_or_else(|| "—".to_owned())} }
-                                            td { {act.new_shares.clone().unwrap_or_else(|| "—".to_owned())} }
-                                            td { {act.cash_delta.clone().unwrap_or_else(|| "—".to_owned())} }
-                                            td { "{act.note}" }
+                                    tbody {
+                                        for (ai, act) in prop.actions.iter().enumerate() {
+                                            tr { key: "act-{ai}",
+                                                td { "{act.kind}" }
+                                                td { {act.ticker.clone().unwrap_or_else(|| "—".to_owned())} }
+                                                td { {act.shares_delta.clone().unwrap_or_else(|| "—".to_owned())} }
+                                                td { {act.new_shares.clone().unwrap_or_else(|| "—".to_owned())} }
+                                                td { {act.cash_delta.clone().unwrap_or_else(|| "—".to_owned())} }
+                                                td { "{act.note}" }
+                                            }
                                         }
                                     }
                                 }

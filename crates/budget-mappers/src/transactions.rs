@@ -115,6 +115,7 @@ fn build_transaction(m: transactions::Model, amount: Money) -> Transaction {
         // Migration m0018: split parts and held money.
         split_parent_id: m.split_parent_id.map(TransactionId::new),
         held_label: m.held_label,
+        local_name: m.local_name,
         created_at: m.created_at.with_timezone(&Utc),
         updated_at: m.updated_at.with_timezone(&Utc),
     }
@@ -250,6 +251,7 @@ pub fn plaid_dto_to_domain(
         is_carryover_correction: false,
         split_parent_id: None,
         held_label: None,
+        local_name: None,
         // A freshly-ingested Plaid row is never a matched placeholder.
         matched_transaction_id: None,
         // Plaid rows land without a user note; the user adds one later via
@@ -299,6 +301,7 @@ pub fn domain_to_active_model(v: &Transaction) -> transactions::ActiveModel {
         // Migration m0018: split parts and held money.
         split_parent_id: Set(v.split_parent_id.map(|id| id.value())),
         held_label: Set(v.held_label.clone()),
+        local_name: Set(v.local_name.clone()),
         created_at: Set(v.created_at.into()),
         updated_at: Set(v.updated_at.into()),
     }
@@ -331,6 +334,7 @@ mod tests {
             is_carryover_correction: false,
             split_parent_id: None,
             held_label: None,
+            local_name: None,
             matched_transaction_id: None,
             comment: None,
             // BUDGET-TRANSFER-EXCLUDE-1 / migration m0006: default false.

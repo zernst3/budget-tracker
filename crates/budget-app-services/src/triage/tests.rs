@@ -378,7 +378,6 @@ impl TransactionRepository for FakeTransactionRepo {
             .filter(|t| {
                 t.user_id == user_id
                     && !t.is_rollover
-                    && !t.is_transfer
                     && (t.status == TransactionStatus::Pending
                         || (t.status == TransactionStatus::Expected
                             && t.matched_transaction_id.is_none()))
@@ -709,6 +708,7 @@ fn settled_uncategorized(user_id: UserId, month_id: MonthId, amount: Money) -> T
         is_carryover_correction: false,
         split_parent_id: None,
         held_label: None,
+        local_name: None,
         matched_transaction_id: None,
         comment: None,
         is_transfer: false,

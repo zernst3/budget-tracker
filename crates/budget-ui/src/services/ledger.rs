@@ -109,8 +109,12 @@ pub struct LedgerTransactionDto {
     pub uncategorized: bool,
     /// Signed amount (`Money`; negative = expense, positive = inflow).
     pub amount: Money,
-    /// Plaid / merchant description (read-only).
+    /// Plaid / merchant description as the bank gave it (read-only; matching
+    /// keys off it).
     pub description: String,
+    /// The owner's own name for the row (m0021); `None` = not renamed. The
+    /// ledger shows it in place of `description` when set.
+    pub local_name: Option<String>,
     /// User free-text note (`transactions.comment`); `None` = no note.
     pub comment: Option<String>,
     /// Settlement status as a lowercase label ("settled" / "expected" /
@@ -506,6 +510,7 @@ fn build_days_core(
             uncategorized: t.category_id.is_none(),
             amount: t.amount,
             description: t.description.clone(),
+            local_name: t.local_name.clone(),
             comment: t.comment.clone(),
             status: status.to_owned(),
             is_rollover: t.is_carryover(),
@@ -1006,6 +1011,7 @@ mod tests {
             is_carryover_correction: false,
             split_parent_id: None,
             held_label: None,
+            local_name: None,
             matched_transaction_id: None,
             comment: None,
             is_transfer: false,

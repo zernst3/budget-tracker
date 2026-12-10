@@ -177,6 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 is_carryover_correction: false,
                 split_parent_id: None,
                 held_label: None,
+                local_name: None,
                 matched_transaction_id: None,
                 comment: Some("Backfilled from historical spreadsheet".to_owned()),
                 is_transfer: false,

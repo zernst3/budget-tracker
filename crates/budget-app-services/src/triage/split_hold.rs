@@ -391,6 +391,7 @@ fn split_part(
         plaid_category: None,
         split_parent_id: Some(parent.id),
         held_label: None,
+        local_name: None,
         // The rolled-month check treats the parts as it treated the bank row.
         created_at: parent.created_at,
         updated_at: now,

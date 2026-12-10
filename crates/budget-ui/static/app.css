@@ -2121,3 +2121,30 @@ body {
   font-size: 0.9rem;
   color: #334155;
 }
+
+/* ===== Sticky table headers (every table) ===================================
+   A sticky header pins to its nearest scroll box. Each table here sits in a
+   wrapper that scrolls sideways (so wide tables fit a phone), and that wrapper
+   is the scroll box, so it also scrolls up and down, capped at most of the
+   screen: a long table scrolls inside it and its header stays in view. Chorale
+   tables (the ledger days) pin their own headers inside their own scroll box.
+   The header cells need an opaque background so rows pass under them. */
+.envelope-table-wrap,
+.portfolio-table-wrap,
+.table-scroll {
+  max-height: min(75vh, 46rem);
+  max-height: min(75dvh, 46rem);
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.envelope-table > thead th,
+.positions-table > thead th,
+.held-money__rows > thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f8fafc;
+  box-shadow: inset 0 -1px 0 #e2e8f0;
+}
