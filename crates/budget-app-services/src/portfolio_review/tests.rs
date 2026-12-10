@@ -407,3 +407,60 @@ async fn stale_quote_degrades_to_missing_market_data_by_index() {
         ReviewTerminalState::NoVerifiableInsights
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stage 4: the goals block
+// ---------------------------------------------------------------------------
+
+fn empty_projection() -> crate::retirement_projection::RetirementProjectionReport {
+    let user = UserId::generate();
+    let mut report = crate::retirement_projection::build_report(
+        budget_domain::retirement::RetirementGoals::empty(user, Utc::now()),
+        &[],
+        &[],
+        None,
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+    );
+    report.not_investment_accounts = vec!["Checking".to_owned()];
+    report
+}
+
+#[tokio::test]
+async fn without_a_projection_the_snapshot_has_no_goals() {
+    let advisor = Arc::new(ScriptedAdvisor {
+        result: Ok(output(vec![], Some("STOP"))),
+    });
+    let (uc, _repo) = build(vec![aapl_position()], vec![], market(18_000), advisor);
+    let run = uc
+        .generate_portfolio_review(UserId::generate(), Utc::now())
+        .await
+        .unwrap();
+    assert!(run.snapshot.goals.is_none());
+}
+
+#[tokio::test]
+async fn with_a_projection_the_snapshot_carries_goals_and_tags_are_checked() {
+    let mut bad = rec(vec![], Confidence::Medium);
+    bad.rationale = "About [fig:balance_55_mid] at 55.".to_owned();
+    let advisor = Arc::new(ScriptedAdvisor {
+        result: Ok(output(vec![bad], Some("STOP"))),
+    });
+    let (uc, _repo) = build(vec![aapl_position()], vec![], market(18_000), advisor);
+    let run = uc
+        .with_projection(empty_projection())
+        .generate_portfolio_review(UserId::generate(), Utc::now())
+        .await
+        .unwrap();
+    let goals = run.snapshot.goals.as_ref().unwrap();
+    assert_eq!(goals.not_investment_accounts, vec!["Checking".to_owned()]);
+    // No goals entered: nothing at 55 was computed, so the tag cannot verify.
+    assert!(goals.figure("balance_55_mid").is_none());
+    assert!(matches!(
+        run.outcomes[0].1,
+        ValidationOutcome::Unverified(_)
+    ));
+    assert_eq!(
+        run.terminal_state,
+        ReviewTerminalState::NoVerifiableInsights
+    );
+}

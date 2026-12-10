@@ -6,9 +6,8 @@ use rust_decimal::Decimal;
 use budget_app_services::RetirementProjectionReport;
 use budget_domain::money::Money;
 use budget_domain::retirement_projection::{
-    Access, AgeProjection, AgeSlot, Figure, IncomeLevels, OtherIncomeSource, OtherIncomeStatus,
-    RangeEnd, ReachableBecause, RetirementProjection, Scenario, TargetReached, UnknownBecause,
-    YEARS_TO_TARGET_HORIZON,
+    Access, AgeProjection, AgeSlot, Figure, IncomeLevels, OtherIncomeStatus, RangeEnd,
+    RetirementProjection, Scenario, TargetReached, YEARS_TO_TARGET_HORIZON,
 };
 
 use super::retirement_projections::{
@@ -103,8 +102,26 @@ fn figure<T>(f: &Figure<T>, show: impl Fn(&T) -> String) -> CellDto {
     }
 }
 
-fn usd_cell(f: &Figure<Money>) -> CellDto {
-    figure(f, |m| usd(*m))
+/// Nearest $1,000, for projected balances, targets, gaps and the bridge.
+const ROUGH_BALANCE: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
+/// Nearest $10, for projected monthly amounts.
+const ROUGH_MONTHLY: Decimal = Decimal::from_parts(10, 0, 0, false, 0);
+
+/// A projected amount, rounded to `step` and marked "≈": projections are best
+/// estimates for the overall picture, so they never show cents (owner,
+/// 2026-12-10). The owner's own inputs and today's balances stay exact.
+fn rough_cell(f: &Figure<Money>, step: Decimal) -> CellDto {
+    figure(f, |m| rough(*m, step))
+}
+
+/// "≈$346,000" / "≈−$12,000".
+#[must_use]
+pub(crate) fn rough(m: Money, step: Decimal) -> String {
+    let rounded = (m.as_decimal() / step)
+        .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        * step;
+    let whole = usd(Money::from_decimal(rounded));
+    format!("≈{}", whole.strip_suffix(".00").unwrap_or(&whole))
 }
 
 /// "$1,234,567.89" / "−$12.00".
@@ -237,11 +254,7 @@ fn input_lines(report: &RetirementProjectionReport) -> Vec<String> {
         .other_income
         .iter()
         .map(|o| {
-            let name = match o.source {
-                OtherIncomeSource::SocialSecurity => "Social Security",
-                OtherIncomeSource::Pension => "Pension",
-                OtherIncomeSource::Partner => "Partner income",
-            };
+            let name = o.source.label();
             match o.status {
                 OtherIncomeStatus::Counted(m) => format!("{name} {} counted", usd(m)),
                 OtherIncomeStatus::MissingAmount => format!("{name} marked to count, no amount"),
@@ -309,7 +322,7 @@ fn age_heading(a: &AgeProjection) -> String {
 /// Drop-case income: after tax in base-year dollars when a tax rate is
 /// entered, else before tax.
 fn level_cell(l: &IncomeLevels, tax: bool) -> CellDto {
-    usd_cell(if tax { &l.net_real } else { &l.gross_real })
+    rough_cell(if tax { &l.net_real } else { &l.gross_real }, ROUGH_MONTHLY)
 }
 
 fn income_rows(a: &AgeProjection, scenario_labels: &[String]) -> Vec<IncomeRowDto> {
@@ -324,11 +337,11 @@ fn income_rows(a: &AgeProjection, scenario_labels: &[String]) -> Vec<IncomeRowDt
             rows.push(IncomeRowDto {
                 scenario: label.clone(),
                 rate: figure(&inc.annual_rate_pct, |d| pct(*d)),
-                balance: usd_cell(&s.balance),
-                nominal: usd_cell(&inc.at_balance.gross_nominal),
-                real: usd_cell(&inc.at_balance.gross_real),
-                after_tax: usd_cell(&inc.at_balance.net_real),
-                total: usd_cell(&inc.total_real),
+                balance: rough_cell(&s.balance, ROUGH_BALANCE),
+                nominal: rough_cell(&inc.at_balance.gross_nominal, ROUGH_MONTHLY),
+                real: rough_cell(&inc.at_balance.gross_real, ROUGH_MONTHLY),
+                after_tax: rough_cell(&inc.at_balance.net_real, ROUGH_MONTHLY),
+                total: rough_cell(&inc.total_real, ROUGH_MONTHLY),
                 drop_20: drop(0),
                 drop_30: drop(1),
             });
@@ -361,11 +374,11 @@ fn target_rows(p: &RetirementProjection, a: &AgeProjection) -> Vec<TargetRowDto>
                 };
             TargetRowDto {
                 label,
-                real: usd_cell(&t.real),
-                nominal: usd_cell(&t.nominal),
-                gaps: per(&|g| usd_cell(&g.gap)),
-                extra: per(&|g| usd_cell(&g.extra_monthly_saving)),
-                needed: per(&|g| usd_cell(&g.monthly_saving_needed)),
+                real: rough_cell(&t.real, ROUGH_BALANCE),
+                nominal: rough_cell(&t.nominal, ROUGH_BALANCE),
+                gaps: per(&|g| rough_cell(&g.gap, ROUGH_BALANCE)),
+                extra: per(&|g| rough_cell(&g.extra_monthly_saving, ROUGH_MONTHLY)),
+                needed: per(&|g| rough_cell(&g.monthly_saving_needed, ROUGH_MONTHLY)),
             }
         })
         .collect()
@@ -379,7 +392,7 @@ fn bridge_rows(a: &AgeProjection, scenario_labels: &[String]) -> Vec<BridgeRowDt
             let part = |f: fn(&budget_domain::retirement_projection::BridgeSplit) -> Money| match &s
                 .bridge
             {
-                Figure::Value(b) => cell(usd(f(b))),
+                Figure::Value(b) => cell(rough(f(b), ROUGH_BALANCE)),
                 other => blank(other),
             };
             BridgeRowDto {
@@ -395,26 +408,7 @@ fn bridge_rows(a: &AgeProjection, scenario_labels: &[String]) -> Vec<BridgeRowDt
 }
 
 fn access_text(a: Access) -> String {
-    match a {
-        Access::Reachable(ReachableBecause::Taxable) => "Reachable (taxable)".to_owned(),
-        Access::Reachable(ReachableBecause::RuleOf55) => "Reachable (rule of 55)".to_owned(),
-        Access::Reachable(ReachableBecause::AccessAge(age)) => {
-            format!("Reachable (access age {})", age.normalize())
-        }
-        Access::Partly => {
-            "Partly (Roth: contributions yes, earnings generally not; split unknown)".to_owned()
-        }
-        Access::Locked(age) => format!("Locked until {}", age.normalize()),
-        Access::Unknown(why) => format!(
-            "Unknown access ({})",
-            match why {
-                UnknownBecause::NoAccountRecord => "no account record",
-                UnknownBecause::NoProfile => "no profile saved",
-                UnknownBecause::NoKind => "no kind set",
-                UnknownBecause::NoAccessAge => "no access age set",
-            }
-        ),
-    }
+    a.describe()
 }
 
 #[cfg(test)]
@@ -433,12 +427,26 @@ mod tests {
     }
 
     #[test]
+    fn projections_are_rounded_and_marked_rough() {
+        assert_eq!(
+            rough(Money::from_minor(34_581_902), ROUGH_BALANCE),
+            "≈$346,000"
+        );
+        assert_eq!(rough(Money::from_minor(266_680), ROUGH_MONTHLY), "≈$2,670");
+        assert_eq!(
+            rough(Money::from_minor(-1_250_000), ROUGH_BALANCE),
+            "≈−$13,000"
+        );
+        assert_eq!(rough(Money::ZERO, ROUGH_BALANCE), "≈$0");
+    }
+
+    #[test]
     fn a_blank_cell_says_what_it_needs() {
         use budget_domain::retirement_projection::ProjectionInput as I;
         let f: Figure<Money> = Figure::NotEnoughData {
             missing: vec![I::BirthYear, I::Inflation],
         };
-        let c = usd_cell(&f);
+        let c = rough_cell(&f, ROUGH_BALANCE);
         assert_eq!(c.text, "—");
         assert_eq!(c.note.as_deref(), Some("needs: Birth year, Inflation"));
     }

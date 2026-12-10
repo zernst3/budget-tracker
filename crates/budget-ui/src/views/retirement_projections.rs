@@ -29,6 +29,11 @@ pub fn ProjectionsSection(goals_saved: Signal<u32>, profiles_saved: Signal<u32>)
             "needs when you hover over it. Withdrawals are a share of the balance at the time, so a "
             "market drop lowers income instead of running the balance down."
         }
+        p { class: "account-card__hint",
+            strong { "Best estimates, not predictions. " }
+            "Returns, inflation, taxes and the rules can all change over the coming decades, so "
+            "projected amounts are rounded (≈) to show the overall picture, not a precise forecast."
+        }
         match &*data.read() {
             None => rsx! { p { class: "loading-text", "Computing projections…" } },
             Some(Err(e)) => rsx! {

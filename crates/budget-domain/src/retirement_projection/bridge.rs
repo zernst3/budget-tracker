@@ -81,6 +81,33 @@ pub enum Access {
     Unknown(UnknownBecause),
 }
 
+impl Access {
+    /// What the owner (and the AI review) reads.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::Reachable(ReachableBecause::Taxable) => "Reachable (taxable)".to_owned(),
+            Self::Reachable(ReachableBecause::RuleOf55) => "Reachable (rule of 55)".to_owned(),
+            Self::Reachable(ReachableBecause::AccessAge(age)) => {
+                format!("Reachable (access age {})", age.normalize())
+            }
+            Self::Partly => {
+                "Partly (Roth: contributions yes, earnings generally not; split unknown)".to_owned()
+            }
+            Self::Locked(age) => format!("Locked until {}", age.normalize()),
+            Self::Unknown(why) => format!(
+                "Unknown access ({})",
+                match why {
+                    UnknownBecause::NoAccountRecord => "no account record",
+                    UnknownBecause::NoProfile => "no profile saved",
+                    UnknownBecause::NoKind => "no kind set",
+                    UnknownBecause::NoAccessAge => "no access age set",
+                }
+            ),
+        }
+    }
+}
+
 /// Classify one account at `retirement_age` from what the owner entered.
 #[must_use]
 pub fn access_at(profile: AccountProfileState, retirement_age: i32) -> Access {

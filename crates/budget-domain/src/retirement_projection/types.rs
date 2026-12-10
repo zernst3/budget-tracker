@@ -179,6 +179,18 @@ pub enum OtherIncomeSource {
     Partner,
 }
 
+impl OtherIncomeSource {
+    /// What the owner reads.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SocialSecurity => "Social Security",
+            Self::Pension => "Pension",
+            Self::Partner => "Partner income",
+        }
+    }
+}
+
 /// Whether an other-income source is counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OtherIncomeStatus {

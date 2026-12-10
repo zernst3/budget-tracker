@@ -165,6 +165,7 @@ fn assemble_from_priced(
         total_invested,
         captured_at: now,
         market_news: Vec::new(),
+        goals: None,
         news: Vec::new(),
     }
 }

@@ -74,6 +74,7 @@ fn snapshot(positions: Vec<PricedPosition>, cash: Vec<CashBalance>) -> Portfolio
         captured_at: Utc::now(),
         news: Vec::new(),
         market_news: Vec::new(),
+        goals: None,
     }
 }
 

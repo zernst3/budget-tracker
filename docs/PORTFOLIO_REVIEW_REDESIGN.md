@@ -1,4 +1,4 @@
-# Portfolio Review Redesign (stages 1–2 built)
+# Portfolio Review Redesign (stages 1–4 built)
 
 Status: proposed 2026-12-09, to be built as its own feature after the Plaid switch.
 
@@ -97,9 +97,9 @@ In the redesign, the "biggest risk" and "top levers" sections should read the ne
 - Whether Social Security, a pension or a partner's income count.
 - Risk tolerance and target allocation.
 
-## Build status: stages 1 and 2 (2026-12-10)
+## Build status: stages 1–4 (2026-12-10)
 
-Approved 2026-12-10. Stages 1 and 2 are built; the review prompt is unchanged until stage 4.
+Approved 2026-12-10. All four stages are built.
 
 **Stage 1: inputs.**
 - `/account` has a "Retirement goals" card: the goals form (all optional) and one profile row per investment account (kind, access age with 59.5 pre-filled, rule of 55, notes).
@@ -111,4 +111,33 @@ Approved 2026-12-10. Stages 1 and 2 are built; the review prompt is unchanged un
 **Stage 2: history and cash flow.**
 - `account_value_snapshots` keeps one value per account label per day (home time zone), with a basis of reported, estimated or partial.
 - The snapshot is taken when the portfolio page is priced, with no timer, so the database can sleep when the app is idle. After the first snapshot of the day, later visits only check memory. The write runs in the background and keeps the first value of the day (`ON CONFLICT DO NOTHING`). A day with no visit has no row.
-- The ledger's trailing 12-month cash flow is computed in code: average posted income, average spending and the savings rate. Income counts only once it has posted. It is shown on the card and is not in the prompt yet.
+- The ledger's trailing 12-month cash flow is computed in code: average posted income, average spending and the savings rate. Income counts only once it has posted. It is shown on the card, and stage 4 puts it in the prompt.
+
+**Stage 3: projections.** Deterministic projections on the Retirement goals card; see `docs/RETIREMENT_PROJECTIONS.md`.
+- Owner decisions on 2026-12-10:
+  - A Roth account is "Partly" reachable, even under the rule of 55.
+  - Retirement is counted to January of the year the age is reached.
+- Projected amounts on the card are rounded (≈, to the nearest $1,000 for balances, targets, gaps and the bridge; $10 for monthly amounts). A line on the card says they are best estimates, not predictions. The owner's inputs and today's balances stay exact.
+
+**Stage 4: the review prompt.**
+- **The goals block.** `PortfolioSnapshot.goals` (`Option<ReviewGoals>`, `#[serde(default)]`) carries a short set of figures picked from the stage 3 projection and the ledger cash flow (`budget-domain/src/review_goals.rs`).
+  - Figures are rounded the same way as the card: no figure claims more precision than a decades-long estimate has. The owner's words: "these are best estimations at best… mostly concerned with the overall picture".
+  - A figure that cannot be computed is listed with its reason, never given a stand-in value.
+  - Reviews stored before stage 4 read as `goals: None`. An older build ignores the new field.
+- **Citing by id.** The model cites a projection only as `[fig:ID]` and never writes the number.
+  - `reconcile` marks a recommendation unverified if a tag names a figure the app did not compute (`BUDGET-AI-1`), and that outcome is persisted with the run.
+  - When the review is shown, the server replaces each tag with the app's own rounded value. An unknown id shows "[figure not found]", never a number.
+- **The prompt** (`budget-infrastructure/src/advisor/goals_prompt.rs`) states:
+  - the variable-percentage withdrawal (not the 4% rule, never a "safe withdrawal rate", never a fixed-dollar amount);
+  - the buckets: the reserved buffer is the emergency fund with no owner-set target, so the review must not call it too small or recommend adding to it; the cash-savings line is a sinking fund, never grown as a safety measure; income counts once posted;
+  - the figures, what was not computed, each account's access by age, other income, and estimated or left-out accounts.
+- **Fixed questions.** "Produce recommendations" is replaced by a fixed set of answers in the existing recommendation shape, so stored runs and the UI are unchanged:
+  - "On track to retire at {age}?", once for each age computed (or "On track to retire?" when none was);
+  - "Biggest risk";
+  - "Top 3 levers";
+  - "Missing or estimated data".
+- **Without goals.** If the projection read fails, the review runs without goals, as before stage 4, and the failure is logged.
+- **Not done** (later, if wanted):
+  - a monthly schedule and a stronger model (model ids are an owner decision, `ORCH-TRAINING-CUTOFF-1`);
+  - the 401(k) contribution and employer match (§4);
+  - target allocation drift (§7), which needs a structured allocation first.

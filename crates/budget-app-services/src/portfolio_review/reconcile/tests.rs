@@ -96,6 +96,7 @@ fn base_snapshot() -> PortfolioSnapshot {
         total_invested: Money::from_minor(430_000),
         captured_at: Utc::now(),
         market_news: Vec::new(),
+        goals: None,
         news: Vec::new(),
     }
 }
@@ -503,4 +504,87 @@ fn zero_claim_recommendation_is_vacuously_verified() {
 fn money_band_is_exactly_one_cent() {
     // Pin the firewall tolerance: the band is $0.01 exactly.
     assert_eq!(MONEY_BAND, Money::from_minor(1));
+}
+
+// ---------------------------------------------------------------------------
+// `[fig:ID]` citations (stage 4): an id must name a figure the app computed.
+// ---------------------------------------------------------------------------
+
+fn snapshot_with_figure(id: &str) -> PortfolioSnapshot {
+    use budget_domain::review_goals::{FigureUnit, ReviewFigure, ReviewGoals};
+    let mut snap = base_snapshot();
+    snap.goals = Some(ReviewGoals {
+        base_year: Some(2026),
+        retirement_ages: vec![55],
+        after_tax: false,
+        figures: vec![ReviewFigure {
+            id: id.to_owned(),
+            label: "Investment balance at 55, mid return".to_owned(),
+            value: Decimal::from(346_000),
+            unit: FigureUnit::Dollars,
+        }],
+        not_computed: vec![],
+        access: vec![],
+        estimated_accounts: vec![],
+        not_investment_accounts: vec![],
+        accounts_without_value: vec![],
+        other_income: vec![],
+    });
+    snap
+}
+
+fn rec_saying(rationale: &str, claims: Vec<Claim>) -> Recommendation {
+    Recommendation {
+        rationale: rationale.to_owned(),
+        ..rec(claims)
+    }
+}
+
+#[test]
+fn a_known_figure_tag_verifies() {
+    let snap = snapshot_with_figure("balance_55_mid");
+    let r = rec_saying("You would have about [fig:balance_55_mid] at 55.", vec![]);
+    assert_eq!(reconcile(&r, &snap).outcome, ValidationOutcome::Verified);
+}
+
+#[test]
+fn an_unknown_figure_tag_is_unverified() {
+    let snap = snapshot_with_figure("balance_55_mid");
+    let r = rec_saying("You would have [fig:balance_60_mid].", vec![]);
+    assert_eq!(
+        reconcile(&r, &snap).outcome,
+        ValidationOutcome::Unverified(UnverifiedReason::MalformedClaim(
+            "cites [fig:balance_60_mid], a figure the app did not compute".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn a_figure_tag_in_the_title_is_checked_too() {
+    let snap = snapshot_with_figure("balance_55_mid");
+    let mut r = rec_saying("ok", vec![]);
+    r.title = "Short by [fig:gap_55_mid_max]".to_owned();
+    assert!(matches!(
+        reconcile(&r, &snap).outcome,
+        ValidationOutcome::Unverified(UnverifiedReason::MalformedClaim(_))
+    ));
+}
+
+#[test]
+fn with_no_goals_every_figure_tag_is_unverified() {
+    let r = rec_saying("[fig:balance_55_mid]", vec![]);
+    assert!(matches!(
+        reconcile(&r, &base_snapshot()).outcome,
+        ValidationOutcome::Unverified(UnverifiedReason::MalformedClaim(_))
+    ));
+}
+
+#[test]
+fn a_failing_claim_keeps_its_own_reason_over_a_bad_tag() {
+    let snap = snapshot_with_figure("balance_55_mid");
+    let r = rec_saying("[fig:nope]", vec![buffer_claim(1, None)]);
+    assert!(matches!(
+        reconcile(&r, &snap).outcome,
+        ValidationOutcome::Unverified(UnverifiedReason::ValueMismatch { .. })
+    ));
 }

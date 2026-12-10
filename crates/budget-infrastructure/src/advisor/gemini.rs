@@ -168,8 +168,16 @@ impl GeminiAdvisor {
         let mut prompt = String::new();
         prompt.push_str(
             "You are a portfolio-review assistant. You are given a grounded \
-             snapshot of a user's investment portfolio. Produce concise, \
-             actionable recommendations. Every numeric claim you make MUST cite a \
+             snapshot of a user's investment portfolio. ",
+        );
+        prompt.push_str(if snapshot.goals.is_some() {
+            "Answer the owner's questions listed at the end, against their \
+             goals. "
+        } else {
+            "Produce concise, actionable recommendations. "
+        });
+        prompt.push_str(
+            "Every numeric claim you make MUST cite a \
              figure that appears in the snapshot below, as an exact decimal money \
              string. Allowed claim subjects: a position's market value \
              (`position` + ticker), the reserved cash buffer (`buffer`), total \
@@ -238,6 +246,12 @@ impl GeminiAdvisor {
         // 2026-12-10). It is never reconciled and has no `ClaimSubject`; the model
         // may explain a move only from these items and must name them.
         render_market_context(&mut prompt, snapshot);
+
+        // Stage 4: the owner's goals, rounded projection figures (citable only
+        // as `[fig:ID]`) and the fixed questions, last so they are read last.
+        if let Some(goals) = &snapshot.goals {
+            super::goals_prompt::render_goals(&mut prompt, goals);
+        }
 
         prompt
     }
@@ -537,6 +551,7 @@ mod tests {
             total_invested: Money::from_minor(180_000),
             captured_at,
             market_news: Vec::new(),
+            goals: None,
             news: Vec::new(),
         }
     }
@@ -575,6 +590,36 @@ mod tests {
             sha256_hex(""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn with_goals_the_prompt_asks_the_fixed_questions_last() {
+        use budget_domain::review_goals::ReviewGoals;
+        let mut snap = fixed_snapshot();
+        let plain = GeminiAdvisor::render_prompt(&snap);
+        assert!(plain.contains("Produce concise, actionable recommendations."));
+        assert!(!plain.contains("ANSWER THESE QUESTIONS"));
+
+        snap.goals = Some(ReviewGoals {
+            base_year: Some(2026),
+            retirement_ages: vec![55],
+            after_tax: false,
+            figures: vec![],
+            not_computed: vec![],
+            access: vec![],
+            estimated_accounts: vec![],
+            not_investment_accounts: vec![],
+            accounts_without_value: vec![],
+            other_income: vec![],
+        });
+        let p = GeminiAdvisor::render_prompt(&snap);
+        assert!(!p.contains("Produce concise, actionable recommendations."));
+        assert!(p.contains("Answer the owner's questions listed at the end"));
+        let market = p.find("=== MARKET CONTEXT").unwrap();
+        let goals = p.find("=== OWNER'S GOALS AND PROJECTIONS ===").unwrap();
+        let questions = p.find("1. \"On track to retire at 55?\"").unwrap();
+        assert!(market < goals && goals < questions);
+        assert_ne!(sha256_hex(&plain), sha256_hex(&p));
     }
 
     #[test]

@@ -85,6 +85,7 @@ fn snapshot(user_id: UserId, captured_at: chrono::DateTime<Utc>) -> PortfolioSna
         captured_at,
         news: vec![],
         market_news: vec![],
+        goals: None,
     }
 }
 

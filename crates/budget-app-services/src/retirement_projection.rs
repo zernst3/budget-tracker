@@ -30,6 +30,7 @@ use budget_domain::retirement_projection::{
     AccountBalance, AccountProfileState, MonthlySavings, ProjectionInputs, RetirementProjection,
     project_retirement,
 };
+use budget_domain::trailing_cash_flow::LedgerCashFlow;
 
 use crate::account_snapshots::home_date;
 use crate::error::ServiceError;
@@ -56,6 +57,10 @@ pub struct RetirementProjectionReport {
     pub not_investment_accounts: Vec<String>,
     /// Investment accounts with no value on the latest snapshot day.
     pub accounts_without_value: Vec<String>,
+    /// The ledger's trailing cash flow the savings figure came from (`None`
+    /// from [`build_report`], which is given only the savings). The AI review
+    /// reads it for income, spending and buffer coverage (stage 4).
+    pub cash_flow: Option<LedgerCashFlow>,
 }
 
 /// Gather the inputs for `user_id` and run the projection.
@@ -91,7 +96,9 @@ pub async fn retirement_projection(
         _ => None,
     };
     let goals = saved_goals.unwrap_or_else(|| RetirementGoals::empty(user_id, now));
-    Ok(build_report(goals, &rows, &latest, savings, home_date(now)))
+    let mut report = build_report(goals, &rows, &latest, savings, home_date(now));
+    report.cash_flow = Some(cash_flow);
+    Ok(report)
 }
 
 /// Pure: join the latest values to the investment accounts and project.
@@ -142,6 +149,7 @@ pub fn build_report(
         projection: project_retirement(&inputs),
         not_investment_accounts,
         accounts_without_value,
+        cash_flow: None,
     }
 }
 
