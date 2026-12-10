@@ -16,7 +16,7 @@ Amazon emails the owner for every order and shipment. The owner is moving the Am
 2. **Mailgun inbound route** on `mg.zachary-ernst.dev`, using a hard-to-guess local part (e.g. `amazon-<random>@mg.zachary-ernst.dev`). It POSTs to `https://budget.zachary-ernst.dev/api/ingest/amazon`. This is the same pattern as the itinerary app's `/api/ingest`.
 3. **Endpoint checks**, rejecting the mail if any fail:
    - **Mailgun signature:** timestamp + token + HMAC with the webhook signing key, read from Key Vault. The itinerary app's signing key could move to the shared vault.
-   - **Sender:** the forwarding sender is the owner's Live address (from the forwarded headers), and Mailgun's SPF/DKIM results pass.
+   - **Sender:** the forwarding sender is the owner's Gmail address (from the forwarded headers), and Mailgun's SPF/DKIM results pass.
    - **Replay:** a reused token or an old timestamp is refused.
 4. **Parse** with the existing Amazon-order parser (the assistant's "paste an Amazon order confirmation" path) under the no-fabrication rule. Extract the order number, date, items, total, and **the payment method**.
 5. **Create rows for store-card orders only**, on the Amazon Store Card account, waiting in triage:
