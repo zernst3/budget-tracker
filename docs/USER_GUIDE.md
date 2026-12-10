@@ -4,6 +4,10 @@ This guide explains how every screen and feature in Budget Tracker works, includ
 
 ---
 
+**Getting around:** the app is dressed as a Windows XP desktop. The taskbar along the bottom has a button for each screen (on a phone, only the screen you're on shows) and a clock. Tap **start** at the bottom left for the Start menu: Ledger, Pending, Portfolio and Settings, plus **Sign out**. Tap outside the menu or press Escape to close it. Under **About** it credits the wallpaper, "Bliss Neue" by ThioJoe (CC BY-NC 4.0, resized).
+
+---
+
 ## 1. Monthly Ledger (`/budget`)
 
 ### Actual vs. Committed Totals

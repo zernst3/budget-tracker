@@ -1,0 +1,823 @@
+/*
+ * xp.css — the Windows XP "Luna" look, layered over app.css + mobile.css.
+ *
+ * Served as part of /app.css: server.rs concatenates app.css, mobile.css,
+ * this file, then xp-taskbar.css, so these rules win on equal specificity.
+ * Layout stays in app.css / mobile.css; this file changes colour, borders,
+ * type and the shape of controls. Where app.css uses a longer selector
+ * (`.portfolio-review .btn--primary:hover:not(:disabled)`), the rule here
+ * repeats that shape so it wins by order, not by `!important`.
+ *
+ * Map of the look:
+ *   - `.page-content` is a window: blue frame, beige (#ECE9D8) body, and its
+ *     `.page-title` heading becomes the blue title bar.
+ *   - Cards are panels inside the window; a card's own h2 is a smaller blue
+ *     title bar.
+ *   - Tab rows (`[role="tablist"]`, `.intake-tabs`) are property-sheet tabs:
+ *     the selected tab is raised and joined to the panel under it.
+ *   - Buttons, inputs, selects, checkboxes and table headers are XP controls.
+ *   - The sign-in page is the XP welcome screen.
+ *
+ * Fonts are the system's own (Tahoma / Trebuchet MS / Verdana where
+ * installed); no font files ship with the app.
+ */
+
+:root {
+  --xp-font: Tahoma, Verdana, "Segoe UI", system-ui, -apple-system, sans-serif;
+  --xp-title-font: "Trebuchet MS", Tahoma, Verdana, system-ui, sans-serif;
+  --xp-window: #ece9d8;
+  --xp-panel: #fcfcfe;
+  --xp-frame: #0b4fd8;
+  --xp-panel-border: #919b9c;
+  --xp-input-border: #7f9db9;
+  --xp-select: #316ac5;
+  --xp-link: #0b3fbf;
+  --xp-taskbar-h: 40px;
+  --xp-title-h: 30px;
+  --xp-card-title-h: 26px;
+  --xp-card-pad-y: 0.85rem;
+  --xp-card-pad-x: 1rem;
+  --xp-titlebar: linear-gradient(
+    to bottom,
+    #3d8ef5 0%,
+    #0f62ea 7%,
+    #0855e0 22%,
+    #0a58e4 60%,
+    #0f66f2 85%,
+    #0a52da 93%,
+    #0638b8 100%
+  );
+  --xp-btn-face: linear-gradient(
+    to bottom,
+    #ffffff 0%,
+    #f7f6f1 40%,
+    #eeede6 75%,
+    #dedbcf 100%
+  );
+  --xp-btn-face-down: linear-gradient(to bottom, #dcdad0 0%, #e8e6dd 30%, #f1f0ea 100%);
+  --xp-header-face: linear-gradient(to bottom, #ffffff 0%, #f6f5ef 55%, #ebeadb 100%);
+}
+
+/* ===== Base =============================================================== */
+body {
+  font-family: var(--xp-font);
+  font-size: 13px;
+  color: #000000;
+}
+
+/* No full-height flex column: the window sits on the wallpaper at its own
+   height, with room under it for the fixed taskbar. */
+.app-shell {
+  min-height: 0;
+  display: block;
+}
+
+/* ===== The page window ====================================================
+   `.page-content` is the window; its `.page-title` is pulled up into the
+   title bar (absolute, so it works wherever the heading sits in the page). */
+.page-content {
+  position: relative;
+  flex: none;
+  margin: 1.25rem auto calc(var(--xp-taskbar-h) + 1.25rem + env(safe-area-inset-bottom, 0px));
+  padding: calc(var(--xp-title-h) + 1rem) 1.1rem 1.1rem;
+  width: calc(100% - 2.5rem);
+  background: var(--xp-window);
+  border: 3px solid var(--xp-frame);
+  border-top: none;
+  border-radius: 8px 8px 0 0;
+  box-shadow: 4px 6px 14px rgba(0, 0, 0, 0.35);
+}
+
+.page-content .page-title {
+  position: absolute;
+  top: 0;
+  left: -3px;
+  right: -3px;
+  height: var(--xp-title-h);
+  margin: 0;
+  padding: 0 0.75rem 0 2.1rem;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: var(--xp-titlebar);
+  border-radius: 8px 8px 0 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  color: #ffffff;
+  font-family: var(--xp-title-font);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-shadow: 1px 1px 1px #0a1f6e;
+}
+
+/* The window icon: a small gold "$" tile. */
+.page-content .page-title::before {
+  content: "$";
+  position: absolute;
+  left: 0.55rem;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  margin-top: -9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #ffe58a 0%, #f2b632 60%, #c98a14 100%);
+  color: #6b4300;
+  font-family: var(--xp-font);
+  font-size: 12px;
+  text-shadow: none;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.page-content a {
+  color: var(--xp-link);
+}
+
+/* Text that sits straight on the beige window body. */
+.page-content .text-muted,
+.page-content .muted-text,
+.page-content .status-text,
+.page-content .loading-text,
+.page-content .empty-text,
+.page-content .pull-status,
+.page-content .upload-help {
+  color: #4a4a4a;
+}
+
+/* ===== Panels (cards) ===================================================== */
+.account-card,
+.portfolio-card,
+.envelope-header,
+.ledger-totals-bar,
+.assistant-card,
+.inbox-card,
+.pre-plaid,
+.intake-proposal,
+.held-money,
+.cash-summary-bar,
+.month-nav__total--highlight {
+  background: var(--xp-panel);
+  border: 1px solid var(--xp-panel-border);
+  border-radius: 3px;
+  box-shadow: 1px 1px 0 rgba(255, 255, 255, 0.8) inset, 1px 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.account-card,
+.portfolio-card,
+.pre-plaid,
+.held-money {
+  padding: var(--xp-card-pad-y) var(--xp-card-pad-x);
+}
+
+/* A card's own heading becomes a slim title bar across its top edge. */
+.account-card > .account-card__title,
+.account-card > .account-card__head > .account-card__title,
+.portfolio-card > h2,
+.pre-plaid > .pre-plaid__title,
+.held-money > h2 {
+  display: flex;
+  align-items: center;
+  min-height: var(--xp-card-title-h);
+  margin: calc(-1 * var(--xp-card-pad-y)) calc(-1 * var(--xp-card-pad-x)) 0.8rem;
+  padding: 0.2rem var(--xp-card-pad-x);
+  background: var(--xp-titlebar);
+  border: none;
+  border-radius: 2px 2px 0 0;
+  color: #ffffff;
+  font-family: var(--xp-title-font);
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-shadow: 1px 1px 1px #0a1f6e;
+}
+
+/* Cards that wrap their heading in a head row (annual_actuals_card.rs): the
+   row takes the title-bar position, the heading inside it the bar. */
+.account-card > .account-card__head {
+  margin: calc(-1 * var(--xp-card-pad-y)) calc(-1 * var(--xp-card-pad-x)) 0.8rem;
+}
+
+.account-card > .account-card__head > .account-card__title {
+  margin: 0;
+}
+
+/* The Amazon / pre-Plaid lists are warnings: keep them a warm yellow body. */
+.pre-plaid {
+  background: #fffbe6;
+}
+
+/* The ledger's collapsible envelope summary: an Explorer task-pane header. */
+.envelope-toggle {
+  background: linear-gradient(to right, #ffffff 0%, #c6d3f7 100%);
+  color: #215dc6;
+}
+
+.envelope-toggle:hover {
+  background: linear-gradient(to right, #ffffff 0%, #b5c6f2 100%);
+}
+
+.envelope-toggle__title {
+  font-weight: 700;
+}
+
+/* ===== Buttons ============================================================ */
+.btn,
+.btn--ghost,
+.pull-btn,
+.triage-btn,
+.month-nav__btn,
+.run-review-button,
+.csv-file-chip__remove,
+.data-source-toggle__opt,
+.page-content .btn,
+.page-content .btn--ghost,
+.portfolio-review .btn,
+.portfolio-review .btn--ghost,
+.portfolio-review .btn--primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 26px;
+  padding: 0.25rem 0.85rem;
+  background: var(--xp-btn-face);
+  border: 1px solid #003c74;
+  border-radius: 3px;
+  box-shadow: inset -1px -1px 0 rgba(0, 0, 0, 0.06);
+  color: #000000;
+  font-family: var(--xp-font);
+  font-size: 0.82rem;
+  font-weight: 400;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+  transition: none;
+}
+
+/* Hover: XP's orange inner glow. */
+.btn:hover:not(:disabled),
+.btn--ghost:hover:not(:disabled),
+.pull-btn:hover:not(:disabled),
+.triage-btn:hover:not(:disabled),
+.month-nav__btn:hover:not(:disabled),
+.run-review-button:hover:not(:disabled),
+.csv-file-chip__remove:hover:not(:disabled),
+.data-source-toggle__opt:hover:not(:disabled),
+.portfolio-review .btn:hover:not(:disabled),
+.portfolio-review .btn--ghost:hover:not(:disabled),
+.portfolio-review .btn--primary:hover:not(:disabled) {
+  background: var(--xp-btn-face);
+  box-shadow:
+    inset 0 1px 0 #fff0cf,
+    inset 0 0 0 2px #f8b636;
+  color: #000000;
+}
+
+.btn:active:not(:disabled),
+.btn--ghost:active:not(:disabled),
+.pull-btn:active:not(:disabled),
+.triage-btn:active:not(:disabled),
+.month-nav__btn:active:not(:disabled),
+.run-review-button:active:not(:disabled),
+.data-source-toggle__opt:active:not(:disabled),
+.portfolio-review .btn:active:not(:disabled) {
+  background: var(--xp-btn-face-down);
+  box-shadow: inset 1px 1px 1px rgba(0, 0, 0, 0.15);
+}
+
+/* The default (primary) button: XP's blue inner ring, bold label. */
+.btn--primary,
+.triage-btn,
+.pull-btn,
+.run-review-button,
+.page-content .btn--primary,
+.portfolio-review .btn--primary {
+  font-weight: 700;
+  box-shadow:
+    inset 0 0 0 1px #cee7ff,
+    inset 0 -1px 0 1px #98b8ea;
+}
+
+.btn:focus-visible,
+.btn--ghost:focus-visible,
+.pull-btn:focus-visible,
+.triage-btn:focus-visible,
+.month-nav__btn:focus-visible,
+.run-review-button:focus-visible,
+.data-source-toggle__opt:focus-visible,
+.csv-file-chip__remove:focus-visible {
+  outline: 1px dotted #000000;
+  outline-offset: -4px;
+}
+
+.btn:disabled,
+.btn--ghost:disabled,
+.pull-btn:disabled,
+.triage-btn:disabled,
+.month-nav__btn:disabled,
+.run-review-button:disabled,
+.data-source-toggle__opt:disabled,
+.portfolio-review .btn:disabled,
+.portfolio-review .btn--primary:disabled {
+  background: #f5f4ea;
+  border-color: #c9c7ba;
+  box-shadow: none;
+  color: #aca899;
+  cursor: default;
+}
+
+.btn--sm,
+.portfolio-review .btn--sm {
+  min-height: 22px;
+  padding: 0.1rem 0.55rem;
+  font-size: 0.76rem;
+}
+
+/* Data source: a pair of toggle buttons; the chosen one stays pressed in. */
+.data-source-toggle__options {
+  gap: 2px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.data-source-toggle__opt--active,
+.data-source-toggle__opt--active:hover:not(:disabled) {
+  background: var(--xp-btn-face-down);
+  box-shadow: inset 1px 1px 2px rgba(0, 0, 0, 0.25);
+  color: #000000;
+  font-weight: 700;
+}
+
+/* ===== Property-sheet tabs ================================================
+   The tab row draws the panel's top edge; tabs sit on it and the selected tab
+   covers it, so it reads as joined to the panel below. */
+[role="tablist"],
+.intake-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0;
+  padding: 0 0.3rem;
+  border-bottom: 1px solid var(--xp-panel-border);
+}
+
+[role="tablist"] > .btn,
+[role="tablist"] > .btn--ghost,
+[role="tablist"] > .btn--primary,
+.portfolio-review [role="tablist"] > .btn,
+.intake-tabs > .btn,
+.intake-tabs > .btn--ghost,
+.intake-tabs > .btn--primary {
+  position: relative;
+  min-height: 26px;
+  margin: 0 -1px -1px 0;
+  padding: 0.25rem 0.9rem;
+  background: linear-gradient(to bottom, #ffffff 0%, #f4f3ee 60%, #ecebe5 100%);
+  border: 1px solid var(--xp-panel-border);
+  border-bottom-color: var(--xp-panel-border);
+  border-radius: 3px 3px 0 0;
+  box-shadow: none;
+  color: #000000;
+  font-weight: 400;
+}
+
+[role="tablist"] > .btn:hover:not(:disabled),
+.portfolio-review [role="tablist"] > .btn:hover:not(:disabled),
+.intake-tabs > .btn:hover:not(:disabled),
+.intake-tabs > .btn--ghost:hover:not(:disabled) {
+  background: linear-gradient(to bottom, #ffffff 0%, #f4f3ee 60%, #ecebe5 100%);
+  box-shadow: inset 0 2px 0 #f8b636;
+}
+
+/* The selected tab: taller, lit by an orange top stripe, no bottom border,
+   and the panel's own colour so it runs straight into the panel. */
+[role="tablist"] > [aria-selected="true"],
+.portfolio-review [role="tablist"] > .btn[aria-selected="true"],
+.portfolio-review [role="tablist"] > .btn[aria-selected="true"]:hover:not(:disabled),
+.intake-tabs > .btn--primary,
+.intake-tabs > .btn--primary:hover:not(:disabled) {
+  z-index: 1;
+  min-height: 30px;
+  padding-top: 0.35rem;
+  background: var(--xp-panel);
+  border-color: var(--xp-panel-border);
+  border-bottom-color: var(--xp-panel);
+  box-shadow:
+    inset 0 2px 0 #ffc83c,
+    inset 0 3px 0 #e68b2c;
+  font-weight: 700;
+}
+
+/* The /portfolio table card is the panel under its tabs: the toolbar spans
+   the card's top edge (covering the card's side borders) on the window
+   colour, and its bottom border is the panel's top edge. */
+.portfolio-main-table-card {
+  padding-top: 0;
+  border-top: none;
+  border-radius: 0 0 3px 3px;
+}
+
+.portfolio-main-table-card > .portfolio-view-toolbar {
+  margin: 0 calc(-1 * var(--xp-card-pad-x) - 1px) 0.85rem;
+  padding: 0 0 0 0.3rem;
+  align-items: flex-end;
+  background: var(--xp-window);
+  border-bottom: 1px solid var(--xp-panel-border);
+}
+
+.portfolio-main-table-card [role="tablist"] {
+  padding: 0;
+  border-bottom: none;
+}
+
+/* ===== Inputs, selects, checkboxes ======================================== */
+.page-content input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]),
+.page-content select,
+.page-content textarea,
+.modal-dialog input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.modal-dialog select,
+.modal-dialog textarea,
+.auth-field__input {
+  background-color: #ffffff;
+  border: 1px solid var(--xp-input-border);
+  border-radius: 0;
+  box-shadow: none;
+  color: #000000;
+  font-family: var(--xp-font);
+}
+
+.page-content input:focus,
+.page-content select:focus,
+.page-content textarea:focus,
+.modal-dialog input:focus,
+.modal-dialog select:focus,
+.modal-dialog textarea:focus,
+.auth-field__input:focus {
+  border-color: #3c6fc6;
+  outline: 1px solid #a9c5f0;
+  outline-offset: 0;
+  box-shadow: none;
+}
+
+/* XP combo box: a blue square drop button on the right. */
+.page-content select,
+.modal-dialog select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 22px;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='17' height='17' viewBox='0 0 17 17'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23d6e4ff'/%3E%3Cstop offset='1' stop-color='%23a6c0f5'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='0.5' y='0.5' width='16' height='16' rx='2' fill='url(%23g)' stroke='%23b4c8f6'/%3E%3Cpath d='M5 7l3.5 3.5L12 7' fill='none' stroke='%234d6185' stroke-width='2'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 1px center;
+  background-size: 17px 17px;
+}
+
+.page-content input[type="checkbox"],
+.modal-dialog input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  margin: 0 0.3rem 0 0;
+  vertical-align: -2px;
+  border: 1px solid #1c5180;
+  border-radius: 0;
+  background: linear-gradient(135deg, #dcdcd7 0%, #ffffff 100%);
+  cursor: pointer;
+}
+
+.page-content input[type="checkbox"]:hover:not(:disabled),
+.modal-dialog input[type="checkbox"]:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 2px #f8b636;
+}
+
+.page-content input[type="checkbox"]:checked,
+.modal-dialog input[type="checkbox"]:checked {
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 11 11'%3E%3Cpath d='M2 5.2l2.2 2.3L9 2.5' fill='none' stroke='%2321a121' stroke-width='2.2'/%3E%3C/svg%3E")
+      center / 11px 11px no-repeat,
+    linear-gradient(135deg, #dcdcd7 0%, #ffffff 100%);
+}
+
+.page-content input[type="radio"],
+.modal-dialog input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  margin: 0 0.3rem 0 0;
+  vertical-align: -2px;
+  border: 1px solid #1c5180;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #dcdcd7 0%, #ffffff 100%);
+  cursor: pointer;
+}
+
+.page-content input[type="radio"]:checked,
+.modal-dialog input[type="radio"]:checked {
+  background:
+    radial-gradient(circle, #5fd35f 0 2.5px, #21a121 3px, transparent 3.5px),
+    linear-gradient(135deg, #dcdcd7 0%, #ffffff 100%);
+}
+
+.page-content input:disabled,
+.page-content select:disabled,
+.page-content textarea:disabled {
+  background-color: #f5f4ea;
+  border-color: #c9c7ba;
+  color: #aca899;
+}
+
+/* ===== Tables =============================================================
+   XP list-view headers. The sticky header cells (app.css, end of file) keep
+   an opaque face so rows still pass under them. */
+.page-content table thead th,
+.page-content .chorale-table th,
+.modal-dialog table thead th {
+  background: var(--xp-header-face);
+  border-bottom: 1px solid #d6d2c2;
+  border-right: 1px solid #e2e0d4;
+  box-shadow: inset 0 -2px 0 #e2decd;
+  color: #000000;
+  font-weight: 400;
+}
+
+.envelope-table > thead th,
+.positions-table > thead th,
+.held-money__rows > thead th {
+  background: var(--xp-header-face);
+  box-shadow: inset 0 -2px 0 #e2decd, inset 0 -3px 0 #d6d2c2;
+}
+
+.page-content table thead th:hover {
+  box-shadow: inset 0 -3px 0 #f8b636;
+}
+
+.page-content table tbody td {
+  border-color: #f0efe7;
+}
+
+.envelope-table-wrap,
+.portfolio-table-wrap,
+.table-scroll {
+  background: #ffffff;
+  border: 1px solid #7f9db9;
+}
+
+.chorale-group-header,
+.envelope-row--cashflow td {
+  background: #eef3fb;
+}
+
+.envelope-row--total td {
+  background: #f3f2ec;
+}
+
+/* ===== Badges and notices ================================================= */
+.banner--warn,
+.reauth-banner {
+  background: #ffffe1;
+  border-color: #b59e5a;
+  color: #000000;
+}
+
+/* ===== Dialogs: XP windows ================================================ */
+.modal-dialog {
+  background: var(--xp-window);
+  border: 3px solid var(--xp-frame);
+  border-top: none;
+  border-radius: 8px 8px 0 0;
+  box-shadow: 4px 6px 18px rgba(0, 0, 0, 0.5);
+  font-family: var(--xp-font);
+}
+
+.modal-dialog__header {
+  min-height: var(--xp-title-h);
+  padding: 0.15rem 0.35rem 0.15rem 0.75rem;
+  background: var(--xp-titlebar);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+}
+
+.modal-dialog__title {
+  color: #ffffff;
+  font-family: var(--xp-title-font);
+  font-size: 0.95rem;
+  text-shadow: 1px 1px 1px #0a1f6e;
+}
+
+/* The real close button: XP's red square with a white X. */
+.modal-dialog__close {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  background: linear-gradient(135deg, #f49a7e 0%, #e0532d 45%, #c43c17 100%);
+  border: 1px solid #ffffff;
+  border-radius: 3px;
+  color: #ffffff;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.modal-dialog__close:hover:not(:disabled) {
+  background: linear-gradient(135deg, #ffb39b 0%, #f06a40 45%, #d24a22 100%);
+  color: #ffffff;
+}
+
+.modal-dialog__footer {
+  background: var(--xp-window);
+  border-top: 1px solid #d6d2c2;
+}
+
+.modal-backdrop {
+  background: rgba(0, 20, 80, 0.35);
+}
+
+/* ===== Sign-in: the XP welcome screen ===================================== */
+.auth-page {
+  font-family: var(--xp-font);
+  background:
+    radial-gradient(ellipse 60% 45% at 18% 32%, rgba(255, 255, 255, 0.3), transparent 70%),
+    linear-gradient(
+      to bottom,
+      #00309c 0,
+      #00309c 64px,
+      #8aa8ea 64px,
+      #8aa8ea 66px,
+      #5a7edc 66px,
+      #5a7edc calc(100% - 66px),
+      #f39a3c calc(100% - 66px),
+      #f39a3c calc(100% - 64px),
+      #00309c calc(100% - 64px)
+    );
+}
+
+.auth-card {
+  position: relative;
+  padding-top: calc(var(--xp-title-h) + 1.5rem);
+  background: var(--xp-window);
+  border: 3px solid var(--xp-frame);
+  border-top: none;
+  border-radius: 8px 8px 0 0;
+  box-shadow: 4px 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.auth-card::before {
+  content: "Log On to Budget Tracker";
+  position: absolute;
+  top: 0;
+  left: -3px;
+  right: -3px;
+  height: var(--xp-title-h);
+  display: flex;
+  align-items: center;
+  padding: 0 0.75rem;
+  background: var(--xp-titlebar);
+  border-radius: 8px 8px 0 0;
+  color: #ffffff;
+  font-family: var(--xp-title-font);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-shadow: 1px 1px 1px #0a1f6e;
+}
+
+.auth-card__logo {
+  background: linear-gradient(135deg, #8fd16a 0%, #3c9c3c 55%, #2a7a2a 100%);
+  border: 2px solid #ffffff;
+  box-shadow: 1px 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+.auth-card__title {
+  font-family: var(--xp-title-font);
+  color: #0a246a;
+}
+
+.auth-btn,
+.auth-btn--primary,
+.auth-btn--secondary {
+  background: var(--xp-btn-face);
+  border: 1px solid #003c74;
+  border-radius: 3px;
+  color: #000000;
+  font-family: var(--xp-font);
+}
+
+.auth-btn--primary {
+  font-weight: 700;
+  box-shadow:
+    inset 0 0 0 1px #cee7ff,
+    inset 0 -1px 0 1px #98b8ea;
+}
+
+.auth-btn--primary:hover:not(:disabled),
+.auth-btn--secondary:hover:not(:disabled) {
+  background: var(--xp-btn-face);
+  box-shadow:
+    inset 0 1px 0 #fff0cf,
+    inset 0 0 0 2px #f8b636;
+  color: #000000;
+}
+
+/* ===== Phones ============================================================= */
+@media (max-width: 640px) {
+  :root {
+    --xp-taskbar-h: 48px;
+    --xp-title-h: 32px;
+    --xp-card-pad-y: 0.75rem;
+    --xp-card-pad-x: 0.75rem;
+  }
+
+  body {
+    font-size: 14px;
+  }
+
+  .page-content {
+    width: auto;
+    margin: calc(0.5rem + env(safe-area-inset-top, 0px)) 0.35rem
+      calc(var(--xp-taskbar-h) + 0.75rem + env(safe-area-inset-bottom, 0px));
+    padding: calc(var(--xp-title-h) + 0.75rem) 0.6rem 0.75rem;
+    border-width: 2px;
+    border-top: none;
+  }
+
+  .page-content .page-title {
+    left: -2px;
+    right: -2px;
+    font-size: 1rem;
+  }
+
+  /* Tab rows wrap on a phone. As in XP's multi-row property sheets, the row
+     holding the selected tab sits next to the panel: the selected tab is
+     ordered last, and tabs grow to fill their row. */
+  [role="tablist"] > .btn,
+  .intake-tabs > .btn {
+    flex: 1 1 auto;
+  }
+
+  [role="tablist"] > [aria-selected="true"],
+  .intake-tabs > .btn--primary {
+    order: 1;
+  }
+
+  /* The key-columns switch goes above the tabs so nothing sits between the
+     selected tab and its panel. */
+  .portfolio-main-table-card > .portfolio-view-toolbar > .key-cols-toggle {
+    order: -1;
+    width: 100%;
+    margin: 0.5rem 0 0.4rem;
+  }
+
+  /* Tap targets: 44px for every XP button and tab on a phone. */
+  .page-content .btn,
+  .page-content .btn--ghost,
+  .btn,
+  .btn--ghost,
+  .pull-btn,
+  .triage-btn,
+  .month-nav__btn,
+  .run-review-button,
+  .data-source-toggle__opt,
+  .portfolio-review .btn,
+  [role="tablist"] > .btn,
+  .portfolio-review [role="tablist"] > .btn,
+  .intake-tabs > .btn {
+    min-height: 44px;
+    font-size: 0.9rem;
+  }
+
+  [role="tablist"] > [aria-selected="true"],
+  .portfolio-review [role="tablist"] > .btn[aria-selected="true"],
+  .intake-tabs > .btn--primary {
+    min-height: 48px;
+  }
+
+  .page-content input[type="checkbox"],
+  .modal-dialog input[type="checkbox"],
+  .page-content input[type="radio"],
+  .modal-dialog input[type="radio"] {
+    width: 18px;
+    height: 18px;
+  }
+
+  .page-content input[type="checkbox"]:checked,
+  .modal-dialog input[type="checkbox"]:checked {
+    background-size: 15px 15px, auto;
+  }
+
+  .modal-dialog {
+    border-width: 2px;
+    border-top: none;
+  }
+
+  .modal-dialog__close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

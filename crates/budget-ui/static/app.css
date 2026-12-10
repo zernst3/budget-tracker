@@ -28,76 +28,8 @@ body {
   flex-direction: column;
 }
 
-/* ----- Nav bar ----- */
-.nav-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 1rem;
-  padding: 0.6rem 1.25rem;
-  background: #1f2937;
-  color: #f9fafb;
-  position: sticky;
-  top: 0;
-  z-index: 100;
-}
-
-.nav-bar__brand {
-  font-weight: 700;
-  font-size: 1rem;
-  color: #f9fafb;
-  text-decoration: none;
-  letter-spacing: 0.02em;
-}
-
-.nav-bar__links {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem;
-}
-
-/* Active nav link: highlighted with a lighter background */
-.nav-bar__link {
-  color: #d1d5db;
-  text-decoration: none;
-  padding: 0.3rem 0.7rem;
-  border-radius: 4px;
-  font-size: 0.875rem;
-  transition: background 0.12s, color 0.12s;
-}
-
-.nav-bar__link:hover {
-  background: rgba(255,255,255,0.1);
-  color: #f9fafb;
-}
-
-/* "active" class is applied by Dioxus Link when the href matches the current
-   route (the router adds `aria-current="page"` and the `active` class). */
-.nav-bar__link.active,
-.nav-bar__link[aria-current="page"] {
-  background: rgba(255,255,255,0.15);
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.nav-bar__signout {
-  margin-left: 0.5rem;
-  padding: 0.3rem 0.75rem;
-  font-size: 0.85rem;
-  cursor: pointer;
-  background: transparent;
-  color: #d1d5db;
-  border: 1px solid rgba(255,255,255,0.25);
-  border-radius: 4px;
-  transition: background 0.12s, color 0.12s;
-}
-
-.nav-bar__signout:hover {
-  background: rgba(255,255,255,0.1);
-  color: #f9fafb;
-}
+/* ----- Nav (taskbar + Start menu) -----
+   The taskbar in components/nav.rs is styled entirely by xp.css. */
 
 /* ----- Page layout ----- */
 .page-content {
