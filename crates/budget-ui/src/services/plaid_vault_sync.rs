@@ -1470,7 +1470,7 @@ mod account_link_tests {
         }
     }
 
-    fn link<'a>(plaid_account_id: &'a str, item: Option<PlaidItemId>) -> PlaidAccountLink<'a> {
+    fn link(plaid_account_id: &str, item: Option<PlaidItemId>) -> PlaidAccountLink<'_> {
         PlaidAccountLink {
             plaid_account_id,
             plaid_item_id: item,
