@@ -2119,16 +2119,17 @@ body {
    Left alone, the inner header never pins (its own root is its sticky
    container) and slides over the outer header row as the day table scrolls.
 
+   Reported upstream: zernst3/rust-chorale#81 (still present in 0.3.0).
+
    Workaround (inline styles, hence `!important`):
    - The outer header row has a fixed height, `--ledger-day-head-h`, and sits
      above everything in the day table.
    - The inner tables' roots stop being scroll containers, so their header
      rows pin inside the day table's scroll box, `--ledger-day-head-h` from its
      top: directly below the outer header, for as long as that day is in view.
-   - The inner tables never paginate (`page_size` = the day's rows), so their
-     "‹ 1 › · N rows" footer is a dead end (PROC-HIDE-DEAD-END-1) that stacked
-     on top of the day table's own footer; it is hidden. The footer is the
-     root's last child without an id (the scroll box has the id). */
+   The ledger tables never page (infinite-scroll mode with every row loaded,
+   `show_every_row` in views/ledger.rs), so chorale draws no pager footer and
+   none needs hiding. */
 .ledger-days {
   --ledger-day-head-h: 2.5rem;
 }
@@ -2146,10 +2147,6 @@ body {
 .ledger-days .day-detail .chorale-root thead th {
   top: var(--ledger-day-head-h) !important;
   z-index: 2 !important;
-}
-
-.ledger-days .day-detail .chorale-root > div:last-child:not([id]) {
-  display: none !important;
 }
 
 /* ===== Review: today's market news ======================================== */

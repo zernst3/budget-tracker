@@ -142,8 +142,10 @@ fn rule_for<'a>(all: &'a [Rule], selector: &str) -> Option<&'a Rule> {
 /// Item 14: on the ledger the day table's header row and each expanded day's
 /// header row are both chorale sticky headers (`top: 0; z-index: 1`, inline).
 /// The day's header must pin directly below the day table's header, which
-/// stays on top; the day tables' roots must not be scroll containers (or
-/// their headers never pin); and their single-page pager stays hidden.
+/// stays on top; and the day tables' roots must not be scroll containers (or
+/// their headers never pin). The ledger tables no longer page at all
+/// (infinite-scroll mode, every row loaded: `show_every_row` in
+/// `views/ledger.rs`), so chorale draws no pager and no CSS hides one.
 #[test]
 fn ledger_day_headers_pin_below_the_day_table_header() {
     let all = rules();
@@ -156,11 +158,14 @@ fn ledger_day_headers_pin_below_the_day_table_header() {
         .expect("a rule for the day detail header cells");
     let root = rule_for(&all, ".ledger-days .day-detail .chorale-root")
         .expect("a rule for the day detail table roots");
-    let footer = rule_for(
-        &all,
-        ".ledger-days .day-detail .chorale-root > div:last-child:not([id])",
-    )
-    .expect("a rule for the day detail footer");
+    assert!(
+        rule_for(
+            &all,
+            ".ledger-days .day-detail .chorale-root > div:last-child:not([id])",
+        )
+        .is_none(),
+        "no pager-hiding rule: the ledger tables do not page"
+    );
 
     assert_eq!(
         declared(&outer.body, "height"),
@@ -179,7 +184,4 @@ fn ledger_day_headers_pin_below_the_day_table_header() {
     assert!(declared(&outer.body, "z-index").is_some_and(|v| v.ends_with("!important")));
     assert!(declared(&inner.body, "z-index").is_some_and(|v| v.ends_with("!important")));
     assert_eq!(declared(&root.body, "overflow"), Some("visible !important"));
-    // chorale sets the footer's `display: flex` inline, so only
-    // `!important` hides it.
-    assert_eq!(declared(&footer.body, "display"), Some("none !important"));
 }
