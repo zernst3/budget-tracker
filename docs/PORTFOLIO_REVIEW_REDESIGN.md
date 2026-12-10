@@ -1,4 +1,4 @@
-# Portfolio Review Redesign (proposal, not built)
+# Portfolio Review Redesign (stages 1–2 built)
 
 Status: proposed 2026-12-09, to be built as its own feature after the Plaid switch.
 
@@ -96,3 +96,19 @@ In the redesign, the "biggest risk" and "top levers" sections should read the ne
 - Employer 401(k) match.
 - Whether Social Security, a pension or a partner's income count.
 - Risk tolerance and target allocation.
+
+## Build status: stages 1 and 2 (2026-12-10)
+
+Approved 2026-12-10. Stages 1 and 2 are built; the review prompt is unchanged until stage 4.
+
+**Stage 1: inputs.**
+- `/account` has a "Retirement goals" card: the goals form (all optional) and one profile row per investment account (kind, access age with 59.5 pre-filled, rule of 55, notes).
+- Withdrawals are stored as an annual variable-percentage range of the balance (`withdrawal_rate_low_pct` / `_high_pct`); the card shows the monthly share next to it. It is not a fixed-dollar rule.
+- Target allocation is free text for now. Giving it a structure is a later decision.
+- An investment account the app knows only from its holdings' label, with no `accounts` row, is listed as "no account record". No profile can be saved for it, because a profile's `account_id` is a real foreign key. The investments side of the Plaid sync does not create `accounts` rows today. Fixing that is a follow-up.
+- Reconciling a "% of the portfolio" claim now allows ±0.5 percentage points (`PERCENT_TOLERANCE`), replacing the old 1-dp ratio rounding that let 25% "verify" against anything from 15% to 35%.
+
+**Stage 2: history and cash flow.**
+- `account_value_snapshots` keeps one value per account label per day (home time zone), with a basis of reported, estimated or partial.
+- The snapshot is taken when the portfolio page is priced, with no timer, so the database can sleep when the app is idle. After the first snapshot of the day, later visits only check memory. The write runs in the background and keeps the first value of the day (`ON CONFLICT DO NOTHING`). A day with no visit has no row.
+- The ledger's trailing 12-month cash flow is computed in code: average posted income, average spending and the savings rate. Income counts only once it has posted. It is shown on the card and is not in the prompt yet.
