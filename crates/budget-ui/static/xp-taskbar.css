@@ -454,7 +454,24 @@ button.taskbar__task {
 }
 
 .page-content .page-title {
-  padding-right: 3.9rem;
+  padding-right: 5.4rem;
+}
+
+/* A transparent strip over the title bar: double-click toggles maximise. It
+   sits above the title text (which stays visible through it) and below the
+   buttons. */
+.window-titlebar-hit {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--xp-title-h);
+  z-index: 1;
+  cursor: default;
+}
+
+.window-controls {
+  z-index: 2;
 }
 
 .window-controls__btn {
@@ -504,6 +521,42 @@ button.taskbar__task {
   background: #ffffff;
 }
 
+/* Maximise: one window outline with a thick top edge. */
+.window-controls__btn--max .window-controls__glyph::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 5px;
+  width: 10px;
+  height: 9px;
+  box-sizing: border-box;
+  border: 1px solid #ffffff;
+  border-top-width: 3px;
+}
+
+/* Restore: two overlapping window outlines. */
+.window-controls__btn--restore .window-controls__glyph::before,
+.window-controls__btn--restore .window-controls__glyph::after {
+  content: "";
+  position: absolute;
+  width: 8px;
+  height: 7px;
+  box-sizing: border-box;
+  border: 1px solid #ffffff;
+  border-top-width: 2px;
+}
+
+.window-controls__btn--restore .window-controls__glyph::before {
+  left: 8px;
+  top: 4px;
+}
+
+.window-controls__btn--restore .window-controls__glyph::after {
+  left: 4px;
+  top: 8px;
+  background: #2a68e4;
+}
+
 /* Close: two crossed bars. */
 .window-controls__btn--close .window-controls__glyph::before,
 .window-controls__btn--close .window-controls__glyph::after {
@@ -520,6 +573,31 @@ button.taskbar__task {
 
 .window-controls__btn--close .window-controls__glyph::after {
   transform: rotate(-45deg);
+}
+
+/* A maximised window fills the desktop above the taskbar: no margins, no
+   rounded corners, at least the full height. Longer content still scrolls
+   the page (so inner tables, sticky headers and scroll chaining behave as in
+   the default size). Desktop widths only: phones keep their layout. */
+@media (min-width: 641px) {
+  .taskbar-root--maximized ~ .page-content {
+    width: 100%;
+    max-width: none;
+    margin: 0 0 calc(var(--xp-taskbar-h) + env(safe-area-inset-bottom, 0px));
+    min-height: calc(100vh - var(--xp-taskbar-h) - env(safe-area-inset-bottom, 0px));
+    min-height: calc(100dvh - var(--xp-taskbar-h) - env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box;
+    border-radius: 0;
+    border-left-width: 0;
+    border-right-width: 0;
+    box-shadow: none;
+  }
+
+  .taskbar-root--maximized ~ .page-content .page-title {
+    left: 0;
+    right: 0;
+    border-radius: 0;
+  }
 }
 
 /* The bare desktop: nothing but the wallpaper above the taskbar. */
@@ -564,8 +642,10 @@ button.taskbar__task {
     padding: 0 0.6rem;
   }
 
-  /* One page at a time on a phone: no minimise / close buttons. */
-  .window-controls {
+  /* One page at a time on a phone: no minimise / maximise / close buttons,
+     and no double-click strip. */
+  .window-controls,
+  .window-titlebar-hit {
     display: none;
   }
 

@@ -13,11 +13,15 @@
 //!   of their taskbar buttons. A page gets a button only once it is opened.
 //! - `stack`: the same windows from back to front (the last one is on top).
 //! - `minimized`: open windows that are hidden but keep their button.
+//! - `maximized`: open windows that fill the desktop above the taskbar (kept
+//!   through minimise and restore, as in Windows XP).
 //!
 //! Opening a page (from the Start menu, a taskbar button, or a direct URL)
 //! calls [`DesktopState::show`]. The title-bar close button calls
 //! [`DesktopState::close`] (the window and its button go), and minimise calls
-//! [`DesktopState::minimize`] (the window hides, the button stays). Both return
+//! [`DesktopState::minimize`] (the window hides, the button stays). The middle
+//! button, or a double-click on the title bar, calls
+//! [`DesktopState::toggle_maximized`]. Close and minimise return
 //! the window that comes to the front next, or `None` for the bare desktop, and
 //! the caller navigates there. Every rule is a pure method, unit-tested below.
 //!
@@ -160,6 +164,7 @@ pub struct DesktopState {
     open: Vec<WindowId>,
     stack: Vec<WindowId>,
     minimized: Vec<WindowId>,
+    maximized: Vec<WindowId>,
 }
 
 impl DesktopState {
@@ -173,6 +178,22 @@ impl DesktopState {
     #[must_use]
     pub fn is_minimized(&self, id: WindowId) -> bool {
         self.minimized.contains(&id)
+    }
+
+    /// Whether `id` is open and maximised.
+    #[must_use]
+    pub fn is_maximized(&self, id: WindowId) -> bool {
+        self.maximized.contains(&id)
+    }
+
+    /// Maximise `id`, or restore it to its default size if it is maximised.
+    /// Only an open window can be maximised.
+    pub fn toggle_maximized(&mut self, id: WindowId) {
+        if self.maximized.contains(&id) {
+            self.maximized.retain(|w| *w != id);
+        } else if self.open.contains(&id) {
+            self.maximized.push(id);
+        }
     }
 
     /// Whether nothing is open.
@@ -197,6 +218,7 @@ impl DesktopState {
         self.open.retain(|w| *w != id);
         self.stack.retain(|w| *w != id);
         self.minimized.retain(|w| *w != id);
+        self.maximized.retain(|w| *w != id);
         self.top_visible()
     }
 
@@ -247,28 +269,30 @@ impl DesktopState {
         }
     }
 
-    /// The stored form: `open=a,b;stack=a,b;min=b`. Only `[a-z=,;]`, so it is
+    /// The stored form: `open=a,b;stack=a,b;min=b;max=a`. Only `[a-z=,;]`, so it is
     /// safe to embed in a quoted JavaScript string.
     #[must_use]
     pub fn to_storage(&self) -> String {
         let join = |ids: &[WindowId]| ids.iter().map(|w| w.key()).collect::<Vec<_>>().join(",");
         format!(
-            "open={};stack={};min={}",
+            "open={};stack={};min={};max={}",
             join(&self.open),
             join(&self.stack),
-            join(&self.minimized)
+            join(&self.minimized),
+            join(&self.maximized)
         )
     }
 
     /// Parse the stored form. Anything malformed or unknown is dropped, and the
     /// result always keeps the model's invariants (no duplicates; the stack
-    /// and the minimised set hold only open windows; every open window is in
+    /// and the minimised and maximised sets hold only open windows; every open window is in
     /// the stack).
     #[must_use]
     pub fn from_storage(raw: &str) -> Self {
         let mut open = Vec::new();
         let mut stack = Vec::new();
         let mut minimized = Vec::new();
+        let mut maximized = Vec::new();
         for part in raw.split(';') {
             let Some((name, list)) = part.split_once('=') else {
                 continue;
@@ -277,6 +301,7 @@ impl DesktopState {
                 "open" => &mut open,
                 "stack" => &mut stack,
                 "min" => &mut minimized,
+                "max" => &mut maximized,
                 _ => continue,
             };
             for id in list.split(',').filter_map(WindowId::from_key) {
@@ -287,6 +312,7 @@ impl DesktopState {
         }
         stack.retain(|w| open.contains(w));
         minimized.retain(|w| open.contains(w));
+        maximized.retain(|w| open.contains(w));
         for (i, w) in open.iter().enumerate() {
             if !stack.contains(w) {
                 stack.insert(i.min(stack.len()), *w);
@@ -296,6 +322,7 @@ impl DesktopState {
             open,
             stack,
             minimized,
+            maximized,
         }
     }
 }
@@ -417,12 +444,17 @@ pub fn use_show_current_window(current: Option<WindowId>) {
     }));
 }
 
-/// The minimise and close buttons at the right of a window's title bar.
+/// The minimise, maximise / restore and close buttons at the right of a
+/// window's title bar, plus a transparent strip over the bar that toggles
+/// maximise on a double-click.
 ///
-/// Rendered as the first child of a page's `main.page-content`; `xp.css` puts
-/// it over the title bar. Close removes the window and its taskbar button;
-/// minimise hides the window and keeps the button. Either way the next window
-/// in the stack comes to the front, or the bare desktop if none is left.
+/// Rendered as the first child of a page's `main.page-content`;
+/// `xp-taskbar.css` puts it over the title bar. Close removes the window and
+/// its taskbar button; minimise hides the window and keeps the button. Either
+/// way the next window in the stack comes to the front, or the bare desktop if
+/// none is left. Maximise fills the desktop above the taskbar (`NavBar` marks
+/// it with `.taskbar-root--maximized`, the CSS hook); restore returns to the
+/// default size.
 #[component]
 #[must_use]
 pub fn WindowControls() -> Element {
@@ -435,8 +467,14 @@ pub fn WindowControls() -> Element {
     let go = move |next: Option<WindowId>| {
         nav.push(next.map_or(Route::DesktopView {}, WindowId::route));
     };
+    let maximized = state.read().is_maximized(id);
 
     rsx! {
+        div {
+            class: "window-titlebar-hit",
+            "aria-hidden": "true",
+            ondoubleclick: move |_| state.with_mut(|s| s.toggle_maximized(id)),
+        }
         div { class: "window-controls",
             button {
                 r#type: "button",
@@ -447,6 +485,14 @@ pub fn WindowControls() -> Element {
                     let next = state.with_mut(|s| s.minimize(id));
                     go(next);
                 },
+                span { class: "window-controls__glyph", "aria-hidden": "true" }
+            }
+            button {
+                r#type: "button",
+                class: if maximized { "window-controls__btn window-controls__btn--restore" } else { "window-controls__btn window-controls__btn--max" },
+                title: if maximized { "Restore" } else { "Maximize" },
+                aria_label: if maximized { "Restore {id.label()}" } else { "Maximize {id.label()}" },
+                onclick: move |_| state.with_mut(|s| s.toggle_maximized(id)),
                 span { class: "window-controls__glyph", "aria-hidden": "true" }
             }
             button {
@@ -518,6 +564,35 @@ mod tests {
     }
 
     #[test]
+    fn maximize_toggles_survives_minimize_and_clears_on_close() {
+        let mut s = DesktopState::default();
+        s.toggle_maximized(Ledger);
+        assert!(
+            !s.is_maximized(Ledger),
+            "a closed window cannot be maximised"
+        );
+        s.show(Ledger);
+        s.show(Pending);
+        s.toggle_maximized(Ledger);
+        assert!(s.is_maximized(Ledger) && !s.is_maximized(Pending));
+        let _ = s.minimize(Ledger);
+        s.show(Ledger);
+        assert!(
+            s.is_maximized(Ledger),
+            "restoring from the taskbar keeps it maximised"
+        );
+        s.toggle_maximized(Ledger);
+        assert!(!s.is_maximized(Ledger));
+        s.toggle_maximized(Pending);
+        let _ = s.close(Pending);
+        s.show(Pending);
+        assert!(
+            !s.is_maximized(Pending),
+            "a reopened window starts at its default size"
+        );
+    }
+
+    #[test]
     fn taskbar_click_minimizes_the_front_window_and_shows_the_others() {
         let mut s = DesktopState::default();
         s.show(Ledger);
@@ -544,22 +619,29 @@ mod tests {
         s.show(Portfolio);
         s.show(Settings);
         let _ = s.minimize(Portfolio);
+        s.toggle_maximized(Settings);
         let raw = s.to_storage();
         assert!(
             raw.chars()
                 .all(|c| c.is_ascii_lowercase() || "=,;".contains(c))
         );
         assert_eq!(DesktopState::from_storage(&raw), s);
+        assert!(DesktopState::from_storage(&raw).is_maximized(Settings));
+        // A set stored before maximise existed still loads.
+        let old = DesktopState::from_storage("open=ledger;stack=ledger;min=");
+        assert_eq!(old.open_windows(), &[Ledger]);
+        assert!(!old.is_maximized(Ledger));
     }
 
     #[test]
     fn storage_parse_drops_junk_and_repairs_invariants() {
         let s = DesktopState::from_storage(
-            "open=ledger,bogus,ledger,pending;stack=settings,pending;min=settings,pending;x=1;junk",
+            "open=ledger,bogus,ledger,pending;stack=settings,pending;min=settings,pending;max=settings,ledger;x=1;junk",
         );
         assert_eq!(s.open_windows(), &[Ledger, Pending]);
         assert!(s.is_minimized(Pending));
         assert!(!s.is_minimized(Settings));
+        assert!(s.is_maximized(Ledger) && !s.is_maximized(Settings));
         assert_eq!(s.top_visible(), Some(Ledger));
         assert_eq!(DesktopState::from_storage(""), DesktopState::default());
     }

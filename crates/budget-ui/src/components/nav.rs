@@ -69,12 +69,15 @@ pub fn NavBar(on_signout: EventHandler<()>) -> Element {
     let mut desktop = use_desktop();
     let mut windows = desktop.state;
     let buttons = windows.read().taskbar_buttons(focused);
+    // The front window is maximised: `.taskbar-root--maximized ~ .page-content`
+    // (xp-taskbar.css) fills the desktop with it.
+    let maximized = focused.is_some_and(|id| windows.read().is_maximized(id));
     let narrow = use_key_columns().narrow;
     let nav = use_navigator();
 
     rsx! {
         div {
-            class: "taskbar-root",
+            class: if maximized { "taskbar-root taskbar-root--maximized" } else { "taskbar-root" },
             onkeydown: move |evt: KeyboardEvent| {
                 if evt.key() == Key::Escape && *menu_open.peek() {
                     menu_open.set(false);
