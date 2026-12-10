@@ -7,7 +7,9 @@
 //! or manually entered (SPEC §3, §6). `plaid_item_id` is nullable — accounts may
 //! exist before being linked to a Plaid item or be manually tracked.
 //!
-//! Per ENTITIES-4 the inverse `has_many Transactions` is declared on this side.
+//! Per ENTITIES-4 the inverse `has_many Transactions`, `has_one
+//! InvestmentAccountProfile` (m0023) and `has_many AccountValueSnapshots` (m0024)
+//! are declared on this side.
 
 use sea_orm::entity::prelude::*;
 
@@ -65,6 +67,11 @@ pub enum Relation {
     PlaidItem,
     #[sea_orm(has_many = "super::transactions::Entity")]
     Transactions,
+    /// At most one retirement profile per account (m0023, UNIQUE at the DB).
+    #[sea_orm(has_one = "super::investment_account_profiles::Entity")]
+    InvestmentAccountProfile,
+    #[sea_orm(has_many = "super::account_value_snapshots::Entity")]
+    AccountValueSnapshots,
 }
 
 impl Related<super::users::Entity> for Entity {
@@ -82,6 +89,18 @@ impl Related<super::plaid_items::Entity> for Entity {
 impl Related<super::transactions::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Transactions.def()
+    }
+}
+
+impl Related<super::investment_account_profiles::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::InvestmentAccountProfile.def()
+    }
+}
+
+impl Related<super::account_value_snapshots::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AccountValueSnapshots.def()
     }
 }
 
