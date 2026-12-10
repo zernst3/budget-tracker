@@ -174,6 +174,7 @@ impl Transaction {
     pub fn is_pre_plaid_pending(&self) -> bool {
         matches!(self.status, TransactionStatus::Pending)
             && !self.carries_plaid_id()
+            && !self.came_from_email()
             && !self.is_carryover()
             && !self.is_fund_draw
     }
@@ -227,12 +228,25 @@ pub const CSV_DEDUP_KEY_PREFIX: &str = "csv:";
 
 impl Transaction {
     /// Whether this row came from Plaid's feed: it carries a real Plaid
-    /// transaction id, not a CSV import's duplicate-check key.
+    /// transaction id, not a CSV import's or a forwarded email's duplicate-check
+    /// key.
     #[must_use]
     pub fn carries_plaid_id(&self) -> bool {
+        self.plaid_transaction_id.as_deref().is_some_and(|id| {
+            !id.starts_with(CSV_DEDUP_KEY_PREFIX)
+                && !id.starts_with(crate::inbound_email::AMAZON_KEY_PREFIX)
+        })
+    }
+
+    /// Whether a forwarded email created this row (the Amazon store card,
+    /// `docs/AMAZON_EMAIL_INGEST.md`). Such a row belongs to an account Plaid
+    /// does not cover: Plaid never takes it over, and it is not a pre-Plaid
+    /// charge for the owner to clear after the switch.
+    #[must_use]
+    pub fn came_from_email(&self) -> bool {
         self.plaid_transaction_id
             .as_deref()
-            .is_some_and(|id| !id.starts_with(CSV_DEDUP_KEY_PREFIX))
+            .is_some_and(|id| id.starts_with(crate::inbound_email::AMAZON_KEY_PREFIX))
     }
 }
 
@@ -269,6 +283,22 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn an_email_order_is_neither_plaid_nor_pre_plaid() {
+        let mut order = pasted_pending();
+        order.plaid_transaction_id = Some(crate::inbound_email::amazon_order_key("112-1"));
+        assert!(order.came_from_email());
+        assert!(!order.carries_plaid_id(), "an email key is not a Plaid id");
+        assert!(
+            !order.is_pre_plaid_pending(),
+            "Plaid never takes over, and the owner never clears, an email order"
+        );
+        let mut csv = pasted_pending();
+        csv.plaid_transaction_id = Some(format!("{CSV_DEDUP_KEY_PREFIX}x"));
+        assert!(!csv.came_from_email());
+        assert!(!pasted_pending().came_from_email());
     }
 
     #[test]

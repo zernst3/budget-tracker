@@ -9,6 +9,7 @@
 //!
 //! Services land in build step 3+ (see `.build-progress.md`).
 
+pub mod amazon_email;
 pub mod auth;
 pub mod carryover;
 pub mod config;

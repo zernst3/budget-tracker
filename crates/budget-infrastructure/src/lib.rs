@@ -48,6 +48,7 @@ pub use repositories::dividend_events::PostgresDividendEventCache;
 pub use repositories::drip_applications::PostgresDripApplicationRepository;
 pub use repositories::external_sync_connections::PostgresExternalSyncConnectionRepository;
 pub use repositories::funds::PostgresFundRepository;
+pub use repositories::inbound_emails::PostgresInboundEmailRepository;
 pub use repositories::login_challenges::PostgresLoginChallengeRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;

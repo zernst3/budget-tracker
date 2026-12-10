@@ -120,6 +120,11 @@ uuid_newtype!(
     LoginChallengeId
 );
 uuid_newtype!(
+    /// Identifies a [`crate::inbound_email::InboundEmail`] (one forwarded email
+    /// received, `docs/AMAZON_EMAIL_INGEST.md`).
+    InboundEmailId
+);
+uuid_newtype!(
     /// Identifies a [`crate::portfolio::Position`].
     PositionId
 );
