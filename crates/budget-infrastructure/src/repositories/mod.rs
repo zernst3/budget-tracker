@@ -20,6 +20,7 @@
 //!
 //! [`SeaOrmUow`]: crate::uow::SeaOrmUow
 
+pub mod account_snapshots;
 pub mod budgets;
 pub mod data_source_modes;
 pub mod dividend_events;
@@ -31,6 +32,7 @@ pub mod login_challenges;
 pub mod months;
 pub mod paycheck_config;
 pub mod plaid_items;
+pub mod retirement;
 pub mod review_runs;
 pub mod transactions;
 pub mod users;
