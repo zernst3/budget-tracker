@@ -74,10 +74,15 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .context("DATABASE_URL must be set (the Neon Postgres connection string)")?;
 
     // A connection string helper that keeps the pool modest for a single-user
-    // scale-to-zero container.
+    // container. The cloud runs one always-on replica against Neon Free, whose
+    // compute sleeps after 5 idle minutes and is suspended for the month once
+    // 100 CU-hours are used: so the pool keeps no connection open while nobody
+    // uses the app (min 0; an idle one closes after 60 s, not sqlx's 10 min).
     let connect = || {
         let mut opts = ConnectOptions::new(database_url.clone());
-        opts.max_connections(5);
+        opts.max_connections(5)
+            .min_connections(0)
+            .idle_timeout(std::time::Duration::from_secs(60));
         Database::connect(opts)
     };
 

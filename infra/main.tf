@@ -124,9 +124,17 @@ resource "azurerm_container_app_environment" "main" {
   }
 }
 
-# ---- Container App (scale-to-zero monolith) ---------------------------------
-# min_replicas = 0 is the scale-to-zero behavior the lazy-init design relies on
-# (SPEC.md §4.6 / BUDGET-IDEMPOTENT-MONTH-INIT-1). The image is pulled from
+# ---- Container App (one always-on replica) -----------------------------------
+# One replica stays up (owner decision 2026-12-10): Mailgun gives a forwarded
+# Amazon email about 10 seconds to be accepted, and a cold start from zero can
+# take longer. Month init is still lazy (SPEC.md §4.6 /
+# BUDGET-IDEMPOTENT-MONTH-INIT-1); it never depended on scaling to zero.
+# The idle replica must not keep Neon awake (Free: compute sleeps after 5
+# idle minutes; 100 CU-hours a month, then suspended until the next month), so
+# nothing touches the database unless a request does: the auto-backup timer is
+# off (BACKUP_INTERVAL_SECS = 0 below; it wrote to the container's own disk,
+# which is wiped on restart) and idle pool connections close after 60 seconds
+# (crates/budget-ui/src/server.rs). The image is pulled from
 # GHCR; the database URL is injected as a Key Vault secret reference, resolved
 # by the managed identity.
 
@@ -196,7 +204,7 @@ resource "azurerm_container_app" "main" {
   }
 
   template {
-    min_replicas = 0 # scale-to-zero (SPEC.md §8)
+    min_replicas = 1 # always on, for Mailgun's ~10 s delivery limit (see above)
     max_replicas = 1 # single-user app
 
     container {
@@ -223,6 +231,15 @@ resource "azurerm_container_app" "main" {
       env {
         name  = "TZ"
         value = "America/New_York" # D2 home TZ for month membership
+      }
+
+      # No auto-backup timer in the cloud: its 5-minute database check would
+      # keep Neon awake around the clock under the always-on replica, and its
+      # dumps landed on the container's ephemeral disk anyway. Back up with
+      # pg_dump (or "Back up now" on /account) instead.
+      env {
+        name  = "BACKUP_INTERVAL_SECS"
+        value = "0"
       }
 
       env {
