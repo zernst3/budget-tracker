@@ -72,6 +72,7 @@ fn ground_truth_snapshot() -> PortfolioSnapshot {
         captured_at: now,
         market_news: Vec::new(),
         goals: None,
+        review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
         news: Vec::new(),
     }
 }

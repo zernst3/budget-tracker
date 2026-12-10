@@ -2175,6 +2175,26 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* A review card's text: paragraphs, bullets and linked citations. */
+.insight-rationale p {
+  margin: 0 0 0.5rem;
+}
+
+.insight-bullets {
+  margin: 0 0 0.5rem;
+  padding-left: 1.2rem;
+}
+
+.insight-bullets li {
+  margin-bottom: 0.3rem;
+}
+
+.review-cite {
+  margin-left: 0.2rem;
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
 .review-news__ticker {
   display: inline-block;
   min-width: 3.5rem;

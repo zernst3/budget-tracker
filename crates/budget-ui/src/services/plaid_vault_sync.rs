@@ -871,11 +871,11 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             }
                         }
 
-                        // Persist Plaid's institution_price for every holding. While
-                        // Plaid mode is on the snapshot shows it as Plaid's dated
-                        // price (`plaid_price_quote`); the SPY benchmark is kept so
-                        // the S&P 500 proxy still works if the account goes back to
-                        // CSV mode.
+                        // Persist Plaid's institution_price for every holding with
+                        // the S&P 500 (`SPY`) price at sync time: a holding the market
+                        // feed cannot price (a 401(k) fund) is then shown as that
+                        // baseline moved with the S&P 500 since the sync, as with a
+                        // CSV upload (owner decision 2026-12-10).
                         if !fallback_unit_prices.is_empty()
                             && let Some(db) = portfolio.settings_db.as_deref()
                         {

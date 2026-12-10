@@ -200,6 +200,7 @@ mod tests {
             captured_at: Utc.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap(),
             market_news: Vec::new(),
             goals: None,
+            review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
             news: Vec::new(),
         }
     }

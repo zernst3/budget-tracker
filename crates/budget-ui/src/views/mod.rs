@@ -25,6 +25,7 @@ mod retirement_accounts;
 mod retirement_goals_card;
 mod retirement_projections;
 mod review_market_news;
+mod review_text;
 mod split_hold;
 mod spreadsheet_backup_card;
 

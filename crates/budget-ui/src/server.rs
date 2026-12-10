@@ -374,17 +374,15 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     .with_accounts(triage_accounts);
 
     // Live Finnhub WebSocket hub (free tier: up to 50 symbols, server-side so
-    // `FINNHUB_API_KEY` never touches the browser). Disabled under `AI_MODE=mock`
-    // or when `FINNHUB_API_KEY` is unset.
-    let live_quotes_hub = match (
-        std::env::var("AI_MODE").ok().as_deref(),
-        std::env::var("FINNHUB_API_KEY").ok(),
-    ) {
-        (Some("mock"), _) => crate::finnhub_ws::FinnhubLiveHub::disabled(),
-        (_, Some(key)) if !key.trim().is_empty() => {
-            crate::finnhub_ws::FinnhubLiveHub::spawn(key.trim().to_owned())
+    // the key never touches the browser). Disabled under `AI_MODE=mock` or when
+    // no key is found (`live_quotes_key`).
+    let live_quotes_hub = if std::env::var("AI_MODE").ok().as_deref() == Some("mock") {
+        crate::finnhub_ws::FinnhubLiveHub::disabled()
+    } else {
+        match live_quotes_key().await {
+            Some(key) => crate::finnhub_ws::FinnhubLiveHub::spawn(key),
+            None => crate::finnhub_ws::FinnhubLiveHub::disabled(),
         }
-        _ => crate::finnhub_ws::FinnhubLiveHub::disabled(),
     };
 
     // AI Portfolio Insights state (positions / cash / review). The advisor /
@@ -670,6 +668,53 @@ async fn revalidate_wasm_assets(
         );
     }
     res
+}
+
+/// The Finnhub key for the live 1-second quote feed: `FINNHUB_API_KEY` when set
+/// (local `.env`), else the same `finnhub-api-key` Key Vault secret the
+/// market-data provider reads (`KEY_VAULT_URL`, the cloud). Before this, the
+/// cloud app had no `FINNHUB_API_KEY`, so the live feed never started there
+/// and the Portfolio page fell back to a once-a-minute refresh.
+///
+/// Never logs the key; a missing key or vault error only disables the feed.
+async fn live_quotes_key() -> Option<String> {
+    use budget_domain::auth::SecretVault;
+
+    if let Some(key) = std::env::var("FINNHUB_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+    {
+        tracing::info!("live quotes: Finnhub key from the environment");
+        return Some(key);
+    }
+    let url = std::env::var("KEY_VAULT_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())?;
+    let vault = match budget_infrastructure::auth::AzureKeyVault::new(&url) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("live quotes off: Key Vault init failed: {e}");
+            return None;
+        }
+    };
+    match vault
+        .get_secret(budget_infrastructure::FINNHUB_API_KEY_SECRET)
+        .await
+    {
+        Ok(key) if !key.trim().is_empty() => {
+            tracing::info!("live quotes: Finnhub key from Key Vault");
+            Some(key.trim().to_owned())
+        }
+        Ok(_) => {
+            tracing::warn!("live quotes off: the Key Vault Finnhub secret is empty");
+            None
+        }
+        Err(e) => {
+            tracing::warn!("live quotes off: could not read the Finnhub key from Key Vault: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

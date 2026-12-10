@@ -22,6 +22,7 @@ pub mod amazon_email;
 pub mod assistant;
 pub mod gemini;
 pub mod goals_prompt;
+pub mod market_summary_prompt;
 pub mod mock;
 pub mod trade_intake;
 pub mod triage;

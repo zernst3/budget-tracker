@@ -170,7 +170,12 @@ impl GeminiAdvisor {
             "You are a portfolio-review assistant. You are given a grounded \
              snapshot of a user's investment portfolio. ",
         );
-        prompt.push_str(if snapshot.goals.is_some() {
+        let market_summary =
+            snapshot.review_kind == budget_domain::portfolio::ReviewKind::MarketSummary;
+        prompt.push_str(if market_summary {
+            "Summarize today's market and the holdings' moves for the owner, \
+             as asked at the end. "
+        } else if snapshot.goals.is_some() {
             "Answer the owner's questions listed at the end, against their \
              goals. "
         } else {
@@ -249,7 +254,9 @@ impl GeminiAdvisor {
 
         // Stage 4: the owner's goals, rounded projection figures (citable only
         // as `[fig:ID]`) and the fixed questions, last so they are read last.
-        if let Some(goals) = &snapshot.goals {
+        if market_summary {
+            super::market_summary_prompt::render_market_summary_request(&mut prompt);
+        } else if let Some(goals) = &snapshot.goals {
             super::goals_prompt::render_goals(&mut prompt, goals);
         }
 
@@ -552,6 +559,7 @@ mod tests {
             captured_at,
             market_news: Vec::new(),
             goals: None,
+            review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
             news: Vec::new(),
         }
     }
@@ -620,6 +628,19 @@ mod tests {
         let questions = p.find("2. \"On track to retire at 55?\"").unwrap();
         assert!(market < goals && goals < questions);
         assert_ne!(sha256_hex(&plain), sha256_hex(&p));
+    }
+
+    #[test]
+    fn a_market_summary_review_asks_only_for_the_summary() {
+        let mut snap = fixed_snapshot();
+        snap.review_kind = budget_domain::portfolio::ReviewKind::MarketSummary;
+        let p = GeminiAdvisor::render_prompt(&snap);
+        assert!(p.contains("Summarize today's market"));
+        assert!(!p.contains("Produce concise, actionable recommendations."));
+        assert!(!p.contains("ANSWER THESE QUESTIONS"));
+        let market = p.find("=== MARKET CONTEXT").unwrap();
+        let ask = p.find("=== WRITE TODAY'S MARKET SUMMARY ===").unwrap();
+        assert!(market < ask);
     }
 
     #[test]
