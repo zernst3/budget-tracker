@@ -1,6 +1,6 @@
 # Amazon Store Card by Email
 
-Status: built 2026-12-09 (branch `feat/amazon-email-ingest`), checked against three real Amazon emails (order, shipment, delivery).
+Status: built 2026-12-09 (branch `feat/amazon-email-ingest`), checked against four real Amazon emails (order, shipment, delivery, refund to the Amazon balance).
 
 ## Why
 
@@ -36,7 +36,8 @@ Amazon emails the owner for every order and shipment. The owner moves the Amazon
    | Order confirmation | new **Settled** row, −Grand Total, "Amazon order N" (Committed and Actual) | `amazon:N` |
    | Shipped / out for delivery / delivered | nothing (recorded as ignored) | none |
    | Cancellation with an amount | new **Settled** inflow (+amount) | `amazon:inflow:<Message-Id>` |
-   | Refund with an amount | new **Settled** inflow (+amount) | `amazon:inflow:<Message-Id>` |
+   | Refund to the card, with an amount | new **Settled** inflow (+Total refund) | `amazon:inflow:<Message-Id>` |
+   | Refund to the Amazon account balance | nothing (recorded as ignored): the balance works like a gift card, and balance spent later is not in a Grand Total | none |
 
    Everything else becomes a **review item**: an order with no readable total, a cancellation or refund with no amount, an email for a closed or future month, or any email the AI could not read after about 6 hours of Mailgun retries. Each says why, on `/pending`, until dismissed.
 
@@ -54,8 +55,8 @@ Email rows (`amazon:` keys) are never taken over by a Plaid transaction: `is_pre
 
 ## Open
 
-- **No refund or cancellation sample yet.** The first one should be checked on `/pending`: a review item there means a layout the reader missed.
-- **Rewards points.** The Grand Total includes any part paid with points, so such an order is booked in full; adjust it at triage.
+- **No cancellation or card-refund sample yet.** The first one should be checked on `/pending`: a review item there means a layout the reader missed.
+- **Rewards points and Amazon balance** are subtracted before the Grand Total (the owner confirmed this on a real order), so the row is only what the card pays.
 - **A cancellation and a refund for the same money** arrive as two emails and become two inflows. Delete one at triage.
 - When Synchrony works on Plaid again, link it (`./scripts/plaid-link.sh synchrony transactions`) and retire the Gmail filter.
 - The Guitar Center card (same Synchrony login) is not covered. It is rarely used.

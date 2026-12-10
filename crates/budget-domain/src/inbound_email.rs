@@ -146,7 +146,7 @@ pub enum AmazonEmail {
         /// The cancelled amount, when the email shows it.
         amount: Option<Money>,
     },
-    /// Money was refunded to the card.
+    /// Money was refunded.
     Refund {
         /// The order, when the email shows it.
         order_number: Option<String>,
@@ -154,6 +154,9 @@ pub enum AmazonEmail {
         date: NaiveDate,
         /// The refunded amount, when the email shows it.
         amount: Option<Money>,
+        /// The email says the refund went to the Amazon account (gift card)
+        /// balance instead of the card.
+        to_amazon_balance: bool,
     },
     /// Gmail asks to confirm the forwarding address.
     ForwardingConfirmation {

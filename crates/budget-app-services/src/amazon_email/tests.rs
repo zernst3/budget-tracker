@@ -116,6 +116,7 @@ fn refunds_and_cancellations_add_a_settled_inflow() {
                 order_number: Some("112-1".into()),
                 date: day(12),
                 amount: Some(Money::from_minor(1_999)),
+                to_amazon_balance: false,
             },
             TransactionStatus::Settled,
         ),
@@ -142,11 +143,26 @@ fn refunds_and_cancellations_add_a_settled_inflow() {
 }
 
 #[test]
+fn a_refund_to_the_amazon_balance_adds_nothing_and_needs_no_review() {
+    let email = AmazonEmail::Refund {
+        order_number: Some("112-6923629-8424244".into()),
+        date: day(12),
+        amount: Some(Money::from_minor(14_542)),
+        to_amazon_balance: true,
+    };
+    assert_eq!(lookup_for(&email, "<m>"), None);
+    let plan = plan(&email, &input(None, Ok(MonthId::generate())));
+    assert_eq!(plan.change, LedgerChange::None);
+    assert_eq!(plan.outcome, InboundEmailOutcome::Ignored);
+}
+
+#[test]
 fn an_inflow_without_an_amount_waits_for_review() {
     let email = AmazonEmail::Refund {
         order_number: Some("112-1".into()),
         date: day(12),
         amount: None,
+        to_amazon_balance: false,
     };
     assert_eq!(lookup_for(&email, "<m>"), None);
     let plan = plan(&email, &input(None, Ok(MonthId::generate())));
@@ -175,6 +191,7 @@ fn lookups_key_orders_by_number_and_inflows_by_message() {
             order_number: None,
             date: day(9),
             amount: Some(Money::from_minor(5)),
+            to_amazon_balance: false,
         },
         "<m>",
     )

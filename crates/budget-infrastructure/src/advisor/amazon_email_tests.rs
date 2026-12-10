@@ -135,6 +135,7 @@ fn refunds_and_cancellations_keep_an_optional_amount() {
             order_number: Some("112-1234567-7654321".into()),
             date: day(),
             amount: Some(Money::from_minor(1_999)),
+            to_amazon_balance: false,
         }
     );
     assert_eq!(
@@ -254,4 +255,48 @@ fn real_shipment_and_delivery_emails_are_shipments() {
             "{subject}: {read:?}"
         );
     }
+}
+
+// A real refund email (May 2026), trimmed, with the name and links removed.
+// The refund went to the Amazon account balance, and "subtotal" comes before
+// the real "Total refund".
+const REAL_REFUND: &str = "Hello,\nYour refund was issued.\nYour refund is on the way.\n\
+$145.42 will be credited to your Amazon account balance by May 5.\nView refund summary\n\
+Return summary\nRefund subtotal\t$152.41\nReturn shipping\t-$6.99\nTotal refund\t$145.42\n\
+Refund method\n$145.42 to your Amazon account balance\nItem(s) in your return request\n\
+Commercial Salad Spinner\nQuantity: 1\nOrder # 112-6923629-8424244";
+
+#[test]
+fn a_real_refund_reads_as_its_total_refund_to_the_amazon_balance() {
+    let e = email("Your refund was issued", REAL_REFUND);
+    let expected = AmazonEmail::Refund {
+        order_number: Some("112-6923629-8424244".into()),
+        date: day(),
+        amount: Some(Money::from_minor(14_542)),
+        to_amazon_balance: true,
+    };
+    assert_eq!(read_offline(&e), expected);
+    assert_eq!(
+        verify(
+            &wire("refund", Some("112-6923629-8424244"), Some("145.42")),
+            &e
+        ),
+        expected
+    );
+}
+
+#[test]
+fn a_refund_to_the_card_is_not_marked_as_balance() {
+    let e = email(
+        "Your refund was issued",
+        "Total refund $19.99\nRefund method: Prime Store Card ending in 0000",
+    );
+    assert!(matches!(
+        read_offline(&e),
+        AmazonEmail::Refund {
+            to_amazon_balance: false,
+            amount: Some(_),
+            ..
+        }
+    ));
 }

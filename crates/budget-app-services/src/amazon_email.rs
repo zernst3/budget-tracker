@@ -11,8 +11,10 @@
 //! - **Shipment / delivery** → recorded, no change. Amazon's shipment emails
 //!   mix items and order numbers across orders, so they cannot say what was
 //!   charged.
-//! - **Cancellation / refund** with an amount → a settled inflow on its own
-//!   row, waiting in triage.
+//! - **Cancellation / refund to the card** with an amount → a settled inflow
+//!   on its own row, waiting in triage.
+//! - **Refund to the Amazon account balance** → recorded, no change: the
+//!   balance works like a gift card and never reaches the card.
 //! - Anything the app cannot act on safely → no change, and a review item.
 //!
 //! Cancellations and refunds are not matched to their order (the emails do not
@@ -58,6 +60,7 @@ pub fn lookup_for(email: &AmazonEmail, message_id: &str) -> Option<Lookup> {
         | AmazonEmail::Refund {
             date,
             amount: Some(_),
+            to_amazon_balance: false,
             ..
         } => Some(Lookup {
             key: amazon_inflow_key(message_id),
@@ -66,6 +69,10 @@ pub fn lookup_for(email: &AmazonEmail, message_id: &str) -> Option<Lookup> {
         AmazonEmail::Shipment { .. }
         | AmazonEmail::Cancellation { amount: None, .. }
         | AmazonEmail::Refund { amount: None, .. }
+        | AmazonEmail::Refund {
+            to_amazon_balance: true,
+            ..
+        }
         | AmazonEmail::ForwardingConfirmation { .. }
         | AmazonEmail::Unreadable { .. } => None,
     }
@@ -156,10 +163,26 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             *amount,
             input,
         ),
+        // Owner's rule (2026-12-09): a refund to the Amazon account balance
+        // is like a gift card. It never reaches the card, and balance spent
+        // later is not in an order's Grand Total, so it adds nothing.
+        AmazonEmail::Refund {
+            order_number,
+            to_amazon_balance: true,
+            ..
+        } => Plan {
+            change: LedgerChange::None,
+            kind: InboundEmailKind::Refund,
+            outcome: InboundEmailOutcome::Ignored,
+            order_number: order_number.clone(),
+            transaction_id: None,
+            detail: Some("Refunded to the Amazon account balance, not the card.".to_owned()),
+        },
         AmazonEmail::Refund {
             order_number,
             date,
             amount,
+            ..
         } => plan_inflow(
             InboundEmailKind::Refund,
             order_number.as_deref(),

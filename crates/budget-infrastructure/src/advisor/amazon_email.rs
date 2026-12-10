@@ -85,8 +85,9 @@ delivered, \"cancellation\" when an order or item was cancelled, \"refund\" when
 was refunded, otherwise \"other\".\n\
 - order_number: the Amazon order number exactly as written in the email (for example \
 112-1234567-1234567), or null if the email does not show one.\n\
-- amount: for an order, the order total (Order Total / Grand Total, after tax); for a \
-cancellation or refund, the amount cancelled or refunded. Copy the digits exactly as \
+- amount: for an order, the Grand Total (Order Total); for a cancellation, the amount \
+cancelled; for a refund, the total refunded (Total refund, after any return shipping \
+fee), not the refund subtotal. Copy the digits exactly as \
 written, without the $ sign (for example \"48.20\"). Null if the email does not show it. \
 For a shipment, null.\n\
 - note: one short sentence saying what is missing or unclear, or null.\n\
@@ -161,9 +162,15 @@ pub fn read_offline(email: &EmailToRead<'_>) -> AmazonEmail {
     let wire = WireAmazonEmail {
         kind: kind.to_owned(),
         order_number: find_order_number(&all),
-        amount: ["order total", "grand total", "refund total", "total"]
-            .iter()
-            .find_map(|label| amount_after(&all, label)),
+        amount: [
+            "grand total",
+            "order total",
+            "total refund",
+            "refund total",
+            "total",
+        ]
+        .iter()
+        .find_map(|label| amount_after(&all, label)),
         note: None,
     };
     verify(&wire, email)
@@ -256,12 +263,22 @@ pub fn verify(wire: &WireAmazonEmail, email: &EmailToRead<'_>) -> AmazonEmail {
             order_number,
             date: email.date,
             amount,
+            to_amazon_balance: refunded_to_amazon_balance(&all),
         },
         _ => unreadable(&format!(
             "\"{}\" is not an order, shipment, cancellation or refund email.",
             email.subject
         )),
     }
+}
+
+/// Whether the email says the refund went to the Amazon account (gift card)
+/// balance. Read from the email's own words, never from the AI.
+fn refunded_to_amazon_balance(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["amazon account balance", "gift card balance"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
 }
 
 /// Amazon's order-number shape: three letters or digits, then 7 and 7 digits
@@ -284,10 +301,16 @@ fn find_order_number(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The first `$` figure after `label` (case-insensitive), digits only.
+/// The first `$` figure after `label` (case-insensitive, at the start of a
+/// word, so "total" never matches inside "subtotal"), digits only.
 fn amount_after(text: &str, label: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    let at = lower.find(label)? + label.len();
+    let at = lower.match_indices(label).map(|(i, _)| i).find(|&i| {
+        lower[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric())
+    })? + label.len();
     let rest = &text[at..];
     let dollar = rest.find('$')?;
     if dollar > 40 {
