@@ -45,6 +45,9 @@ pub mod triage;
 // `#[server]` bodies, which the macro strips on the wasm client target.
 #[cfg(feature = "server")]
 pub mod gate;
+// The pre-sync Plaid refresh (server-only, used by `sync_plaid_vault_accounts`).
+#[cfg(feature = "server")]
+pub mod plaid_freshness;
 
 pub use assistant::{
     AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,

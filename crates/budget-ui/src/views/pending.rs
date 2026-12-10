@@ -259,7 +259,10 @@ pub fn PendingView() -> Element {
     let mut pull_status_w = pull_status;
     let on_pull = move |_| {
         spawn(async move {
-            pull_status_w.set(Some(Ok("Syncing Plaid (read-only vault)…".to_owned())));
+            pull_status_w.set(Some(Ok(
+                "Asking your banks for their latest data, then syncing (up to 30 seconds)…"
+                    .to_owned(),
+            )));
             match sync_plaid_vault_accounts().await {
                 Ok(r) => {
                     let mut summary = format!(
@@ -285,6 +288,9 @@ pub fn PendingView() -> Element {
                             " Re-auth needed (Update Mode, 0 extra Items): {}.",
                             r.login_required_institutions.join(", ")
                         );
+                    }
+                    if !r.freshness.is_empty() {
+                        let _ = write!(summary, " {}.", r.freshness.join(". "));
                     }
                     if !r.warnings.is_empty() {
                         let _ = write!(summary, " Notes: {}", r.warnings.join("; "));
