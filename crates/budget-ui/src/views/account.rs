@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::components::{NavBar, WindowControls};
 use crate::services::logout;
-use crate::views::{BackupCard, BudgetSettingsPanel, PasskeyCard};
+use crate::views::{BackupCard, BudgetSettingsPanel, PasskeyCard, SpreadsheetBackupCard};
 
 /// Budget settings page (`/account`): configure expected monthly income,
 /// per-category budgets & assumed-expense flags, and backups.
@@ -33,6 +33,8 @@ pub fn AccountView() -> Element {
                 BudgetSettingsPanel {}
 
                 PasskeyCard {}
+
+                SpreadsheetBackupCard {}
 
                 BackupCard {}
             }
