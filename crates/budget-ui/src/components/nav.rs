@@ -48,13 +48,19 @@ struct NavItem {
 }
 
 /// Every authenticated route, in menu order.
-fn nav_items() -> [NavItem; 4] {
+fn nav_items() -> [NavItem; 5] {
     [
         NavItem {
             to: Route::LedgerView {},
             label: "Ledger",
             hint: "This month's budget and transactions",
             glyph: "📒",
+        },
+        NavItem {
+            to: Route::CashFlowView {},
+            label: "Cash flow",
+            hint: "Bank balances, money in and out, after pending",
+            glyph: "💵",
         },
         NavItem {
             to: Route::PendingView {},

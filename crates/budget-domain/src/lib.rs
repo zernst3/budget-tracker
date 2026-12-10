@@ -23,6 +23,7 @@ pub mod account;
 pub mod auth;
 pub mod budget;
 pub mod carryover;
+pub mod cash_flow;
 pub mod category;
 pub mod data_source;
 pub mod enums;

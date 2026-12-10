@@ -747,6 +747,51 @@ pub trait CashBalanceRepository: CashBalanceSource {
         user_id: UserId,
         balance: &crate::portfolio::CashBalance,
     ) -> Result<(), RepositoryError>;
+
+    /// [`Self::upsert`] for a balance read straight from the bank, together
+    /// with the bank's own "available" figure from the same fetch (Plaid
+    /// `balances.available`, m0025). Plain [`Self::upsert`] stores no
+    /// "available": a figure from an earlier fetch would not belong to a
+    /// balance written some other way.
+    ///
+    /// The default implementation fails loudly, like
+    /// [`TransactionRepository::list_open_pending_charges`], so a fake that has
+    /// not opted in never silently drops the figure.
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure (or, for the default
+    /// implementation, always).
+    async fn upsert_with_available(
+        &self,
+        user_id: UserId,
+        balance: &crate::portfolio::CashBalance,
+        available: Option<crate::money::Money>,
+    ) -> Result<(), RepositoryError> {
+        let _ = (user_id, balance, available);
+        Err(RepositoryError::Database(
+            "upsert_with_available is not supported by this repository".to_owned(),
+        ))
+    }
+
+    /// Every cash balance for `user_id` with its bank "available" figure and
+    /// last-write time: the Cash flow page's read
+    /// (`RUST-SEAORM-PROJECTION-TYPES-1`), one query.
+    ///
+    /// The default implementation fails loudly, like
+    /// [`Self::upsert_with_available`].
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure (or, for the default
+    /// implementation, always).
+    async fn list_account_balances(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<crate::cash_flow::CashAccountBalance>, RepositoryError> {
+        let _ = user_id;
+        Err(RepositoryError::Database(
+            "list_account_balances is not supported by this repository".to_owned(),
+        ))
+    }
 }
 
 /// The `dividend_events` ticker-keyed cache (`REPO-1`, Phase 7 `m0008`).

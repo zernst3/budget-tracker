@@ -607,9 +607,16 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                                     balance: Money::from_decimal(curr).round_to_cents(),
                                     reserved,
                                 };
+                                // Keep the bank's own "available" figure from
+                                // the same fetch (m0025, `/cash-flow`); `None`
+                                // when Plaid did not report one.
+                                let available = acct
+                                    .balances
+                                    .available
+                                    .map(|a| Money::from_decimal(a).round_to_cents());
                                 if portfolio
                                     .balance_source
-                                    .upsert(user.id(), &cb)
+                                    .upsert_with_available(user.id(), &cb, available)
                                     .await
                                     .is_ok()
                                 {

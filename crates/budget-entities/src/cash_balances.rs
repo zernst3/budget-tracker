@@ -1,7 +1,8 @@
 //! `SeaORM` entity for `cash_balances` (AI Portfolio Insights, migration `m0007`).
 //!
 //! Schema source: `docs/AI_FEATURE_DESIGN.md §1.E/§1.F` — the authoritative
-//! definition for the portfolio-insights feature.
+//! definition for the portfolio-insights feature; `available` added by
+//! `crates/budget-migration/src/m0025_cash_balance_available.rs`.
 //!
 //! Pattern: per ENTITIES-1..6 in `agora-rs/docs/CONVENTIONS.md`.
 //!
@@ -33,6 +34,10 @@ pub struct Model {
     pub balance: Decimal,
     /// `true` => a buffer / non-investable reserve (sums into `buffer_total`).
     pub reserved: bool,
+    /// The bank's own "available" figure (Plaid `balances.available`, m0025).
+    /// NULL when the bank did not report one, and for CSV or hand-entered
+    /// balances. A stock, never a flow (`BUDGET-CASH-1`); NUMERIC money.
+    pub available: Option<Decimal>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

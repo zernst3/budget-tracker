@@ -35,6 +35,9 @@
 //! 7. **Fake Accounts** — `"BoA Checking"` and `"BoA Credit Card"`, each carrying
 //!    the mock Plaid account id the fixture pages reference
 //!    (`mock-account-checking` / `mock-account-credit`).
+//! 8. **Cash flow demo** (`seed_local_demo/cash_flow_demo.rs`) — a reserved
+//!    savings account, two cash balances, and posted + pending rows that
+//!    exercise every section of `/cash-flow`.
 //!
 //! ## Idempotent / re-runnable
 //!
@@ -64,6 +67,9 @@
 // Binary edge: anyhow is permitted here (RUST-DOMAIN-4 reserves it for app
 // edges). The library code this calls returns typed errors.
 #![allow(clippy::expect_used)]
+
+#[path = "seed_local_demo/cash_flow_demo.rs"]
+mod cash_flow_demo;
 
 use std::env;
 use std::sync::Arc;
@@ -578,6 +584,19 @@ async fn main() -> Result<()> {
         transactions: transactions.to_vec(),
     };
     persist_all(&database_url, &data).await?;
+    let demo_id_for = |label: &str| demo_id(uid, label);
+    cash_flow_demo::persist(
+        &database_url,
+        &cash_flow_demo::Ctx {
+            user_id,
+            month_id,
+            plaid_item_id,
+            checking: &data.accounts[0],
+            date: content_date,
+            id: &demo_id_for,
+        },
+    )
+    .await?;
 
     // --- Summary. ------------------------------------------------------------
     println!("seed-local-demo applied (idempotent / re-runnable):");
@@ -598,6 +617,10 @@ async fn main() -> Result<()> {
         "  accounts:             BoA Checking (mock-account-checking) + BoA Credit Card (mock-account-credit)"
     );
     println!("  pre-seeded txns:      Rent $-2500 (Rent) + Whole Foods $-84.30 (Groceries)");
+    println!(
+        "  cash flow (/cash-flow): savings (reserved), balances, paycheck, refund, card payment, \
+         transfer, 1 untriaged, 1 pending charge, 1 pending deposit"
+    );
     println!();
     println!("Run the server with PLAID_MODE=mock to use the mock Plaid integration.");
     println!("Pull 1 → 4 transactions (1 pending grocery/gas/refund/restaurant).");

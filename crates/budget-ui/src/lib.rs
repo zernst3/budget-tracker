@@ -68,7 +68,7 @@ pub mod server;
 
 use dioxus::prelude::*;
 
-use views::{AccountView, LedgerView, Login, PendingView, PortfolioReviewView};
+use views::{AccountView, CashFlowView, LedgerView, Login, PendingView, PortfolioReviewView};
 
 /// The application route table.
 ///
@@ -84,6 +84,10 @@ pub enum Route {
     /// The authenticated month-ledger view (`SPEC §7`).
     #[route("/budget")]
     LedgerView {},
+    /// The authenticated Cash flow page: bank balances, this month's cash
+    /// movement, and expected cash once pending charges clear (read-only).
+    #[route("/cash-flow")]
+    CashFlowView {},
     /// The authenticated Pending triage inbox + Pull (`SPEC §7`): the transaction
     /// intake screen where newly-pulled settled transactions get category +
     /// comment + one of the three `SPEC §4.9` treatments.

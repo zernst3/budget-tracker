@@ -187,12 +187,12 @@ pub fn counts_in_month_expense_remaining(
 /// domain fact, unit-tested below.
 #[must_use]
 pub fn plaid_category_suggests_transfer(detailed: &str) -> bool {
-    let d = detailed.trim().to_ascii_uppercase();
     // Credit-card payment (the §4.11 double-count case) under any LOAN_PAYMENTS
     // detailed leaf that names a card payment.
-    if d == "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT" || d.ends_with("_CREDIT_CARD_PAYMENT") {
+    if plaid_category_is_card_payment(detailed) {
         return true;
     }
+    let d = detailed.trim().to_ascii_uppercase();
     // Account-to-account transfers: both legs (OUT = funding, IN = destination),
     // including Plaid's more specific detailed leaves (TRANSFER_OUT_ACCOUNT_TRANSFER,
     // TRANSFER_IN_ACCOUNT_TRANSFER, etc.).
@@ -200,6 +200,20 @@ pub fn plaid_category_suggests_transfer(detailed: &str) -> bool {
         || d == "TRANSFER_IN"
         || d.starts_with("TRANSFER_OUT_")
         || d.starts_with("TRANSFER_IN_")
+}
+
+/// `BUDGET-TRANSFER-EXCLUDE-1` / `SPEC §4.11` — the credit-card-payment half of
+/// [`plaid_category_suggests_transfer`], split out so the Cash flow page can
+/// tell a card payment from other transfers without a second rule: Plaid's
+/// `LOAN_PAYMENTS_CREDIT_CARD_PAYMENT` or any `*_CREDIT_CARD_PAYMENT` leaf
+/// (case-insensitive).
+///
+/// Like its parent it is a label, not a budget switch: whether a row is
+/// excluded from budget math is still decided by `is_transfer` alone.
+#[must_use]
+pub fn plaid_category_is_card_payment(detailed: &str) -> bool {
+    let d = detailed.trim().to_ascii_uppercase();
+    d == "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT" || d.ends_with("_CREDIT_CARD_PAYMENT")
 }
 
 /// `BUDGET-POINTS-INCOME-1` / `SPEC §4.12` — pure suggestion predicate: does
@@ -658,6 +672,23 @@ mod tests {
         // Empty / junk.
         assert!(!plaid_category_suggests_transfer(""));
         assert!(!plaid_category_suggests_transfer("TRANSFERABLE"));
+    }
+
+    #[test]
+    fn plaid_category_is_card_payment_matches_only_card_payments() {
+        assert!(plaid_category_is_card_payment(
+            "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"
+        ));
+        assert!(plaid_category_is_card_payment(
+            " loan_payments_credit_card_payment "
+        ));
+        assert!(!plaid_category_is_card_payment("TRANSFER_OUT"));
+        assert!(!plaid_category_is_card_payment("TRANSFER_OUT_SAVINGS"));
+        assert!(!plaid_category_is_card_payment("LOAN_PAYMENTS_CAR_PAYMENT"));
+        // Every card payment is still a transfer suggestion (one rule, split).
+        assert!(plaid_category_suggests_transfer(
+            "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"
+        ));
     }
 
     #[test]
