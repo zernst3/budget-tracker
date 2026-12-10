@@ -65,13 +65,8 @@ pub trait NewsSource: Send + Sync {
 pub fn pick_headlines(mut items: Vec<NewsItem>, ticker: &Ticker, max: usize) -> Vec<NewsItem> {
     let symbol = ticker.as_str();
     let relevance = |item: &NewsItem| {
-        if mentions(&item.headline, symbol) {
-            2
-        } else if mentions(&item.summary, symbol) {
-            1
-        } else {
-            0
-        }
+        // Headline mention outranks a summary mention, which outranks none.
+        u8::from(mentions(&item.headline, symbol)) * 2 + u8::from(mentions(&item.summary, symbol))
     };
     items.sort_by(|a, b| {
         relevance(b)
