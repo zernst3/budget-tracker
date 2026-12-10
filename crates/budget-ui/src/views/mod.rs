@@ -19,6 +19,8 @@ mod pending;
 mod portfolio_intake_panel;
 mod portfolio_review;
 mod pre_plaid_pending;
+mod retirement_accounts;
+mod retirement_goals_card;
 mod review_market_news;
 mod split_hold;
 
@@ -37,3 +39,4 @@ pub use paste_pending_dialog::PastePendingDialog;
 pub use pending::PendingView;
 pub use portfolio_intake_panel::PortfolioIntakePanel;
 pub use portfolio_review::PortfolioReviewView;
+pub use retirement_goals_card::RetirementGoalsCard;

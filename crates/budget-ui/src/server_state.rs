@@ -27,6 +27,7 @@
 //! function reaches for the state directly. The state is cheaply cloneable
 //! (`Arc` handles), as Axum's `Extension` requires.
 
+pub mod retirement;
 pub mod signin;
 
 use std::sync::Arc;
