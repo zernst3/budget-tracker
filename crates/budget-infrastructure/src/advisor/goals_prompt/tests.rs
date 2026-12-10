@@ -68,6 +68,7 @@ fn the_questions_name_the_ages_computed() {
     assert_eq!(
         question_titles(&goals()),
         vec![
+            "Today's market and your goals",
             "On track to retire at 50?",
             "On track to retire at 55?",
             "Biggest risk",
@@ -77,8 +78,8 @@ fn the_questions_name_the_ages_computed() {
     );
     let mut none = goals();
     none.retirement_ages.clear();
-    assert_eq!(question_titles(&none)[0], "On track to retire?");
-    assert_eq!(question_titles(&none).len(), 4);
+    assert_eq!(question_titles(&none)[1], "On track to retire?");
+    assert_eq!(question_titles(&none).len(), 5);
 }
 
 #[test]
@@ -123,13 +124,24 @@ fn the_questions_come_last_and_in_order() {
     let p = rendered(&goals());
     let q = p.find("=== ANSWER THESE QUESTIONS ===").unwrap();
     assert!(q > p.find("-- figures").unwrap());
-    let a50 = p.find("1. \"On track to retire at 50?\"").unwrap();
-    let a55 = p.find("2. \"On track to retire at 55?\"").unwrap();
-    let last = p.find("5. \"Missing or estimated data\"").unwrap();
-    assert!(q < a50 && a50 < a55 && a55 < last);
+    let summary = p.find("1. \"Today's market and your goals\"").unwrap();
+    let a50 = p.find("2. \"On track to retire at 50?\"").unwrap();
+    let a55 = p.find("3. \"On track to retire at 55?\"").unwrap();
+    let last = p.find("6. \"Missing or estimated data\"").unwrap();
+    assert!(q < summary && summary < a50 && a50 < a55 && a55 < last);
 }
 
 #[test]
 fn the_same_goals_render_the_same_text() {
     assert_eq!(rendered(&goals()), rendered(&goals()));
+}
+
+#[test]
+fn the_review_opens_with_a_summary_grounded_in_cited_news() {
+    let p = rendered(&goals());
+    let summary = p.find("1. \"Today's market and your goals\"").unwrap();
+    assert!(summary < p.find("2. \"On track to retire at 50?\"").unwrap());
+    assert!(p.contains("ONLY from the news items"));
+    assert!(p.contains("no news was found"));
+    assert!(p.contains("[fig:ID]"));
 }

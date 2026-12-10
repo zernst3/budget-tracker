@@ -22,13 +22,11 @@ use budget_domain::review_goals::ReviewGoals;
 /// ages computed; with none computed they ask generally.
 #[must_use]
 pub fn question_titles(goals: &ReviewGoals) -> Vec<String> {
-    let mut titles: Vec<String> = match goals.retirement_ages.as_slice() {
-        [] => vec!["On track to retire?".to_owned()],
-        ages => ages
-            .iter()
-            .map(|a| format!("On track to retire at {a}?"))
-            .collect(),
-    };
+    let mut titles = vec![SUMMARY_TITLE.to_owned()];
+    match goals.retirement_ages.as_slice() {
+        [] => titles.push("On track to retire?".to_owned()),
+        ages => titles.extend(ages.iter().map(|a| format!("On track to retire at {a}?"))),
+    }
     titles.extend(
         ["Biggest risk", "Top 3 levers", "Missing or estimated data"]
             .into_iter()
@@ -36,6 +34,10 @@ pub fn question_titles(goals: &ReviewGoals) -> Vec<String> {
     );
     titles
 }
+
+/// The first fixed question: one paragraph tying today's market and news to
+/// the goals, so the review opens with a summary instead of a list of headlines.
+pub const SUMMARY_TITLE: &str = "Today's market and your goals";
 
 /// Append the goals block and the fixed questions to `prompt`.
 pub fn render_goals(prompt: &mut String, goals: &ReviewGoals) {
@@ -177,6 +179,17 @@ fn render_questions(prompt: &mut String, goals: &ReviewGoals) {
     );
     for (i, title) in question_titles(goals).iter().enumerate() {
         let what = match title.as_str() {
+            SUMMARY_TITLE => {
+                "one paragraph that sums up the review. Say whether the holdings \
+                 moved up or down today, from the moves listed under MARKET \
+                 CONTEXT (broad index funds among them show the market as a \
+                 whole). Give the likely reasons ONLY from the news items, cited \
+                 as [news:ID] or [market:ID] and worded as possible causes; when \
+                 no item explains a move, say no news was found for it. Then say \
+                 what it means for the retirement goals, citing [fig:ID]: one \
+                 day or week of moves rarely changes the overall picture, so say \
+                 so when that is the case"
+            }
             "Biggest risk" => {
                 "the single largest risk to the plan. Market news may be offered \
                  only as a possible cause"

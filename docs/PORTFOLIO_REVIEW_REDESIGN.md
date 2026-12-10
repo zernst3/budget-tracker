@@ -132,6 +132,7 @@ Approved 2026-12-10. All four stages are built.
   - the buckets: the reserved buffer is the emergency fund with no owner-set target, so the review must not call it too small or recommend adding to it; the cash-savings line is a sinking fund, never grown as a safety measure; income counts once posted;
   - the figures, what was not computed, each account's access by age, other income, and estimated or left-out accounts.
 - **Fixed questions.** "Produce recommendations" is replaced by a fixed set of answers in the existing recommendation shape, so stored runs and the UI are unchanged:
+  - "Today's market and your goals" first (owner request, 2026-12-10): one summary paragraph on whether the holdings and the market moved, the likely reasons taken only from cited `[news:ID]`/`[market:ID]` items, and what it means for the goals (`[fig:ID]`); one day's move rarely changes the overall picture;
   - "On track to retire at {age}?", once for each age computed (or "On track to retire?" when none was);
   - "Biggest risk";
   - "Top 3 levers";

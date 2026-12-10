@@ -617,7 +617,7 @@ mod tests {
         assert!(p.contains("Answer the owner's questions listed at the end"));
         let market = p.find("=== MARKET CONTEXT").unwrap();
         let goals = p.find("=== OWNER'S GOALS AND PROJECTIONS ===").unwrap();
-        let questions = p.find("1. \"On track to retire at 55?\"").unwrap();
+        let questions = p.find("2. \"On track to retire at 55?\"").unwrap();
         assert!(market < goals && goals < questions);
         assert_ne!(sha256_hex(&plain), sha256_hex(&p));
     }
