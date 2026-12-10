@@ -119,7 +119,8 @@ impl InboundEmail {
 /// and was checked to appear in the email ([`amount_appears_in`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AmazonEmail {
-    /// An order was placed: its total is now committed.
+    /// An order was placed: its total is spent (committed and charged at once,
+    /// owner's decision 2026-12-09).
     Order {
         /// Amazon's order number, e.g. `112-1234567-1234567`.
         order_number: String,
@@ -128,11 +129,12 @@ pub enum AmazonEmail {
         /// The order total, positive.
         total: Money,
     },
-    /// (Part of) an order shipped: Amazon charges the card now.
+    /// Shipped, out for delivery or delivered. Recorded only: these emails mix
+    /// items and order numbers across orders, so they never change the ledger.
     Shipment {
-        /// The order that shipped.
-        order_number: String,
-        /// The shipment date.
+        /// The order number the email shows, if any (not reliable).
+        order_number: Option<String>,
+        /// The email's date.
         date: NaiveDate,
     },
     /// An order (or part of one) was cancelled.
@@ -193,7 +195,7 @@ pub fn amount_appears_in(amount: Money, text: &str) -> bool {
 fn group_thousands(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

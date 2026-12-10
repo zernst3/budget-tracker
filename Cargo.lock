@@ -578,6 +578,7 @@ dependencies = [
  "budget-migration",
  "chrono",
  "hex",
+ "hmac",
  "http",
  "reqwest 0.13.4",
  "rust_decimal",

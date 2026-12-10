@@ -1,39 +1,61 @@
-# Amazon Store Card by Email (proposal, not built)
+# Amazon Store Card by Email
 
-Status: proposed 2026-12-09, to be built as its own feature.
+Status: built 2026-12-09 (branch `feat/amazon-email-ingest`), checked against three real Amazon emails (order, shipment, delivery).
 
 ## Why
 
-The Amazon Store Card (Synchrony) cannot be linked through Plaid. Plaid's status for both "Amazon.com Store Card" (`ins_110743`) and "Synchrony Bank" (`ins_116589`) showed logins **DOWN at 0% success**: since 2026-09-15 and 2026-11-13 respectively. In Ledger Plaid mode, CSV import and Paste Pending are blocked for the whole Ledger (`require_ledger_csv_mode`, `services/data_source.rs`), so this card would otherwise have no source of transactions after the switch.
+The Amazon Store Card (Synchrony) cannot be linked through Plaid. Plaid's status for both "Amazon.com Store Card" (`ins_110743`) and "Synchrony Bank" (`ins_116589`) showed logins **DOWN at 0% success**: since 2026-09-15 and 2026-11-13 respectively. In Ledger Plaid mode, CSV import and Paste Pending are blocked for the whole Ledger, so this card would otherwise have no source of transactions after the switch.
 
-Amazon emails the owner for every order and shipment. The owner is moving the Amazon account's email from live.com to Gmail. A Gmail filter forwards those emails to a budget address, and the app turns them into ledger rows waiting in triage.
+Amazon emails the owner for every order and shipment. The owner moves the Amazon account's email to Gmail; a Gmail filter forwards those emails to a Mailgun address; the app turns each one into a ledger row waiting in triage. Apart from triage, the owner does nothing.
+
+## Decisions (owner, 2026-12-09)
+
+- **Every order is on the store card.** Payment method is not read.
+- **Nothing is categorized automatically.** New rows have no category and wait in the `/pending` triage inbox like every Plaid row. The inbox already lists Pending and Settled rows with no category, transfer or income kind, so no new "triaged" flag is needed.
+- **One order is one row.** Amazon's emails show the order total, not item prices; the total is the row.
+- **An order is spent when it is placed** (counted in Committed and Actual at once), as the owner already budgets it. Shipment and delivery emails cannot be used: in real samples, one shipment email showed one order number, linked its tracking to a second order, and showed a total matching neither; the delivery email linked to a third.
+- **Cancellations and refunds are separate inflows**, never matched back to an order. Ingest never marks one income; the owner decides at triage how each counts.
 
 ## Flow
 
-1. **Gmail filter**, after the Amazon account's email has moved to Gmail: from Amazon, with subject matching order, shipment, cancellation or refund emails, forward to the budget address.
-   - **One-time setup only.** Gmail sends a single confirmation email with a code to a new forwarding address before it forwards anything. The owner types that code into Gmail's settings once, and forwarding is automatic from then on.
-   - The endpoint recognises that one message (from Gmail's forwarding-noreply sender) and shows the code on `/pending`, because nobody reads the budget address's inbox. It is never parsed as an order.
-   - After setup, ingest needs no action from the owner apart from triage.
-2. **Mailgun inbound route** on `mg.zachary-ernst.dev`, using a hard-to-guess local part (e.g. `amazon-<random>@mg.zachary-ernst.dev`). It POSTs to `https://budget.zachary-ernst.dev/api/ingest/amazon`. This is the same pattern as the itinerary app's `/api/ingest`.
-3. **Endpoint checks**, rejecting the mail if any fail:
-   - **Mailgun signature:** timestamp + token + HMAC with the webhook signing key, read from Key Vault. The itinerary app's signing key could move to the shared vault.
-   - **Sender:** the forwarding sender is the owner's Gmail address (from the forwarded headers), and Mailgun's SPF/DKIM results pass.
-   - **Replay:** a reused token or an old timestamp is refused.
-4. **Parse** with the existing Amazon-order parser (the assistant's "paste an Amazon order confirmation" path) under the no-fabrication rule. Extract the order number, date, items, total, and **the payment method**.
-5. **Create rows for store-card orders only**, on the Amazon Store Card account, waiting in triage:
-   - The **order confirmation** creates a **pending (committed)** row.
-   - The **shipment email** marks the shipped part as **charged**, because Amazon charges at shipment. A split shipment charges only its own part, and the rest stays pending.
-   - Orders paid with a card that Plaid covers (e.g. BofA) are skipped, or they would count twice.
-   - The order number is stored so a re-sent email never creates a second row.
+1. **Gmail filter**: from `amazon.com`, forward to the Mailgun address. Forwarding only order ("Ordered …"), cancellation and refund emails keeps the record small; shipment and delivery emails are harmless if they arrive.
+   - Gmail sends one confirmation email with a code before it forwards anything. The app recognises it (sender `forwarding-noreply@google.com`, no AI) and shows the code on `/pending` under "Amazon emails to review". The owner types the code into Gmail once.
+2. **Mailgun inbound route** on `mg.zachary-ernst.dev`, at a hard-to-guess address (`amazon-<random>@mg.zachary-ernst.dev`), forwarding to `https://budget.zachary-ernst.dev/api/ingest/amazon`.
+3. **Endpoint checks** (`crates/budget-ui/src/amazon_ingest.rs`, `crates/budget-infrastructure/src/inbound/`), in order:
+   - Mailgun's signature: HMAC-SHA256 of timestamp + token under the HTTP webhook signing key (vault secret `mailgun-webhook-signing-key`). Failure: `406`.
+   - Signed at most 24 hours ago. Failure: `406`.
+   - A `Message-Id` already recorded: `200`, nothing changes (Mailgun retried a delivery).
+   - A Mailgun token already used: `406` (replay).
+   - The owner's Gmail forwarded it (envelope sender `owner+caf_=…@gmail.com`, or Gmail's `X-Forwarded-For`) and `From` is at `amazon.com`; or it is Gmail's forwarding confirmation. Otherwise `406`.
+   - No `dmarc=fail` in the authentication headers. Otherwise `406`.
+4. **Read** (`crates/budget-infrastructure/src/advisor/amazon_email.rs`): Gemini, under the no-fabrication rule, says what kind of email it is and copies its order number and amount. Then every field is checked against the email: the order number must appear in it, in Amazon's `123-1234567-1234567` shape, and the amount must be written in it exactly. A field that fails makes the email a review item instead of a row. The date is the email's own `Date` header (home time zone), never read by the AI. With `AI_MODE=mock` an offline reader (subject keywords, first "Order Total" figure) stands in, with the same checks.
+5. **Apply** (`crates/budget-app-services/src/amazon_email.rs`), each row keyed in `plaid_transaction_id` so a re-sent email never makes a second row:
 
-## Rules the parser must respect
+   | Email | Ledger change | Key |
+   |---|---|---|
+   | Order confirmation | new **Settled** row, −Grand Total, "Amazon order N" (Committed and Actual) | `amazon:N` |
+   | Shipped / out for delivery / delivered | nothing (recorded as ignored) | none |
+   | Cancellation with an amount | new **Settled** inflow (+amount) | `amazon:inflow:<Message-Id>` |
+   | Refund with an amount | new **Settled** inflow (+amount) | `amazon:inflow:<Message-Id>` |
 
-- **An order is not a charge.** Amazon charges at shipment, can split one order into several charges, and can apply gift-card balance or points. Shipment emails are the closest proxy to the card's real charges. Without a link to Synchrony, amounts and dates won't line up exactly with the statement, and the owner accepts that.
-- **Cancellations and refunds** come as separate emails. A cancellation removes the open expected row. A refund adds an inflow, never income (see the budget rule that deposits and held money are never income).
-- **Never invent an amount.** If the total or payment method cannot be read, create nothing and flag the email for review.
+   Everything else becomes a **review item**: an order with no readable total, a cancellation or refund with no amount, an email for a closed or future month, or any email the AI could not read after about 6 hours of Mailgun retries. Each says why, on `/pending`, until dismissed.
 
-## Effect on the Plaid switch
+6. **Record**: every accepted email gets a row in `inbound_emails` (migration `m0020`): kind, outcome (`applied`, `already_applied`, `ignored`, `needs_review`), order number, the transaction it touched, and the reason.
 
-- The Ledger can switch to Plaid with this card fed by email. The ingest path must bypass `require_ledger_csv_mode` for accounts that have no Plaid link.
-- When Synchrony works on Plaid again, link it (`./scripts/plaid-link.sh synchrony transactions`; the vault entry is still a placeholder) and retire the email rule.
+Email rows (`amazon:` keys) are never taken over by a Plaid transaction: `is_pre_plaid_pending` and `is_pre_plaid_charge` exclude them, so they stay the card's only source.
+
+## Configuration
+
+- `AMAZON_EMAIL_FORWARDER`: the owner's Gmail address. Unset: the route answers 404 and nothing is mounted.
+- `AMAZON_EMAIL_ACCOUNT_ID` (optional): the ledger account id of the Amazon Store Card; rows land on it.
+- `mailgun-webhook-signing-key`: in the vault named by `MAILGUN_KEY_VAULT_URL` (else `KEY_VAULT_URL`). Mailgun → Settings → API security → HTTP webhook signing key.
+- The AI reader follows `AI_MODE`, like the rest of the app. If the AI is not configured, the route is not mounted.
+- The app scales to zero; Mailgun waits about 10 seconds and then retries for 8 hours, so a cold start costs one retry, never an email.
+
+## Open
+
+- **No refund or cancellation sample yet.** The first one should be checked on `/pending`: a review item there means a layout the reader missed.
+- **Rewards points.** The Grand Total includes any part paid with points, so such an order is booked in full; adjust it at triage.
+- **A cancellation and a refund for the same money** arrive as two emails and become two inflows. Delete one at triage.
+- When Synchrony works on Plaid again, link it (`./scripts/plaid-link.sh synchrony transactions`) and retire the Gmail filter.
 - The Guitar Center card (same Synchrony login) is not covered. It is rarely used.

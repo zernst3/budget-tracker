@@ -26,6 +26,7 @@ pub mod auth;
 pub mod conn;
 pub mod dividend_sources;
 pub mod error;
+pub mod inbound;
 pub mod lunch_money;
 pub mod market_data;
 pub mod plaid;

@@ -3,19 +3,21 @@
 //! email refers to and the month a new row belongs in, then saves what
 //! [`plan`] returns.
 //!
-//! - **Order** → a new pending charge for the order total on the store card:
-//!   committed money (`counts_in_budget`), uncategorized, so it waits in the
+//! The owner's rule (2026-12-09): an order is spent when it is placed.
+//!
+//! - **Order** → a new settled charge for the order total on the store card:
+//!   counted in Committed and Actual at once, uncategorized, so it waits in the
 //!   triage inbox like any bank charge. Ingest never assigns a category.
-//! - **Shipment** → the order's charge becomes settled (Amazon charges at
-//!   shipment). Amount, date and the owner's triage decisions are kept.
-//! - **Cancellation** → a pending inflow: the money is released but was
-//!   never charged, so it offsets the order in Committed and not in Actual.
-//! - **Refund** → a settled inflow: money returned to the card.
+//! - **Shipment / delivery** → recorded, no change. Amazon's shipment emails
+//!   mix items and order numbers across orders, so they cannot say what was
+//!   charged.
+//! - **Cancellation / refund** with an amount → a settled inflow on its own
+//!   row, waiting in triage.
 //! - Anything the app cannot act on safely → no change, and a review item.
 //!
 //! Cancellations and refunds are not matched to their order (the emails do not
-//! reliably say which part of which order); they wait in triage as their own
-//! rows, never marked income automatically.
+//! reliably say which part of which order); the owner decides at triage how
+//! each counts. Ingest never marks one income.
 
 use chrono::{DateTime, NaiveDate, Utc};
 
@@ -27,14 +29,14 @@ use budget_domain::inbound_email::{
 use budget_domain::money::Money;
 use budget_domain::transaction::Transaction;
 
-/// The row an email refers to: which duplicate-check key to look up, and the
-/// date whose month a new row would go in.
+/// The row an email would create: its duplicate-check key, and the date whose
+/// month it goes in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lookup {
-    /// The `plaid_transaction_id` key of the row this email creates or settles.
+    /// The `plaid_transaction_id` key of the row this email creates.
     pub key: String,
-    /// The date of a row the email would create (`None`: it creates nothing).
-    pub new_row_date: Option<NaiveDate>,
+    /// The new row's date.
+    pub new_row_date: NaiveDate,
 }
 
 /// The lookup an email needs before it can be planned, or `None` when it
@@ -46,11 +48,7 @@ pub fn lookup_for(email: &AmazonEmail, message_id: &str) -> Option<Lookup> {
             order_number, date, ..
         } => Some(Lookup {
             key: amazon_order_key(order_number),
-            new_row_date: Some(*date),
-        }),
-        AmazonEmail::Shipment { order_number, .. } => Some(Lookup {
-            key: amazon_order_key(order_number),
-            new_row_date: None,
+            new_row_date: *date,
         }),
         AmazonEmail::Cancellation {
             date,
@@ -63,9 +61,10 @@ pub fn lookup_for(email: &AmazonEmail, message_id: &str) -> Option<Lookup> {
             ..
         } => Some(Lookup {
             key: amazon_inflow_key(message_id),
-            new_row_date: Some(*date),
+            new_row_date: *date,
         }),
-        AmazonEmail::Cancellation { amount: None, .. }
+        AmazonEmail::Shipment { .. }
+        | AmazonEmail::Cancellation { amount: None, .. }
         | AmazonEmail::Refund { amount: None, .. }
         | AmazonEmail::ForwardingConfirmation { .. }
         | AmazonEmail::Unreadable { .. } => None,
@@ -93,10 +92,8 @@ pub struct PlanInput<'a> {
 /// The ledger change one email makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerChange {
-    /// Insert this new row.
-    Create(Transaction),
-    /// Save this updated row.
-    Update(Transaction),
+    /// Insert this new row (boxed: a row is large next to `None`).
+    Create(Box<Transaction>),
     /// Change nothing.
     None,
 }
@@ -112,7 +109,7 @@ pub struct Plan {
     pub outcome: InboundEmailOutcome,
     /// The order number, when the email shows one.
     pub order_number: Option<String>,
-    /// The row created, settled or already present.
+    /// The row created or already present.
     pub transaction_id: Option<TransactionId>,
     /// Why it needs review, or the forwarding confirmation code.
     pub detail: Option<String>,
@@ -140,7 +137,14 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             date,
             total,
         } => plan_order(order_number, *date, *total, input),
-        AmazonEmail::Shipment { order_number, .. } => plan_shipment(order_number, input),
+        AmazonEmail::Shipment { order_number, .. } => Plan {
+            change: LedgerChange::None,
+            kind: InboundEmailKind::Shipment,
+            outcome: InboundEmailOutcome::Ignored,
+            order_number: order_number.clone(),
+            transaction_id: None,
+            detail: None,
+        },
         AmazonEmail::Cancellation {
             order_number,
             date,
@@ -223,48 +227,12 @@ fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInp
         -total,
         format!("Amazon order {order_number}"),
         amazon_order_key(order_number),
-        TransactionStatus::Pending,
+        TransactionStatus::Settled,
     );
     Plan {
         transaction_id: Some(row.id),
-        change: LedgerChange::Create(row),
+        change: LedgerChange::Create(Box::new(row)),
         kind: InboundEmailKind::Order,
-        outcome: InboundEmailOutcome::Applied,
-        order_number: order,
-        detail: None,
-    }
-}
-
-fn plan_shipment(order_number: &str, input: &PlanInput<'_>) -> Plan {
-    let order = Some(order_number.to_owned());
-    let Some(row) = input.existing else {
-        return Plan::review(
-            InboundEmailKind::Shipment,
-            order,
-            format!(
-                "Amazon shipped order {order_number}, but its order email never arrived, so \
-                 the charge is not in the budget. Add it by hand if it was on the store card."
-            ),
-        );
-    };
-    if row.status != TransactionStatus::Pending {
-        // A second shipment of the same order: the whole total already settled.
-        return Plan {
-            change: LedgerChange::None,
-            kind: InboundEmailKind::Shipment,
-            outcome: InboundEmailOutcome::Ignored,
-            order_number: order,
-            transaction_id: Some(row.id),
-            detail: None,
-        };
-    }
-    let mut settled = row.clone();
-    settled.status = TransactionStatus::Settled;
-    settled.updated_at = input.now;
-    Plan {
-        transaction_id: Some(settled.id),
-        change: LedgerChange::Update(settled),
-        kind: InboundEmailKind::Shipment,
         outcome: InboundEmailOutcome::Applied,
         order_number: order,
         detail: None,
@@ -318,13 +286,9 @@ fn plan_inflow(
         || format!("Amazon {what}"),
         |n| format!("Amazon {what} (order {n})"),
     );
-    // A cancellation releases money that was never charged; a refund returns
-    // money that was.
-    let status = if kind == InboundEmailKind::Refund {
-        TransactionStatus::Settled
-    } else {
-        TransactionStatus::Pending
-    };
+    // The order was counted as spent when placed, so money coming back is
+    // counted at once too.
+    let status = TransactionStatus::Settled;
     let row = new_row(
         input,
         month_id,
@@ -336,7 +300,7 @@ fn plan_inflow(
     );
     Plan {
         transaction_id: Some(row.id),
-        change: LedgerChange::Create(row),
+        change: LedgerChange::Create(Box::new(row)),
         kind,
         outcome: InboundEmailOutcome::Applied,
         order_number: order,

@@ -290,6 +290,21 @@ resource "azurerm_container_app" "main" {
         }
       }
 
+      # Forwarded Amazon emails (docs/AMAZON_EMAIL_INGEST.md): set only when
+      # configured, so an empty value leaves the route unmounted.
+      dynamic "env" {
+        for_each = {
+          for k, v in {
+            AMAZON_EMAIL_FORWARDER  = var.amazon_email_forwarder
+            AMAZON_EMAIL_ACCOUNT_ID = var.amazon_email_account_id
+          } : k => v if v != ""
+        }
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
       dynamic "env" {
         for_each = var.gemini_model_ids != "" ? [var.gemini_model_ids] : []
         content {

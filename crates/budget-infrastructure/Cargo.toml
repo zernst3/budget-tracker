@@ -26,6 +26,10 @@ budget-mappers = { path = "../budget-mappers" }
 # rendered prompt to `review_runs.prompt_hash` (sha256 -> hex string).
 sha2 = { workspace = true }
 hex = { workspace = true }
+# Mailgun inbound-route signatures (HMAC-SHA256 over timestamp + token,
+# `inbound::mailgun`). 0.12 is the version already in Cargo.lock and the one
+# the itinerary app verifies the same webhooks with.
+hmac = "0.12"
 
 # The schema Migrator (budget-migration::Migrator). The infrastructure crate is
 # the one place that connects to Postgres at startup, so it owns running pending

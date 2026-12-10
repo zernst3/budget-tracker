@@ -72,6 +72,7 @@ use crate::services::{
     list_open_pending_charges, logout, scan_bank_csv_folder, suggest_pending_triage,
     sync_plaid_vault_accounts, triage_transaction,
 };
+use crate::views::amazon_email_reviews::AmazonEmailReviews;
 use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
 use crate::views::data_source_toggle::{DataSourceSurface, DataSourceToggle};
 use crate::views::ledger::fmt_currency;
@@ -618,6 +619,12 @@ pub fn PendingView() -> Element {
                         refresh,
                         on_changed: move |()| refresh.set(refresh() + 1),
                     }
+                }
+
+                // -- Forwarded Amazon emails that need a look (any mode) --
+                AmazonEmailReviews {
+                    refresh,
+                    on_changed: move |()| refresh.set(refresh() + 1),
                 }
 
                 // -- The inbox --
