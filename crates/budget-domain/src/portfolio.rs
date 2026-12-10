@@ -441,6 +441,12 @@ pub struct PortfolioSnapshot {
     /// conflicts), NON-citable context offered only as possible causes.
     #[serde(default)]
     pub market_news: Vec<crate::market_news::MarketHeadline>,
+    /// The owner's goals, cash flow and rounded projection figures (stage 4).
+    /// Citable only by id as `[fig:ID]`; the app fills in each value when it
+    /// shows the review. `None` when no goals source is wired, and for
+    /// snapshots stored before it existed.
+    #[serde(default)]
+    pub goals: Option<crate::review_goals::ReviewGoals>,
 }
 
 // ===========================================================================

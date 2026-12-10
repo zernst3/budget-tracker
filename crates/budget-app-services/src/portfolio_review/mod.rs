@@ -40,6 +40,7 @@ use budget_domain::uow::{UnitOfWork, UowProvider, UowProviderExt};
 
 use crate::error::ServiceError;
 use crate::portfolio_snapshot::assemble_snapshot;
+use budget_domain::review_goals::{ReviewGoalsInputs, review_goals};
 
 use reconcile::reconcile;
 
@@ -126,6 +127,9 @@ pub struct GeneratePortfolioReview {
     /// to [`MAX_HEADLINES_PER_TICKER`] headlines per market-priced holding as
     /// non-citable context; when `None` (mock mode, tests) it carries none.
     news: Option<Arc<dyn NewsSource>>,
+    /// The owner's retirement projection (stage 4). When present, the
+    /// snapshot carries the goals block the review answers against.
+    projection: Option<crate::retirement_projection::RetirementProjectionReport>,
 }
 
 impl GeneratePortfolioReview {
@@ -149,7 +153,21 @@ impl GeneratePortfolioReview {
             uow,
             drip: None,
             news: None,
+            projection: None,
         }
+    }
+
+    /// Give the review the owner's retirement projection: the snapshot then
+    /// carries a [`ReviewGoals`](budget_domain::review_goals::ReviewGoals)
+    /// block (goals, cash flow, account access, rounded projection figures)
+    /// and the review answers the fixed goal questions (stage 4).
+    #[must_use]
+    pub fn with_projection(
+        mut self,
+        report: crate::retirement_projection::RetirementProjectionReport,
+    ) -> Self {
+        self.projection = Some(report);
+        self
     }
 
     /// Wire a news source: the review then sees today's (and yesterday's)
@@ -244,6 +262,20 @@ impl GeneratePortfolioReview {
             );
             snapshot.news = ticker_news;
             snapshot.market_news = market_news;
+        }
+
+        // 3c. The owner's goals and rounded projection figures (stage 4). The
+        // buffer coverage reads the snapshot's own buffer total.
+        if let Some(report) = &self.projection {
+            snapshot.goals = Some(review_goals(
+                &report.projection,
+                ReviewGoalsInputs {
+                    cash_flow: report.cash_flow.as_ref(),
+                    buffer_total: snapshot.buffer_total,
+                    not_investment_accounts: &report.not_investment_accounts,
+                    accounts_without_value: &report.accounts_without_value,
+                },
+            ));
         }
 
         // 4. The model call, latency-measured.

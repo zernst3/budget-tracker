@@ -1162,13 +1162,34 @@ fn recommendation_to_dto(
         .collect();
 
     RecommendationDto {
-        title: rec.title.clone(),
-        rationale: rec.rationale.clone(),
+        title: fill_figures(&rec.title, snapshot.goals.as_ref()),
+        rationale: fill_figures(&rec.rationale, snapshot.goals.as_ref()),
         confidence: confidence_to_display(&rec.confidence),
         badge: outcome_to_badge(aggregate_outcome),
         claims,
         tax_note: compute_tax_note(rec, snapshot),
     }
+}
+
+/// Replace each `[fig:ID]` in review text with the app's own rounded value
+/// (stage 4): the model names a figure, the app supplies the number, so a
+/// projection can never be misquoted. An id the app did not compute is shown
+/// as "[figure not found]"; the card is already marked unverified by
+/// `reconcile`.
+#[cfg(feature = "server")]
+#[must_use]
+fn fill_figures(text: &str, goals: Option<&budget_domain::review_goals::ReviewGoals>) -> String {
+    use budget_domain::review_goals::{TextPart, split_figure_tags};
+    split_figure_tags(text)
+        .into_iter()
+        .map(|part| match part {
+            TextPart::Text(t) => t.to_owned(),
+            TextPart::Figure(id) => goals.and_then(|g| g.figure(id)).map_or_else(
+                || "[figure not found]".to_owned(),
+                budget_domain::review_goals::ReviewFigure::display,
+            ),
+        })
+        .collect()
 }
 
 /// Map a persisted [`ReviewRun`](budget_domain::portfolio::ReviewRun) to the
@@ -2369,6 +2390,38 @@ pub async fn list_models() -> Result<Vec<String>, ServerFnError> {
 /// is not in the allow-list; 503 if the real path is selected but its
 /// prerequisites (`KEY_VAULT_URL` / `GEMINI_MODEL_IDS`) are missing; 500 on a
 /// transport / persistence failure.
+/// Give the review the owner's goals and rounded projection figures (stage
+/// 4). A failed read never blocks the review: it runs without goals, as it
+/// did before stage 4, and the failure is logged.
+#[cfg(feature = "server")]
+async fn with_goals(
+    service: budget_app_services::GeneratePortfolioReview,
+    retirement: &crate::server_state::retirement::RetirementState,
+    ledger: &crate::server_state::MonthViewState,
+    user_id: budget_domain::ids::UserId,
+    now: chrono::DateTime<chrono::Utc>,
+) -> budget_app_services::GeneratePortfolioReview {
+    let projection = budget_app_services::retirement_projection(
+        &retirement.goals,
+        retirement.snapshot_reads.as_ref(),
+        budget_app_services::LedgerRepos {
+            months: ledger.months.as_ref(),
+            transactions: ledger.transactions.as_ref(),
+            funds: ledger.funds.as_ref(),
+        },
+        user_id,
+        now,
+    )
+    .await;
+    match projection {
+        Ok(report) => service.with_projection(report),
+        Err(e) => {
+            tracing::warn!(error = %e, "review: retirement projection unavailable; reviewing without goals");
+            service
+        }
+    }
+}
+
 #[allow(clippy::unused_async)]
 #[server]
 pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnError> {
@@ -2376,7 +2429,11 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
-    let state = PortfolioState::extract().await?;
+    let (state, retirement, ledger) = tokio::try_join!(
+        PortfolioState::extract(),
+        crate::server_state::retirement::RetirementState::extract(),
+        crate::server_state::MonthViewState::extract(),
+    )?;
 
     // Validate the chosen model id against the allow-list (locked decision #1).
     // A model id NOT in the list is a typed 400 (a tampered/stale client choice),
@@ -2402,8 +2459,11 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
                 details: None,
             })?;
 
+    let now = chrono::Utc::now();
+    let service = with_goals(service, &retirement, &ledger, user.id(), now).await;
+
     let run = service
-        .generate_portfolio_review(user.id(), chrono::Utc::now())
+        .generate_portfolio_review(user.id(), now)
         .await
         .map_err(|e| internal_error(e.to_string()))?;
 
@@ -2777,6 +2837,7 @@ mod tests {
             total_invested: Money::from_minor(total_invested_cents),
             captured_at: Utc::now(),
             market_news: Vec::new(),
+            goals: None,
             news: Vec::new(),
         }
     }
@@ -3088,5 +3149,62 @@ mod tests {
         assert_eq!(parse_model_ids(" a , b ,a, ,c "), vec!["a", "b", "c"]);
         assert!(parse_model_ids("   ").is_empty());
         assert!(parse_model_ids("").is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod figure_tag_tests {
+    use rust_decimal::Decimal;
+
+    use budget_domain::review_goals::{FigureUnit, ReviewFigure, ReviewGoals};
+
+    use super::fill_figures;
+
+    fn goals() -> ReviewGoals {
+        ReviewGoals {
+            base_year: Some(2026),
+            retirement_ages: vec![55],
+            after_tax: true,
+            figures: vec![ReviewFigure {
+                id: "gap_55_mid_max".to_owned(),
+                label: "Largest gap at 55".to_owned(),
+                value: Decimal::from(412_000),
+                unit: FigureUnit::Dollars,
+            }],
+            not_computed: vec![],
+            access: vec![],
+            estimated_accounts: vec![],
+            not_investment_accounts: vec![],
+            accounts_without_value: vec![],
+            other_income: vec![],
+        }
+    }
+
+    #[test]
+    fn a_known_tag_shows_the_apps_rounded_value() {
+        assert_eq!(
+            fill_figures("Short by up to [fig:gap_55_mid_max] at 55.", Some(&goals())),
+            "Short by up to ≈$412,000 at 55."
+        );
+    }
+
+    #[test]
+    fn an_unknown_tag_never_shows_a_number() {
+        assert_eq!(
+            fill_figures("About [fig:balance_60_mid].", Some(&goals())),
+            "About [figure not found]."
+        );
+        assert_eq!(
+            fill_figures("[fig:gap_55_mid_max]", None),
+            "[figure not found]"
+        );
+    }
+
+    #[test]
+    fn text_without_tags_is_unchanged() {
+        assert_eq!(
+            fill_figures("No tags, $5 and [fig:]", Some(&goals())),
+            "No tags, $5 and [fig:]"
+        );
     }
 }

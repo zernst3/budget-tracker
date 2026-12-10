@@ -29,6 +29,7 @@ pub mod portfolio_drip;
 pub mod portfolio_review;
 pub mod portfolio_snapshot;
 pub mod retirement;
+pub mod retirement_projection;
 pub mod triage;
 
 pub use account_snapshots::{AccountSnapshotService, SnapshotOutcome, home_date};
@@ -70,5 +71,8 @@ pub use portfolio_review::reconcile::{MONEY_BAND, PERCENT_TOLERANCE, ReconcileRe
 pub use portfolio_snapshot::{assemble_snapshot, assemble_snapshot_with_drip, price_position};
 pub use retirement::{
     InvestmentAccountRow, ProfileInput, RetirementGoalsService, investment_account_rows,
+};
+pub use retirement_projection::{
+    LedgerRepos, RetirementProjectionReport, build_report, retirement_projection,
 };
 pub use triage::{PendingTransaction, Treatment, TriageInput, TriageOutcome, TriageService};

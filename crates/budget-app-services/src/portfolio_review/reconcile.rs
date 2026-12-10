@@ -32,6 +32,7 @@ use budget_domain::money::Money;
 use budget_domain::portfolio::{
     Claim, ClaimSubject, PortfolioSnapshot, Recommendation, UnverifiedReason, ValidationOutcome,
 };
+use budget_domain::review_goals::{TextPart, split_figure_tags};
 
 /// Absolute money band: a cited figure within `|cited - ground_truth| <=
 /// MONEY_BAND` (after both are exact cents) reconciles. PINNED at one cent.
@@ -86,7 +87,32 @@ pub fn reconcile(rec: &Recommendation, snap: &PortfolioSnapshot) -> ReconcileRes
         })
         .unwrap_or(ValidationOutcome::Verified);
 
+    // A `[fig:ID]` citation must name a figure the app computed (stage 4);
+    // an unknown id makes the whole recommendation unverified.
+    let outcome = match (&outcome, unknown_figure(rec, snap)) {
+        (ValidationOutcome::Verified, Some(id)) => {
+            ValidationOutcome::Unverified(UnverifiedReason::MalformedClaim(format!(
+                "cites [fig:{id}], a figure the app did not compute"
+            )))
+        }
+        _ => outcome,
+    };
+
     ReconcileResult { outcome, per_claim }
+}
+
+/// The first `[fig:ID]` in the title or rationale that names no figure in
+/// the snapshot's goals (all of them, when the snapshot has no goals).
+fn unknown_figure(rec: &Recommendation, snap: &PortfolioSnapshot) -> Option<String> {
+    [rec.title.as_str(), rec.rationale.as_str()]
+        .into_iter()
+        .flat_map(split_figure_tags)
+        .find_map(|part| match part {
+            TextPart::Figure(id) if snap.goals.as_ref().and_then(|g| g.figure(id)).is_none() => {
+                Some(id.to_owned())
+            }
+            TextPart::Figure(_) | TextPart::Text(_) => None,
+        })
 }
 
 /// Reconcile a single [`Claim`] against the ground-truth `snap`.
