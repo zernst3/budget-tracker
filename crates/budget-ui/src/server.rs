@@ -49,6 +49,22 @@ fn png(bytes: &'static [u8]) -> axum::response::Response {
     ([(axum::http::header::CONTENT_TYPE, "image/png")], bytes).into_response()
 }
 
+/// Build an `image/jpeg` response for a compiled-in desktop wallpaper.
+///
+/// The files never change under a given name (a new picture gets a new path),
+/// so browsers may keep them for a week without revalidating: they are the
+/// largest assets the app serves (`SPIRIT-OPTIMIZE-1`).
+fn wallpaper_jpeg(bytes: &'static [u8]) -> axum::response::Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/jpeg"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=604800"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// Build the fully wired Axum router for the budget fullstack app.
 ///
 /// Runs the linear startup sequence (connections -> migrations -> state ->
@@ -450,10 +466,16 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
                     [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
                     // mobile.css is the phone-width layer; appended so it
                     // wins the cascade over app.css on equal specificity.
+                    // xp.css + xp-taskbar.css (the Windows XP look) come
+                    // last so they win over both.
                     concat!(
                         include_str!("../static/app.css"),
                         "\n",
-                        include_str!("../static/mobile.css")
+                        include_str!("../static/mobile.css"),
+                        "\n",
+                        include_str!("../static/xp.css"),
+                        "\n",
+                        include_str!("../static/xp-taskbar.css")
                     ),
                 )
                     .into_response()
@@ -486,6 +508,28 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .route(
             "/icons/favicon-32x32.png",
             get(|| async { png(include_bytes!("../static/icons/favicon-32x32.png")) }),
+        )
+        // Desktop wallpaper for the XP theme (xp.css): "Bliss Neue" by
+        // ThioJoe, CC BY-NC 4.0, resized; credited in the Start menu
+        // (components/nav.rs). 1920 for 1x screens, 3840 for 2x, and a
+        // portrait crop for phones.
+        .route(
+            "/wallpaper/bliss-neue-1920.jpg",
+            get(|| async {
+                wallpaper_jpeg(include_bytes!("../static/wallpaper/bliss-neue-1920.jpg"))
+            }),
+        )
+        .route(
+            "/wallpaper/bliss-neue-3840.jpg",
+            get(|| async {
+                wallpaper_jpeg(include_bytes!("../static/wallpaper/bliss-neue-3840.jpg"))
+            }),
+        )
+        .route(
+            "/wallpaper/bliss-neue-phone.jpg",
+            get(|| async {
+                wallpaper_jpeg(include_bytes!("../static/wallpaper/bliss-neue-phone.jpg"))
+            }),
         )
         .route(
             "/favicon.ico",
