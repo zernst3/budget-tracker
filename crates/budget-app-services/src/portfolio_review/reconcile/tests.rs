@@ -95,6 +95,7 @@ fn base_snapshot() -> PortfolioSnapshot {
         },
         total_invested: Money::from_minor(430_000),
         captured_at: Utc::now(),
+        news: Vec::new(),
     }
 }
 

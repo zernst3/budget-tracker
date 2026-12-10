@@ -431,6 +431,12 @@ pub struct PortfolioSnapshot {
     pub total_invested: Money,
     /// Snapshot capture instant, UTC-anchored (`ARCH-UTC-TIMESTAMPS-1`).
     pub captured_at: DateTime<Utc>,
+    /// Same-day news about the holdings (Phase 7), NON-citable context: the
+    /// advisor may explain a move only from these items and no claim reconciles
+    /// against them. Empty when no news source is wired or none was found;
+    /// defaults to empty for snapshots stored before it existed.
+    #[serde(default)]
+    pub news: Vec<crate::market_news::NewsItem>,
 }
 
 // ===========================================================================

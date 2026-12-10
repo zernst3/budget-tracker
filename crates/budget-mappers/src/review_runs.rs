@@ -198,6 +198,7 @@ mod tests {
             },
             total_invested: Money::from_minor(430_000),
             captured_at: Utc.with_ymd_and_hms(2026, 6, 11, 12, 0, 0).unwrap(),
+            news: Vec::new(),
         }
     }
 

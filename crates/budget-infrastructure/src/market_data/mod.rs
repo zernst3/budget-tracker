@@ -26,10 +26,12 @@
 
 pub mod chain;
 pub mod finnhub;
+pub mod finnhub_news;
 pub mod mock;
 pub mod stooq;
 
 pub use chain::{ChainMarketDataProvider, ManualPriceSource};
 pub use finnhub::{FINNHUB_API_KEY_SECRET, FinnhubMarketData};
+pub use finnhub_news::FinnhubNews;
 pub use mock::{MockMarketDataProvider, MockQuote};
 pub use stooq::StooqMarketData;

@@ -1630,6 +1630,13 @@ fn ReviewResult(review: ReviewResultDto) -> Element {
                 }
             }
 
+            // Same-day headlines and Google Search research (Phase 7).
+            super::review_market_news::ReviewMarketNews {
+                news: review.news.clone(),
+                web_research: review.web_research.clone(),
+                web_research_note: review.web_research_note.clone(),
+            }
+
             // The standing not-financial-advice disclaimer (N3) — always rendered.
             p { class: "review-disclaimer", "{review.disclaimer}" }
         }

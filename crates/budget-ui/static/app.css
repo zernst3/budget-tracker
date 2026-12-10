@@ -2148,3 +2148,67 @@ body {
   background: #f8fafc;
   box-shadow: inset 0 -1px 0 #e2e8f0;
 }
+
+/* ===== Review: today's market news ======================================== */
+.review-news {
+  margin-top: 1rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.review-news__title {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+}
+
+.review-news__list,
+.review-news__sources {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.9rem;
+}
+
+.review-news__item {
+  margin-bottom: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+.review-news__ticker {
+  display: inline-block;
+  min-width: 3.5rem;
+  margin-right: 0.4rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-news__meta,
+.review-news__note {
+  color: #64748b;
+  font-size: 0.82rem;
+}
+
+.review-news__web {
+  margin-top: 0.8rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid #e2e8f0;
+}
+
+.review-news__web h4 {
+  margin: 0 0 0.4rem;
+  font-size: 0.92rem;
+}
+
+.review-news__web-text {
+  white-space: pre-wrap;
+  font-size: 0.9rem;
+}
+
+.review-news__suggestions {
+  display: block;
+  width: 100%;
+  height: 4.5rem;
+  margin-top: 0.5rem;
+  border: 0;
+}

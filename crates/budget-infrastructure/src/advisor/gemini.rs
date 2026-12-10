@@ -234,16 +234,10 @@ impl GeminiAdvisor {
             );
         }
 
-        // Phase 7: optional CONTEXT enrichment (Zach's resolved decision #2) —
-        // compact fundamentals + <=3 recent headlines per position, appended here
-        // as NON-CITABLE context (they are NOT reconciled and carry no
-        // `ClaimSubject` variant). Deliberately NOT built in Phase 6: it needs
-        // additional per-position network calls (Finnhub `/stock/profile2` +
-        // `/company-news`) that cannot be verified without a live key, and it must
-        // be hard-capped so it never bloats the prompt (which would also perturb
-        // `prompt_hash`). When added, fetch concurrently with the quote fan-out,
-        // cap to a fixed headline budget, and append a clearly-delimited
-        // `=== MARKET CONTEXT (not citable) ===` block after the snapshot.
+        // Phase 7: same-day news as NON-citable context (owner decision
+        // 2026-12-10). It is never reconciled and has no `ClaimSubject`; the model
+        // may explain a move only from these items and must name them.
+        render_market_context(&mut prompt, snapshot);
 
         prompt
     }
@@ -371,6 +365,56 @@ impl InvestmentAdvisor for GeminiAdvisor {
     }
 }
 
+/// Append the `=== MARKET CONTEXT (not citable) ===` block: each priced
+/// holding's move today (when the quote reports one) and the headlines fetched
+/// for it, each with its id, source, publish time and URL. Deterministic for a
+/// fixed snapshot (positions in stored order, news in snapshot order).
+fn render_market_context(prompt: &mut String, snapshot: &PortfolioSnapshot) {
+    prompt.push_str(
+        "\n=== MARKET CONTEXT (not citable) ===\n\
+         Today's moves and the news published today or yesterday about the \
+         holdings. These are NOT snapshot figures: never cite them in a claim. \
+         When you explain why a holding moved, use ONLY the news items below, \
+         name the source and quote the item id like [news:ID]. If no item \
+         explains a move, say that no news was found for it; never guess a \
+         reason, an event or a number that is not written in an item.\n",
+    );
+    let mut listed: Vec<&str> = Vec::new();
+    for pp in &snapshot.positions {
+        let ticker = pp.position.ticker.as_str();
+        if listed.contains(&ticker) {
+            continue;
+        }
+        listed.push(ticker);
+        let change = pp
+            .quote
+            .as_ref()
+            .and_then(|q| q.daily_change_pct)
+            .map_or_else(|| "unknown".to_owned(), |pct| format!("{pct}%"));
+        let items: Vec<_> = snapshot
+            .news
+            .iter()
+            .filter(|n| n.ticker.as_str() == ticker)
+            .collect();
+        let _ = writeln!(prompt, "  {ticker}: change_today={change}");
+        if items.is_empty() {
+            prompt.push_str("    (no news found)\n");
+        }
+        for n in items {
+            let _ = writeln!(
+                prompt,
+                "    [news:{id}] {published} {source}: {headline} | {summary} | {url}",
+                id = n.id,
+                published = n.published_at.to_rfc3339(),
+                source = n.source,
+                headline = n.headline,
+                summary = n.summary,
+                url = n.url,
+            );
+        }
+    }
+}
+
 /// Hex-encoded SHA-256 of the rendered prompt (`prompt_hash`).
 #[must_use]
 fn sha256_hex(input: &str) -> String {
@@ -472,6 +516,7 @@ mod tests {
             },
             total_invested: Money::from_minor(180_000),
             captured_at,
+            news: Vec::new(),
         }
     }
 
@@ -526,6 +571,33 @@ mod tests {
         assert!(
             a.contains("5000.00"),
             "the reserved buffer is in the prompt"
+        );
+    }
+
+    #[test]
+    fn the_prompt_lists_news_as_non_citable_context_per_holding() {
+        let mut snap = fixed_snapshot();
+        let bare = GeminiAdvisor::render_prompt(&snap);
+        assert!(bare.contains("=== MARKET CONTEXT (not citable) ==="));
+        assert!(bare.contains("(no news found)"));
+
+        snap.news = vec![budget_domain::market_news::NewsItem {
+            ticker: Ticker::try_new("AAPL").unwrap(),
+            id: "144470786".to_owned(),
+            headline: "AAPL slips on supplier report".to_owned(),
+            summary: "Shares fell 2%.".to_owned(),
+            source: "Reuters".to_owned(),
+            url: "https://example.test/a".to_owned(),
+            published_at: Utc.with_ymd_and_hms(2026, 12, 9, 15, 0, 0).unwrap(),
+        }];
+        let with_news = GeminiAdvisor::render_prompt(&snap);
+        assert!(with_news.contains("[news:144470786]"));
+        assert!(with_news.contains("Reuters: AAPL slips on supplier report"));
+        assert!(with_news.contains("never guess a reason"));
+        assert_eq!(
+            with_news,
+            GeminiAdvisor::render_prompt(&snap),
+            "deterministic"
         );
     }
 

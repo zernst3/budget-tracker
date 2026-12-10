@@ -32,6 +32,7 @@ pub mod fund;
 pub mod ids;
 pub mod inbound_email;
 pub mod login_code;
+pub mod market_news;
 pub mod money;
 pub mod month;
 pub mod paycheck_config;

@@ -26,9 +26,11 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 
 use budget_domain::ids::{ReviewRunId, UserId};
+use budget_domain::market_news::{MAX_HEADLINES_PER_TICKER, NewsItem, NewsSource, pick_headlines};
 use budget_domain::portfolio::{
     AdvisorError, AdvisorOutput, CashBalanceSource, InvestmentAdvisor, MarketDataProvider,
-    PortfolioSnapshot, PositionSource, ReviewRun, ReviewTerminalState, ValidationOutcome,
+    PortfolioSnapshot, PositionSource, PriceProvenance, ReviewRun, ReviewTerminalState,
+    ValidationOutcome,
 };
 use budget_domain::repositories::ReviewRunRepository;
 use budget_domain::uow::{UnitOfWork, UowProvider, UowProviderExt};
@@ -37,6 +39,60 @@ use crate::error::ServiceError;
 use crate::portfolio_snapshot::assemble_snapshot;
 
 use reconcile::reconcile;
+
+/// How many tickers' news is fetched at once (Finnhub's free plan allows 60
+/// calls a minute; a review asks once per distinct holding).
+const NEWS_CONCURRENCY: usize = 4;
+
+/// Today's and yesterday's headlines for every distinct holding priced by a
+/// live market quote (a 401(k) fund priced by Plaid or a CSV value has no
+/// ticker news). A failed fetch leaves that ticker without news; the review
+/// still runs. Tickers are fetched in snapshot order and the result is sorted
+/// by ticker, so the prompt (and its hash) is stable for the same news.
+async fn same_day_news(
+    news: &dyn NewsSource,
+    snapshot: &PortfolioSnapshot,
+    now: DateTime<Utc>,
+) -> Vec<NewsItem> {
+    use futures::StreamExt as _;
+
+    let mut tickers: Vec<budget_domain::portfolio::Ticker> = Vec::new();
+    for pp in &snapshot.positions {
+        let live = matches!(
+            pp.quote.as_ref().map(|q| &q.provenance),
+            Some(PriceProvenance::Market { source }) if source != "plaid" && source != "sp500_proxy"
+        );
+        if live && !tickers.contains(&pp.position.ticker) {
+            tickers.push(pp.position.ticker.clone());
+        }
+    }
+    let to = now.date_naive();
+    let from = to.pred_opt().unwrap_or(to);
+    let mut found: Vec<NewsItem> = futures::stream::iter(tickers)
+        .map(|ticker| async move {
+            match news.company_news(&ticker, from, to).await {
+                Ok(items) => pick_headlines(items, &ticker, MAX_HEADLINES_PER_TICKER),
+                Err(e) => {
+                    tracing::warn!(ticker = ticker.as_str(), error = %e, "review: news fetch failed");
+                    Vec::new()
+                }
+            }
+        })
+        .buffer_unordered(NEWS_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    found.sort_by(|a, b| {
+        a.ticker
+            .as_str()
+            .cmp(b.ticker.as_str())
+            .then(b.published_at.cmp(&a.published_at))
+            .then(a.id.cmp(&b.id))
+    });
+    found
+}
 
 /// The portfolio-review use-case (`§Phase 5`). Holds only ports.
 pub struct GeneratePortfolioReview {
@@ -51,6 +107,10 @@ pub struct GeneratePortfolioReview {
     /// current shares WITH the provenance label (§2.5/§8, `BUDGET-AI-1`); when
     /// `None` the legacy `Uploaded`-only assembly runs (older tests / no DRIP).
     drip: Option<Arc<crate::portfolio_drip::DripCatchUpService>>,
+    /// Same-day company news (Phase 7). When present, the snapshot carries up
+    /// to [`MAX_HEADLINES_PER_TICKER`] headlines per market-priced holding as
+    /// non-citable context; when `None` (mock mode, tests) it carries none.
+    news: Option<Arc<dyn NewsSource>>,
 }
 
 impl GeneratePortfolioReview {
@@ -73,7 +133,16 @@ impl GeneratePortfolioReview {
             review_runs,
             uow,
             drip: None,
+            news: None,
         }
+    }
+
+    /// Wire a news source: the review then sees today's (and yesterday's)
+    /// headlines for each market-priced holding.
+    #[must_use]
+    pub fn with_news(mut self, news: Arc<dyn NewsSource>) -> Self {
+        self.news = Some(news);
+        self
     }
 
     /// Wire the DRIP catch-up engine onto the use-case (P7.4): the grounding
@@ -135,7 +204,7 @@ impl GeneratePortfolioReview {
         // (P7.4), assemble through it so the review reconciles against the
         // ESTIMATED current shares + provenance label (§2.5/§8); otherwise the
         // legacy `Uploaded`-only assembly.
-        let snapshot = if let Some(drip) = &self.drip {
+        let mut snapshot = if let Some(drip) = &self.drip {
             crate::portfolio_snapshot::assemble_snapshot_with_drip(
                 user_id,
                 positions,
@@ -150,6 +219,11 @@ impl GeneratePortfolioReview {
                 .await
                 .map_err(|e| ServiceError::AdvisorTransport(e.to_string()))?
         };
+
+        // 3b. Same-day news for the market-priced holdings (non-citable context).
+        if let Some(news) = &self.news {
+            snapshot.news = same_day_news(news.as_ref(), &snapshot, now).await;
+        }
 
         // 4. The model call, latency-measured.
         let started = Instant::now();

@@ -752,7 +752,7 @@ impl PortfolioState {
         // Wire the DRIP catch-up engine so the AI review grounds against the
         // ESTIMATED current shares WITH the provenance label (§2.5/§8,
         // `BUDGET-AI-1`).
-        Ok(budget_app_services::GeneratePortfolioReview::new(
+        let service = budget_app_services::GeneratePortfolioReview::new(
             positions,
             balances,
             Arc::clone(&self.market),
@@ -760,7 +760,15 @@ impl PortfolioState {
             Arc::clone(&self.review_runs),
             Arc::clone(&self.uow),
         )
-        .with_drip(Arc::clone(&self.drip)))
+        .with_drip(Arc::clone(&self.drip));
+        // Same-day news (Phase 7) only on the real path: the mock path makes no
+        // network calls. It reads the same Finnhub key as the quotes.
+        Ok(match &self.advisor_mode {
+            PortfolioAdvisorMode::Mock => service,
+            PortfolioAdvisorMode::Real { vault } => service.with_news(Arc::new(
+                budget_infrastructure::FinnhubNews::new(Arc::clone(vault)),
+            )),
+        })
     }
 
     /// Wire the production `PortfolioState` from independent live `SeaORM`

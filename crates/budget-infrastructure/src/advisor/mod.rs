@@ -24,6 +24,7 @@ pub mod gemini;
 pub mod mock;
 pub mod trade_intake;
 pub mod triage;
+pub mod web_research;
 pub(crate) mod wire;
 
 pub use assistant::{
@@ -41,6 +42,9 @@ pub use triage::{
     TriagePromptCategory, TriagePromptFund, TriagePromptOpenPending, TriagePromptRow,
     TriageSuggestion, TriageSuggestionBatch, normalize_merchant_key, suggest_triage_heuristic,
     suggest_triage_heuristic_with_history, validate_pending_matches,
+};
+pub use web_research::{
+    GeminiWebResearch, HoldingMove, MAX_RESEARCHED_MOVES, WebResearch, WebSource,
 };
 
 /// Whether a Gemini HTTP status code represents a transient overload/outage
@@ -291,6 +295,7 @@ mod no_fabrication_tests {
         ("gemini.rs", include_str!("gemini.rs")),
         ("trade_intake.rs", include_str!("trade_intake.rs")),
         ("triage.rs", include_str!("triage.rs")),
+        ("web_research.rs", include_str!("web_research.rs")),
     ];
 
     #[test]
