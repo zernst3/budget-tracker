@@ -4,7 +4,7 @@
 //!
 //! ## Model
 //!
-//! Every signed-in page (Ledger, Pending, Portfolio, Settings) is a window,
+//! Every signed-in page (Ledger, Cash flow, Pending, Portfolio, Settings) is a window,
 //! named by a [`WindowId`]. The URL says which window has focus: `/budget`
 //! focuses the Ledger window, and `/desktop` is the bare desktop with no window
 //! in front. [`DesktopState`] holds the rest:
@@ -52,6 +52,8 @@ pub const STORAGE_KEY: &str = "budget.desktop.windows";
 pub enum WindowId {
     /// `/budget`.
     Ledger,
+    /// `/cash-flow`.
+    CashFlow,
     /// `/pending`.
     Pending,
     /// `/portfolio`.
@@ -62,13 +64,20 @@ pub enum WindowId {
 
 impl WindowId {
     /// Every window, in Start-menu order.
-    pub const ALL: [Self; 4] = [Self::Ledger, Self::Pending, Self::Portfolio, Self::Settings];
+    pub const ALL: [Self; 5] = [
+        Self::Ledger,
+        Self::CashFlow,
+        Self::Pending,
+        Self::Portfolio,
+        Self::Settings,
+    ];
 
     /// The stable name used in storage.
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
             Self::Ledger => "ledger",
+            Self::CashFlow => "cash-flow",
             Self::Pending => "pending",
             Self::Portfolio => "portfolio",
             Self::Settings => "settings",
@@ -86,6 +95,7 @@ impl WindowId {
     pub const fn route(self) -> Route {
         match self {
             Self::Ledger => Route::LedgerView {},
+            Self::CashFlow => Route::CashFlowView {},
             Self::Pending => Route::PendingView {},
             Self::Portfolio => Route::PortfolioReviewView {},
             Self::Settings => Route::AccountView {},
@@ -97,6 +107,7 @@ impl WindowId {
     pub const fn from_route(route: &Route) -> Option<Self> {
         match route {
             Route::LedgerView {} => Some(Self::Ledger),
+            Route::CashFlowView {} => Some(Self::CashFlow),
             Route::PendingView {} => Some(Self::Pending),
             Route::PortfolioReviewView {} => Some(Self::Portfolio),
             Route::AccountView {} => Some(Self::Settings),
@@ -109,6 +120,7 @@ impl WindowId {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ledger => "Ledger",
+            Self::CashFlow => "Cash flow",
             Self::Pending => "Pending",
             Self::Portfolio => "Portfolio",
             Self::Settings => "Settings",
@@ -120,6 +132,7 @@ impl WindowId {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::Ledger => "This month's budget and transactions",
+            Self::CashFlow => "Bank balances, money in and out, after pending",
             Self::Pending => "Triage new and pending charges",
             Self::Portfolio => "Accounts, holdings and net worth",
             Self::Settings => "Budget, passkeys and backups",
@@ -131,6 +144,7 @@ impl WindowId {
     pub const fn glyph(self) -> &'static str {
         match self {
             Self::Ledger => "📒",
+            Self::CashFlow => "💵",
             Self::Pending => "📥",
             Self::Portfolio => "📈",
             Self::Settings => "⚙️",

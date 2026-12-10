@@ -64,6 +64,7 @@ mod m0021_transaction_local_name;
 mod m0022_retirement_goals;
 mod m0023_investment_account_profiles;
 mod m0024_account_value_snapshots;
+mod m0025_cash_balance_available;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -99,6 +100,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0022_retirement_goals::Migration),
             Box::new(m0023_investment_account_profiles::Migration),
             Box::new(m0024_account_value_snapshots::Migration),
+            Box::new(m0025_cash_balance_available::Migration),
         ]
     }
 }
