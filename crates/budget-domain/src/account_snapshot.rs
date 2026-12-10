@@ -101,6 +101,25 @@ pub trait AccountSnapshotRepository: Send + Sync {
         user_id: UserId,
         since: NaiveDate,
     ) -> Result<Vec<AccountValueSnapshot>, RepositoryError>;
+
+    /// Every snapshot on the user's most recent snapshot day (the latest
+    /// value of each account the app knew that day); empty with none.
+    ///
+    /// The default reads all history and is meant for test doubles; Postgres
+    /// overrides it with one indexed query.
+    async fn latest_day(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<AccountValueSnapshot>, RepositoryError> {
+        let all = self.list_since(user_id, NaiveDate::MIN).await?;
+        let Some(last) = all.iter().map(|s| s.snapshot_date).max() else {
+            return Ok(Vec::new());
+        };
+        Ok(all
+            .into_iter()
+            .filter(|s| s.snapshot_date == last)
+            .collect())
+    }
 }
 
 /// The basis of one priced holding.
