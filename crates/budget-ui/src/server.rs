@@ -98,7 +98,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         let mut opts = ConnectOptions::new(database_url.clone());
         opts.max_connections(5)
             .min_connections(0)
-            .idle_timeout(std::time::Duration::from_secs(60));
+            .idle_timeout(std::time::Duration::from_mins(1));
         Database::connect(opts)
     };
 
