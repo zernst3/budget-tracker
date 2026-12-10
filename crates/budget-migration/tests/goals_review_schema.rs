@@ -28,8 +28,6 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statemen
 
 /// Migrations up to and including m0021, the last one before this change.
 const MIGRATIONS_BEFORE_GOALS: u32 = 21;
-/// The three this change adds (m0022, m0023, m0024).
-const GOALS_MIGRATIONS: u32 = 3;
 
 const USER_ID: &str = "00000000-0000-4000-8000-000000000001";
 const ACCOUNT_ID: &str = "00000000-0000-4000-8000-0000000000a1";
@@ -242,8 +240,12 @@ async fn goals_schema_applies_on_top_of_m0021_and_rolls_back() {
     check_profiles_table(&db).await;
     check_snapshots_table(&db).await;
 
-    // Reversible: the three roll back cleanly, leaving m0021's tables.
-    Migrator::down(&db, Some(GOALS_MIGRATIONS))
+    // Reversible: everything after m0021 (m0022-m0024, plus any later
+    // migration such as m0025) rolls back cleanly, leaving m0021's tables.
+    let after_m0021 = u32::try_from(Migrator::migrations().len())
+        .unwrap_or_else(|e| panic!("migration count: {e}"))
+        - MIGRATIONS_BEFORE_GOALS;
+    Migrator::down(&db, Some(after_m0021))
         .await
         .unwrap_or_else(|e| panic!("down the goals migrations: {e}"));
     assert!(!table_exists(&db, "retirement_goals").await);
