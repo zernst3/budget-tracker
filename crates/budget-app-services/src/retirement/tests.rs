@@ -81,7 +81,7 @@ impl PlaidItemRepository for FakeAccounts {
 }
 
 #[derive(Default)]
-struct FakeGoals(Mutex<Option<RetirementGoals>>);
+pub(crate) struct FakeGoals(pub(crate) Mutex<Option<RetirementGoals>>);
 
 #[async_trait]
 impl RetirementGoalsRepository for FakeGoals {
@@ -95,7 +95,7 @@ impl RetirementGoalsRepository for FakeGoals {
 }
 
 #[derive(Default)]
-struct FakeProfiles(Mutex<Vec<InvestmentAccountProfile>>);
+pub(crate) struct FakeProfiles(pub(crate) Mutex<Vec<InvestmentAccountProfile>>);
 
 #[async_trait]
 impl InvestmentAccountProfileRepository for FakeProfiles {
@@ -120,7 +120,7 @@ impl InvestmentAccountProfileRepository for FakeProfiles {
     }
 }
 
-struct FakePositions(Vec<Position>);
+pub(crate) struct FakePositions(pub(crate) Vec<Position>);
 
 #[async_trait]
 impl PositionSource for FakePositions {
@@ -146,7 +146,7 @@ pub(crate) fn account(user_id: UserId, name: &str, inst: &str, mask: &str) -> Ac
     }
 }
 
-fn position(user_id: UserId, label: &str, sym: &str) -> Position {
+pub(crate) fn position(user_id: UserId, label: &str, sym: &str) -> Position {
     let now = Utc::now();
     Position {
         id: PositionId::generate(),

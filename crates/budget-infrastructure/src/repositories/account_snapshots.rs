@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict, Query};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
 };
@@ -77,6 +77,28 @@ impl AccountSnapshotRepository for PostgresAccountSnapshotRepository {
             .filter(e::Column::UserId.eq(user_id.value()))
             .filter(e::Column::SnapshotDate.gte(since))
             .order_by_asc(e::Column::SnapshotDate)
+            .order_by_asc(e::Column::AccountLabel)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        Ok(models.into_iter().map(mapper::model_to_domain).collect())
+    }
+
+    async fn latest_day(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<AccountValueSnapshot>, RepositoryError> {
+        // One statement: `snapshot_date = (SELECT max(snapshot_date) ... )`,
+        // both halves served by the UNIQUE (user_id, account_label,
+        // snapshot_date) index (SQL-DB-INDEX-2).
+        let latest = Query::select()
+            .expr(Expr::col(e::Column::SnapshotDate).max())
+            .from(e::Entity)
+            .and_where(Expr::col(e::Column::UserId).eq(user_id.value()))
+            .to_owned();
+        let models = e::Entity::find()
+            .filter(e::Column::UserId.eq(user_id.value()))
+            .filter(e::Column::SnapshotDate.in_subquery(latest))
             .order_by_asc(e::Column::AccountLabel)
             .all(&self.db)
             .await
