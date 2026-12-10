@@ -121,8 +121,16 @@ pub struct CashAccountRow {
     pub account_id: Option<AccountId>,
     /// The posted balance; `None` when no balance is on file.
     pub posted: Option<Money>,
-    /// Pending money out, as a positive amount.
+    /// Pending money out that is not yet in the bank's balance, as a positive
+    /// amount: what "after pending clears" subtracts. With a bank "available"
+    /// figure at or below posted it is `posted - available` (the bank's own
+    /// holds), so a charge the bank has already taken out is not subtracted a
+    /// second time while Plaid still lists it as pending. Otherwise it is
+    /// [`Self::pending_out_listed`].
     pub pending_out: Money,
+    /// The open pending rows' money out on this account, as a positive amount,
+    /// whether or not the bank's balance already includes them.
+    pub pending_out_listed: Money,
     /// Pending money in, as a positive amount. Shown, never counted.
     pub pending_in: Money,
     /// The available figure; `None` when no balance is on file.
@@ -439,23 +447,34 @@ fn account_row(account: &CashAccount, open_pending: &[Transaction]) -> CashAccou
     }
     let balance = account.balance.as_ref();
     let posted = balance.map(|b| b.posted);
-    let (available, available_source) = match balance {
+    let pending_out_listed = pending_out;
+    let (available, available_source, pending_out) = match balance {
         Some(b) => match b.bank_available {
-            Some(bank) => (Some(bank), Some(AvailableSource::Bank)),
+            // The bank's figure already nets the charges it has taken out or
+            // is holding. Plaid's pending list can lag the balance by hours
+            // (a charge posts at the bank, the balance drops, the row still
+            // says pending), so trust the bank's holds rather than the list.
+            // Above posted (an overdraft line) it says nothing about holds.
+            Some(bank) if bank <= b.posted => {
+                (Some(bank), Some(AvailableSource::Bank), b.posted - bank)
+            }
+            Some(bank) => (Some(bank), Some(AvailableSource::Bank), pending_out),
             // Pending inflows are never added (income is not counted ahead
             // of cash), so the computed figure only subtracts.
             None => (
                 Some(b.posted - pending_out),
                 Some(AvailableSource::Computed),
+                pending_out,
             ),
         },
-        None => (None, None),
+        None => (None, None, pending_out),
     };
     CashAccountRow {
         label: account.label.clone(),
         account_id: account.account_id,
         posted,
         pending_out,
+        pending_out_listed,
         pending_in,
         available,
         available_source,

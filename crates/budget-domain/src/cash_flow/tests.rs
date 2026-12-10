@@ -170,6 +170,12 @@ fn available_uses_the_bank_figure_else_posted_minus_pending_out() {
     let bank = &report.accounts[0];
     assert_eq!(bank.available, Some(Money::from_minor(90_000)));
     assert_eq!(bank.available_source, Some(AvailableSource::Bank));
+    assert_eq!(
+        bank.pending_out,
+        Money::from_minor(10_000),
+        "the bank's own holds"
+    );
+    assert_eq!(bank.pending_out_listed, Money::from_minor(1_000));
 
     let computed = &report.accounts[1];
     assert_eq!(computed.available, Some(Money::from_minor(43_000)));
@@ -326,6 +332,39 @@ fn system_rows_placeholders_and_card_purchases_are_not_bank_cash() {
         report.after_pending.expected_cash,
         Money::from_minor(100_000),
         "an expected placeholder and a pending card charge do not touch bank cash"
+    );
+}
+
+#[test]
+fn a_charge_the_bank_already_took_out_is_not_subtracted_twice() {
+    // The bank posted the charges (available == posted) but Plaid's list still
+    // says pending: expected cash is the bank's figure, not posted minus them.
+    let chk = AccountId::generate();
+    let open = vec![pending(Some(chk), -40_000), pending(Some(chk), -20_000)];
+    let report = build_cash_flow(&[checking(chk, 300_000, Some(300_000))], &[], &open);
+    let row = &report.accounts[0];
+    assert_eq!(row.pending_out, Money::ZERO);
+    assert_eq!(row.pending_out_listed, Money::from_minor(60_000));
+    assert_eq!(report.totals.pending_out, Money::ZERO);
+    let ap = &report.after_pending;
+    assert_eq!(ap.pending_out, Money::ZERO);
+    assert_eq!(ap.expected_cash, Money::from_minor(300_000));
+}
+
+#[test]
+fn a_bank_figure_above_posted_falls_back_to_the_listed_pending() {
+    // An overdraft line can lift "available" above posted; it says nothing
+    // about holds, so the listed pending money out is still subtracted.
+    let chk = AccountId::generate();
+    let report = build_cash_flow(
+        &[checking(chk, 100_000, Some(150_000))],
+        &[],
+        &[pending(Some(chk), -2_500)],
+    );
+    assert_eq!(report.accounts[0].pending_out, Money::from_minor(2_500));
+    assert_eq!(
+        report.after_pending.expected_cash,
+        Money::from_minor(97_500)
     );
 }
 
