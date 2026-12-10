@@ -155,6 +155,23 @@ fn an_unpriced_holding_is_left_out_and_marks_the_value_partial() {
     );
 }
 
+#[test]
+fn an_account_with_nothing_priced_and_no_cash_is_not_recorded() {
+    // Its value is unknown; a stored 0.00 would read as a real value later.
+    let snap = snapshot(
+        vec![
+            priced("401k", "NOPRICE", None, None),
+            priced("Brokerage", "VTI", Some(10_000), Some("finnhub")),
+        ],
+        vec![cash("Cash only", 2_500)],
+    );
+    let labels: Vec<String> = account_values(&snap)
+        .into_iter()
+        .map(|v| v.account_label)
+        .collect();
+    assert_eq!(labels, vec!["Brokerage".to_owned(), "Cash only".to_owned()]);
+}
+
 fn account(name: &str, institution: Option<&str>, mask: Option<&str>) -> Account {
     Account {
         id: AccountId::generate(),

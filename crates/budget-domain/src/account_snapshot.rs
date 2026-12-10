@@ -124,30 +124,46 @@ pub fn position_basis(pp: &PricedPosition) -> AccountValueBasis {
 /// One [`AccountValue`] per account label in `snapshot`, sorted by label:
 /// the label's priced holdings plus its cash balances. An unpriced holding
 /// adds nothing to the value and marks the account [`AccountValueBasis::Partial`].
+///
+/// An account with NO priced holding and no cash balance is left out: its
+/// value is unknown, and a stored 0.00 would read as a real value later.
 #[must_use]
 pub fn account_values(snapshot: &PortfolioSnapshot) -> Vec<AccountValue> {
-    let mut by_label: BTreeMap<&str, (Money, AccountValueBasis)> = BTreeMap::new();
+    struct Acc {
+        value: Money,
+        basis: AccountValueBasis,
+        known: bool,
+    }
+    let fresh = || Acc {
+        value: Money::ZERO,
+        basis: AccountValueBasis::Reported,
+        known: false,
+    };
+    let mut by_label: BTreeMap<&str, Acc> = BTreeMap::new();
     for pp in &snapshot.positions {
         let entry = by_label
             .entry(pp.position.account_label.as_str())
-            .or_insert((Money::ZERO, AccountValueBasis::Reported));
+            .or_insert_with(fresh);
         if let Some(mv) = pp.market_value {
-            entry.0 += mv;
+            entry.value += mv;
+            entry.known = true;
         }
-        entry.1 = entry.1.max(position_basis(pp));
+        entry.basis = entry.basis.max(position_basis(pp));
     }
     for cb in &snapshot.cash_balances {
         let entry = by_label
             .entry(cb.account_label.as_str())
-            .or_insert((Money::ZERO, AccountValueBasis::Reported));
-        entry.0 += cb.balance;
+            .or_insert_with(fresh);
+        entry.value += cb.balance;
+        entry.known = true;
     }
     by_label
         .into_iter()
-        .map(|(label, (value, basis))| AccountValue {
+        .filter(|(_, acc)| acc.known)
+        .map(|(label, acc)| AccountValue {
             account_label: label.to_owned(),
-            value: value.round_to_cents(),
-            basis,
+            value: acc.value.round_to_cents(),
+            basis: acc.basis,
         })
         .collect()
 }
