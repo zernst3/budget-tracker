@@ -572,7 +572,7 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                                     ),
                                     PlaidAccountLink {
                                         plaid_account_id: &acct.account_id,
-                                        plaid_item_id: item.id,
+                                        plaid_item_id: Some(item.id),
                                         item_masks: &item_masks,
                                     },
                                 )
@@ -700,6 +700,33 @@ pub async fn sync_plaid_vault_accounts() -> Result<PlaidVaultSyncResultDto, Serv
                             .iter()
                             .filter_map(|a| a.mask.as_deref())
                             .collect();
+                        // Give every brokerage / 401(k) account a local account
+                        // record, as the Transactions branch does for banks, so the
+                        // goals review can attach an account profile to it (owner
+                        // decision 2026-12-10, option (a)). The record is named like
+                        // the holdings' label ("Fidelity ••••5207"), which is how
+                        // `account_for_label` links positions and snapshots to it.
+                        if let Some(acct_repo) = triage.as_ref().and_then(|t| t.accounts.as_deref())
+                        {
+                            for acct in &resp.accounts {
+                                let _ = resolve_or_create_plaid_account(
+                                    acct_repo,
+                                    user.id(),
+                                    &inst_name,
+                                    acct.mask.as_deref(),
+                                    map_plaid_account_type(
+                                        &acct.account_type,
+                                        acct.subtype.as_deref(),
+                                    ),
+                                    PlaidAccountLink {
+                                        plaid_account_id: &acct.account_id,
+                                        plaid_item_id: None,
+                                        item_masks: &item_masks,
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                         let sec_map: HashMap<&str, _> = resp
                             .securities
                             .iter()
@@ -930,7 +957,11 @@ fn map_plaid_account_type(
 #[cfg(feature = "server")]
 struct PlaidAccountLink<'a> {
     plaid_account_id: &'a str,
-    plaid_item_id: budget_domain::ids::PlaidItemId,
+    /// The local `plaid_items` row, when this token has one. Transactions tokens
+    /// register one (the sync cursor's home); Investments tokens do not, so their
+    /// accounts are linked by Plaid account id only and an existing item link is
+    /// never cleared.
+    plaid_item_id: Option<budget_domain::ids::PlaidItemId>,
     /// Every account mask at the same login (this Item), including this one.
     item_masks: &'a [&'a str],
 }
@@ -986,12 +1017,15 @@ async fn resolve_or_create_plaid_account(
     };
 
     if let Some(found) = already_linked.or_else(by_mask) {
-        if found.plaid_account_id.as_deref() != Some(link.plaid_account_id)
-            || found.plaid_item_id != Some(link.plaid_item_id)
-        {
+        let item_changed = link
+            .plaid_item_id
+            .is_some_and(|id| found.plaid_item_id != Some(id));
+        if found.plaid_account_id.as_deref() != Some(link.plaid_account_id) || item_changed {
             let mut linked = found.clone();
             linked.plaid_account_id = Some(link.plaid_account_id.to_owned());
-            linked.plaid_item_id = Some(link.plaid_item_id);
+            if let Some(id) = link.plaid_item_id {
+                linked.plaid_item_id = Some(id);
+            }
             accounts.save_account(&linked, None).await.ok()?;
         }
         return Some(found.id);
@@ -1004,7 +1038,7 @@ async fn resolve_or_create_plaid_account(
         name,
         account_type,
         plaid_account_id: Some(link.plaid_account_id.to_owned()),
-        plaid_item_id: Some(link.plaid_item_id),
+        plaid_item_id: link.plaid_item_id,
         institution_name: Some(institution.to_owned()),
         account_mask: clean_mask.map(str::to_owned),
     };
@@ -1343,5 +1377,172 @@ mod tests {
             assert_eq!(t.as_str(), "SPINDEXTRU");
             assert!(synthetic);
         }
+    }
+}
+
+/// Account records for Plaid accounts (`resolve_or_create_plaid_account`),
+/// including Investments tokens, which have no local `plaid_items` row.
+#[cfg(all(test, feature = "server"))]
+mod account_link_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use budget_domain::account::Account;
+    use budget_domain::account_snapshot::account_for_label;
+    use budget_domain::enums::AccountType;
+    use budget_domain::error::RepositoryError;
+    use budget_domain::ids::{AccountId, PlaidItemId, UserId};
+    use budget_domain::plaid_item::PlaidItem;
+    use budget_domain::repositories::PlaidItemRepository;
+    use budget_domain::uow::UnitOfWork;
+
+    use super::{PlaidAccountLink, format_plaid_account_label, resolve_or_create_plaid_account};
+
+    /// Accounts kept in memory; `save_account` inserts or replaces by id.
+    #[derive(Default)]
+    struct MemAccounts(Mutex<Vec<Account>>);
+
+    #[async_trait]
+    impl PlaidItemRepository for MemAccounts {
+        async fn find_by_id(&self, _id: PlaidItemId) -> Result<Option<PlaidItem>, RepositoryError> {
+            Ok(None)
+        }
+        async fn list_for_user(&self, _u: UserId) -> Result<Vec<PlaidItem>, RepositoryError> {
+            Ok(vec![])
+        }
+        async fn get_sync_cursor(
+            &self,
+            _id: PlaidItemId,
+        ) -> Result<Option<String>, RepositoryError> {
+            Ok(None)
+        }
+        async fn update_sync_cursor(
+            &self,
+            _id: PlaidItemId,
+            _c: &str,
+            _uow: Option<&dyn UnitOfWork>,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn save(
+            &self,
+            _i: &PlaidItem,
+            _u: Option<&dyn UnitOfWork>,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn list_accounts(&self, user_id: UserId) -> Result<Vec<Account>, RepositoryError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| a.user_id == user_id)
+                .cloned()
+                .collect())
+        }
+        async fn find_account(&self, id: AccountId) -> Result<Option<Account>, RepositoryError> {
+            Ok(self.0.lock().unwrap().iter().find(|a| a.id == id).cloned())
+        }
+        async fn find_account_by_plaid_id(
+            &self,
+            p: &str,
+        ) -> Result<Option<Account>, RepositoryError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|a| a.plaid_account_id.as_deref() == Some(p))
+                .cloned())
+        }
+        async fn save_account(
+            &self,
+            a: &Account,
+            _u: Option<&dyn UnitOfWork>,
+        ) -> Result<(), RepositoryError> {
+            let mut all = self.0.lock().unwrap();
+            all.retain(|x| x.id != a.id);
+            all.push(a.clone());
+            Ok(())
+        }
+    }
+
+    fn link<'a>(plaid_account_id: &'a str, item: Option<PlaidItemId>) -> PlaidAccountLink<'a> {
+        PlaidAccountLink {
+            plaid_account_id,
+            plaid_item_id: item,
+            item_masks: &["5207"],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_investments_account_gets_a_record_its_holdings_label_resolves_to() {
+        let repo = MemAccounts::default();
+        let user = UserId::generate();
+        let id = resolve_or_create_plaid_account(
+            &repo,
+            user,
+            "Fidelity",
+            Some("5207"),
+            AccountType::Investment,
+            link("plaid-acct-401k", None),
+        )
+        .await
+        .expect("created");
+
+        let all = repo.list_accounts(user).await.unwrap();
+        assert_eq!(all.len(), 1);
+        let rec = &all[0];
+        assert_eq!(rec.id, id);
+        assert_eq!(rec.account_type, AccountType::Investment);
+        assert_eq!(rec.plaid_account_id.as_deref(), Some("plaid-acct-401k"));
+        assert_eq!(
+            rec.plaid_item_id, None,
+            "Investments tokens have no plaid_items row"
+        );
+
+        // The holdings' label is what positions and snapshots carry; the goals
+        // review links it to this record by that label.
+        let label = format_plaid_account_label("Fidelity", "Ss Trgt Ret 2060 P", Some("5207"));
+        assert_eq!(account_for_label(&label, &all).map(|a| a.id), Some(id));
+    }
+
+    #[tokio::test]
+    async fn a_second_sync_reuses_the_record_and_keeps_an_existing_item_link() {
+        let repo = MemAccounts::default();
+        let user = UserId::generate();
+        let item = PlaidItemId::generate();
+        let first = resolve_or_create_plaid_account(
+            &repo,
+            user,
+            "Fidelity",
+            Some("5207"),
+            AccountType::Investment,
+            link("plaid-acct-401k", Some(item)),
+        )
+        .await
+        .unwrap();
+        let again = resolve_or_create_plaid_account(
+            &repo,
+            user,
+            "Fidelity",
+            Some("5207"),
+            AccountType::Investment,
+            link("plaid-acct-401k", None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first, again);
+        let all = repo.list_accounts(user).await.unwrap();
+        assert_eq!(all.len(), 1, "no duplicate record");
+        assert_eq!(
+            all[0].plaid_item_id,
+            Some(item),
+            "None never clears an item link"
+        );
     }
 }
