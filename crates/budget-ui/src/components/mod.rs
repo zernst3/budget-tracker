@@ -14,14 +14,19 @@
 //!   ([`KeyColumnsToggle`]) and its cross-tree context: collapses wide tables to
 //!   their essential columns.
 //!
+//! - [`confirm_dialog`] — [`ConfirmDialog`], the XP-styled confirm / cancel
+//!   dialog (Escape, Cancel and a tap outside all cancel; only Confirm acts).
+//!
 //! [`webauthn`] is not a visual primitive but the client-side `WebAuthn` ceremony
 //! bridge (`navigator.credentials` via `document::eval`, `RUST-DIOXUS-15`): the
 //! reusable, view-agnostic glue the login + budget views call to run the passkey
 //! register / authenticate ceremonies in the browser.
 
+pub mod confirm_dialog;
 pub mod key_columns;
 pub mod nav;
 pub mod webauthn;
 
+pub use confirm_dialog::ConfirmDialog;
 pub use key_columns::{KeyColumnsToggle, OPTIONAL_COL, use_key_columns};
 pub use nav::NavBar;

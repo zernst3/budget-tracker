@@ -1189,6 +1189,29 @@ body {
   background: #f8fafc;
 }
 
+/* ----- Confirm dialog (components/confirm_dialog.rs) ----- */
+.confirm-dialog {
+  width: min(480px, calc(100vw - 2rem));
+}
+
+.confirm-dialog__lead {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.confirm-dialog__heading {
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.confirm-dialog__list {
+  margin: -0.55rem 0 0;
+  padding-left: 1.25rem;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
 .csv-dropzone {
   width: 100%;
   box-sizing: border-box;
