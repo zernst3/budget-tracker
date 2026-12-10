@@ -35,6 +35,7 @@ pub mod repositories;
 pub mod snaptrade;
 pub mod uow;
 pub mod upsert;
+pub mod xlsx_export;
 
 // Re-export the concrete repository impls + the unit-of-work primitive at the
 // crate root so the application edge wires them without deep paths.
@@ -43,7 +44,9 @@ pub use lunch_money::{
     LunchMoneyTransaction, parse_lunch_money_plaid_accounts_json,
     parse_lunch_money_transactions_json,
 };
+pub use repositories::account_snapshots::PostgresAccountSnapshotRepository;
 pub use repositories::budgets::PostgresBudgetRepository;
+pub use repositories::data_export::PostgresDataExportRepository;
 pub use repositories::data_source_modes::PostgresDataSourceModeRepository;
 pub use repositories::dividend_events::PostgresDividendEventCache;
 pub use repositories::drip_applications::PostgresDripApplicationRepository;
@@ -54,6 +57,9 @@ pub use repositories::login_challenges::PostgresLoginChallengeRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;
 pub use repositories::plaid_items::PostgresPlaidItemRepository;
+pub use repositories::retirement::{
+    PostgresInvestmentAccountProfileRepository, PostgresRetirementGoalsRepository,
+};
 pub use repositories::review_runs::PostgresReviewRunRepository;
 pub use repositories::transactions::PostgresTransactionRepository;
 pub use repositories::users::PostgresUserRepository;

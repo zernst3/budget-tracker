@@ -1256,7 +1256,8 @@ pub(crate) fn unexplained_moves(
         let ticker = pp.position.ticker.as_str();
         let Some(q) = pp.quote.as_ref() else { continue };
         let live = matches!(&q.provenance,
-            PriceProvenance::Market { source } if source != "plaid" && source != "sp500_proxy");
+            PriceProvenance::Market { source } if source != "plaid"
+                && source != budget_domain::account_snapshot::SP500_PROXY_SOURCE);
         let Some(pct) = q.daily_change_pct else {
             continue;
         };
@@ -2043,6 +2044,13 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
         std::collections::BTreeMap::new()
     };
 
+    // Save today's per-account values, once a day (stage 2 of
+    // `docs/PORTFOLIO_REVIEW_REDESIGN.md`). Piggy-backs on this visit rather
+    // than a timer, so an idle app lets the database sleep; after the first
+    // call of the day it is an in-memory check, and the write itself runs in
+    // the background (`RUST-DOMAIN-5`).
+    crate::services::retirement_goals::record_daily_account_snapshot(&snapshot).await;
+
     Ok(snapshot_to_dto_with_dividends(&snapshot, &trailing_divs))
 }
 
@@ -2173,7 +2181,7 @@ pub(crate) fn compute_fallback_proxy_quote(
         return PriceQuote {
             price: est_price,
             provenance: PriceProvenance::Market {
-                source: "sp500_proxy".to_owned(),
+                source: budget_domain::account_snapshot::SP500_PROXY_SOURCE.to_owned(),
             },
             as_of: sq.as_of,
             daily_change,

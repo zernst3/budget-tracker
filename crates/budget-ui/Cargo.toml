@@ -140,9 +140,9 @@ dioxus = { version = "0.7", default-features = false, features = [
 ] }
 
 # The chorale table library (Zach's own — dogfood). Published to crates.io
-# (0.2.1); chorale-dioxus is a Dioxus 0.7 adapter, so the versions line up.
-chorale-dioxus = "0.2.1"
-chorale-core = "0.2.1"
+# (0.3.0); chorale-dioxus is a Dioxus 0.7 adapter, so the versions line up.
+chorale-dioxus = "0.3.0"
+chorale-core = "0.3.0"
 
 # The domain crate is WASM-clean (no SeaORM/Axum), so it is safe on BOTH targets:
 # server functions return domain-shaped DTOs and the client renders them. Money

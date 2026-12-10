@@ -20,7 +20,9 @@ pub mod assistant;
 pub mod auth;
 pub mod backup;
 pub mod budget_settings;
+pub mod cash_flow;
 pub mod csv_import;
+pub mod data_export;
 pub mod data_source;
 mod health;
 pub mod ledger;
@@ -33,6 +35,7 @@ pub mod portfolio_csv;
 pub mod portfolio_intake;
 pub mod portfolio_payroll;
 pub mod portfolio_review;
+pub mod retirement_goals;
 pub mod signin;
 pub mod split_hold;
 pub mod triage;
@@ -57,7 +60,12 @@ pub use budget_settings::{
     get_budget_settings, restore_category, retire_category, save_category_setting,
     save_monthly_income, start_new_budget_version,
 };
+pub use cash_flow::{
+    AfterPendingDto, CashAccountDto, CashFlowDto, CashTotalsDto, FlowLineDto, FlowTxnDto,
+    get_cash_flow,
+};
 pub use csv_import::{CsvScanResultDto, UploadedCsvFileDto, scan_bank_csv_folder, upload_bank_csv};
+pub use data_export::{BACKUP_XLSX_PATH, download_backup_xlsx};
 pub use data_source::{DataSourceModesDto, get_data_source_modes, set_data_source_modes};
 pub use health::health;
 pub use ledger::{

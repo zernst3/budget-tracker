@@ -25,10 +25,12 @@
 //! `user_id`, and `delete` is `user_id`-scoped (`SPEC §9.1` defense in depth).
 
 use async_trait::async_trait;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 
 use budget_domain::RepositoryError;
+use budget_domain::cash_flow::CashAccountBalance;
 use budget_domain::ids::{PositionId, UserId};
+use budget_domain::money::Money;
 use budget_domain::portfolio::{
     CashBalance, CashBalanceSource, Position, PositionSource, UploadedPosition,
 };
@@ -365,6 +367,17 @@ impl CashBalanceSource for ManualCashBalanceSource {
 #[async_trait]
 impl CashBalanceRepository for ManualCashBalanceSource {
     async fn upsert(&self, user_id: UserId, balance: &CashBalance) -> Result<(), RepositoryError> {
+        // A balance written any other way than straight from a bank fetch
+        // carries no bank "available" figure: clear it (m0025).
+        self.upsert_with_available(user_id, balance, None).await
+    }
+
+    async fn upsert_with_available(
+        &self,
+        user_id: UserId,
+        balance: &CashBalance,
+        available: Option<Money>,
+    ) -> Result<(), RepositoryError> {
         // Resolve the natural-key row id: a balance is keyed by
         // `(user_id, account_label)`. Scoped to the CALLER'S `user_id`
         // (never `self.user_id` — this adapter is a shared, long-lived
@@ -381,9 +394,30 @@ impl CashBalanceRepository for ManualCashBalanceSource {
             .map_err(crate::error::map_db_err)?;
         let id = existing.map_or_else(uuid::Uuid::new_v4, |m| m.id);
 
-        let active =
-            cash_balances_mapper::to_active_model(id, user_id, balance, chrono::Utc::now());
+        let active = cash_balances_mapper::to_active_model(
+            id,
+            user_id,
+            balance,
+            available,
+            chrono::Utc::now(),
+        );
         crate::upsert::upsert::<cash_balances::Entity, _, _>(&self.db, active).await
+    }
+
+    async fn list_account_balances(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<CashAccountBalance>, RepositoryError> {
+        let models = cash_balances::Entity::find()
+            .filter(cash_balances::Column::UserId.eq(user_id.value()))
+            .order_by_asc(cash_balances::Column::AccountLabel)
+            .all(&self.db)
+            .await
+            .map_err(crate::error::map_db_err)?;
+        Ok(models
+            .into_iter()
+            .map(cash_balances_mapper::model_to_account_balance)
+            .collect())
     }
 }
 
@@ -516,6 +550,7 @@ mod tests {
             account_label: "Emergency Fund".to_owned(),
             balance: Decimal::new(500_000, 2),
             reserved: true,
+            available: None,
             created_at: fixed_now().into(),
             updated_at: fixed_now().into(),
         };
@@ -541,6 +576,7 @@ mod tests {
             account_label: "Checking".to_owned(),
             balance: Decimal::new(100_000, 2),
             reserved: false,
+            available: Some(Decimal::new(90_000, 2)),
             created_at: fixed_now().into(),
             updated_at: fixed_now().into(),
         };
@@ -561,6 +597,88 @@ mod tests {
             reserved: false,
         };
         assert!(repo.upsert(user_id, &balance).await.is_ok());
+    }
+
+    /// The upsert statement the mock connection recorded last, as text.
+    fn last_statement(repo: ManualCashBalanceSource) -> String {
+        let log = repo.db.into_transaction_log();
+        format!("{:?}", log.last().expect("a statement ran"))
+    }
+
+    fn exec_ok() -> MockExecResult {
+        MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_with_available_stores_the_bank_figure() {
+        let user_id = UserId::generate();
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([Vec::<cash_balances::Model>::new()])
+            .append_exec_results([exec_ok()])
+            .into_connection();
+        let repo = ManualCashBalanceSource::new(db, user_id);
+        let balance = CashBalance {
+            account_label: "Demo Bank ••••0001".to_owned(),
+            balance: Money::from_minor(123_456),
+            reserved: false,
+        };
+        repo.upsert_with_available(user_id, &balance, Some(Money::from_minor(98_765)))
+            .await
+            .unwrap();
+        let sql = last_statement(repo);
+        assert!(sql.contains("available"), "{sql}");
+        assert!(
+            sql.contains("Bool(Some(false)), Decimal(Some(987.65))"),
+            "the bank figure is written in the available slot: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_upsert_clears_a_stale_available() {
+        let user_id = UserId::generate();
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([Vec::<cash_balances::Model>::new()])
+            .append_exec_results([exec_ok()])
+            .into_connection();
+        let repo = ManualCashBalanceSource::new(db, user_id);
+        let balance = CashBalance {
+            account_label: "Demo Bank ••••0001".to_owned(),
+            balance: Money::from_minor(5_000),
+            reserved: false,
+        };
+        repo.upsert(user_id, &balance).await.unwrap();
+        let sql = last_statement(repo);
+        assert!(
+            sql.contains("Bool(Some(false)), Decimal(None)"),
+            "available is written as NULL, not left as it was: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_account_balances_maps_available_and_sync_time() {
+        let user_id = UserId::generate();
+        let model = cash_balances::Model {
+            id: Uuid::new_v4(),
+            user_id: user_id.value(),
+            account_label: "Demo Bank ••••0001".to_owned(),
+            balance: Decimal::new(100_000, 2),
+            reserved: false,
+            available: Some(Decimal::new(95_000, 2)),
+            created_at: fixed_now().into(),
+            updated_at: fixed_now().into(),
+        };
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([[model]])
+            .into_connection();
+        let repo = ManualCashBalanceSource::new(db, user_id);
+        let out = repo.list_account_balances(user_id).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].posted, Money::from_minor(100_000));
+        assert_eq!(out[0].bank_available, Some(Money::from_minor(95_000)));
+        assert_eq!(out[0].updated_at, fixed_now());
     }
 
     #[tokio::test]

@@ -46,14 +46,14 @@ use std::collections::HashMap;
 
 use chorale_core::{
     AggregatorKind, Alignment, CellValue, ColumnDef, ColumnId, CommittedEdit, CurrencyCode,
-    EditorKind, RenderKind, RowId, TableState,
+    EditorKind, PaginationMode, RenderKind, RowId, TableState, set_pagination_mode,
 };
 use chorale_dioxus::{Table, UseTableHandle, use_table};
 use dioxus::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::Route;
-use crate::components::{KeyColumnsToggle, NavBar, use_key_columns};
+use crate::components::{KeyColumnsToggle, NavBar, WindowControls, use_key_columns};
 use crate::services::{
     DayLedgerDto, EnvelopeCategoryDto, EnvelopeSummaryDto, InlineEditRequest, LedgerTransactionDto,
     MonthLedgerDto, delete_ledger_transaction, ensure_month, get_data_source_modes,
@@ -548,6 +548,7 @@ pub fn LedgerView() -> Element {
             NavBar { on_signout }
 
             main { class: "page-content",
+                WindowControls {}
                 h1 { class: "page-title", "Ledger" }
 
                 MonthNavBar {
@@ -940,10 +941,8 @@ fn LedgerTable(
     let name_to_id_for_detail = name_to_id.clone();
 
     let table: UseTableHandle<DayRow> = use_table(move || {
-        let mut s = TableState::new(day_rows.clone(), day_columns());
         // Never paginate the day list (a month is <= 31 days).
-        s.page_size = n_days.max(1);
-        s
+        show_every_row(TableState::new(day_rows.clone(), day_columns()), n_days)
     });
 
     if dto.days.is_empty() {
@@ -955,23 +954,29 @@ fn LedgerTable(
 
     rsx! {
         KeyColumnsToggle {}
-        Table {
-            handle: table,
-            sort_enabled: true,
-            // Master/detail (cheat-sheet §1): Callback receiving the parent
-            // DayRow by value; mounts the child transaction table.
-            detail_renderer: Callback::new(move |day: DayRow| {
-                let opts = opts_for_detail.clone();
-                let name_to_id = name_to_id_for_detail.clone();
-                rsx! {
-                    DayDetail {
-                        transactions: day.transactions.clone(),
-                        category_options: opts,
-                        name_to_id,
-                        on_mutated,
+        // `.ledger-days` is the hook app.css uses to pin each day's header row
+        // just below the day table's own header (the nested tables' sticky
+        // headers would otherwise both pin to `top: 0`), see "Ledger: nested
+        // sticky headers" in app.css.
+        div { class: "ledger-days",
+            Table {
+                handle: table,
+                sort_enabled: true,
+                // Master/detail (cheat-sheet §1): Callback receiving the parent
+                // DayRow by value; mounts the child transaction table.
+                detail_renderer: Callback::new(move |day: DayRow| {
+                    let opts = opts_for_detail.clone();
+                    let name_to_id = name_to_id_for_detail.clone();
+                    rsx! {
+                        DayDetail {
+                            transactions: day.transactions.clone(),
+                            category_options: opts,
+                            name_to_id,
+                            on_mutated,
+                        }
                     }
-                }
-            }),
+                }),
+            }
         }
     }
 }
@@ -1002,8 +1007,10 @@ fn DayDetail(
     let opts = category_options.clone();
 
     let table: UseTableHandle<TxnRow> = use_table(move || {
-        let mut s = TableState::new(txn_rows.clone(), txn_columns(opts.clone()));
-        s.page_size = n.max(1);
+        let mut s = show_every_row(
+            TableState::new(txn_rows.clone(), txn_columns(opts.clone())),
+            n,
+        );
         // Grouping ON: group the child table by category (cheat-sheet §2). The
         // amount column's Sum aggregator yields the per-category subtotal.
         s.grouping = vec![ColumnId("category")];
@@ -1292,6 +1299,40 @@ fn ledger_table_key(dto: &MonthLedgerDto) -> String {
         }
     }
     format!("{}-{}-{hash:016x}", dto.year, dto.month)
+}
+
+/// A ledger table shows every row at once: no pages, so no pager footer.
+///
+/// Chorale's infinite-scroll mode with one batch the size of the whole row set
+/// loads everything up front, and in that mode chorale draws no footer at all
+/// (a "Load more" line appears only if rows were left unloaded, which this
+/// batch size rules out). Owner decision 2026-12-11: ledger tables are never
+/// long enough to need paging. This replaced a CSS rule that hid the
+/// dead-end "‹ 1 ›" pager on each day's table.
+fn show_every_row<T: Clone>(mut state: TableState<T>, rows: usize) -> TableState<T> {
+    state.page_size = rows.max(1);
+    set_pagination_mode(&state, PaginationMode::InfiniteScroll)
+}
+
+#[cfg(test)]
+mod show_every_row_tests {
+    use chorale_core::{PaginationMode, TableState};
+
+    use super::show_every_row;
+
+    #[test]
+    fn every_row_is_loaded_and_nothing_is_left_to_page() {
+        let s: TableState<u32> = show_every_row(TableState::new(Vec::new(), Vec::new()), 37);
+        assert_eq!(s.pagination_mode, PaginationMode::InfiniteScroll);
+        assert_eq!(s.page_size, 37);
+        assert_eq!(s.loaded_row_count, 37);
+    }
+
+    #[test]
+    fn an_empty_table_still_gets_a_valid_batch() {
+        let s: TableState<u32> = show_every_row(TableState::new(Vec::new(), Vec::new()), 0);
+        assert_eq!(s.page_size, 1);
+    }
 }
 
 #[cfg(test)]

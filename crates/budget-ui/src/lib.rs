@@ -68,7 +68,9 @@ pub mod server;
 
 use dioxus::prelude::*;
 
-use views::{AccountView, LedgerView, Login, PendingView, PortfolioReviewView};
+use views::{
+    AccountView, CashFlowView, DesktopView, LedgerView, Login, PendingView, PortfolioReviewView,
+};
 
 /// The application route table.
 ///
@@ -81,9 +83,18 @@ pub enum Route {
     /// The login page — the only unauthenticated affordance.
     #[route("/")]
     Login {},
+    /// The empty XP desktop after sign-in: wallpaper, Start and the clock, with
+    /// no window open (`components::desktop`). Pages open from the Start menu
+    /// as windows.
+    #[route("/desktop")]
+    DesktopView {},
     /// The authenticated month-ledger view (`SPEC §7`).
     #[route("/budget")]
     LedgerView {},
+    /// The authenticated Cash flow page: bank balances, this month's cash
+    /// movement, and expected cash once pending charges clear (read-only).
+    #[route("/cash-flow")]
+    CashFlowView {},
     /// The authenticated Pending triage inbox + Pull (`SPEC §7`): the transaction
     /// intake screen where newly-pulled settled transactions get category +
     /// comment + one of the three `SPEC §4.9` treatments.
@@ -138,6 +149,8 @@ pub fn App() -> Element {
     // Phone-width "Key columns" setting (RUST-DIOXUS-4): one context for every
     // wide table. Its class on the root div drives the CSS column collapse.
     let key_cols = components::key_columns::use_key_columns_provider();
+    // The XP desktop's open windows (RUST-DIOXUS-4), restored on reload.
+    let _desktop = components::desktop::use_desktop_provider();
     let root_class = if (key_cols.enabled)() {
         components::key_columns::ROOT_CLASS
     } else {

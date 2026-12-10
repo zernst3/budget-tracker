@@ -145,6 +145,14 @@ uuid_newtype!(
     /// `BUDGET-ROLLOVER-INTEGRITY-1`).
     DripApplicationId
 );
+uuid_newtype!(
+    /// Identifies a [`crate::retirement::InvestmentAccountProfile`] (m0023).
+    InvestmentAccountProfileId
+);
+uuid_newtype!(
+    /// Identifies a [`crate::account_snapshot::AccountValueSnapshot`] (m0024).
+    AccountValueSnapshotId
+);
 
 #[cfg(test)]
 mod tests {

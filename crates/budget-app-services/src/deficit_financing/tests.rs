@@ -95,13 +95,13 @@ fn poisoned<T>(_e: std::sync::PoisonError<T>) -> RepositoryError {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct FundStore {
-    funds: Vec<Fund>,
-    obligations: Vec<RepaymentObligation>,
+pub(crate) struct FundStore {
+    pub(crate) funds: Vec<Fund>,
+    pub(crate) obligations: Vec<RepaymentObligation>,
 }
 
-struct FakeFundRepo {
-    store: Mutex<FundStore>,
+pub(crate) struct FakeFundRepo {
+    pub(crate) store: Mutex<FundStore>,
 }
 
 #[async_trait]
@@ -337,12 +337,12 @@ impl BudgetRepository for FakeBudgetRepo {
 }
 
 #[derive(Default)]
-struct TxnStore {
-    txns: Vec<Transaction>,
+pub(crate) struct TxnStore {
+    pub(crate) txns: Vec<Transaction>,
 }
 
-struct FakeTransactionRepo {
-    store: Mutex<TxnStore>,
+pub(crate) struct FakeTransactionRepo {
+    pub(crate) store: Mutex<TxnStore>,
 }
 
 impl FakeTransactionRepo {
@@ -460,12 +460,12 @@ impl TransactionRepository for FakeTransactionRepo {
 }
 
 #[derive(Default)]
-struct MonthStore {
-    months: Vec<Month>,
+pub(crate) struct MonthStore {
+    pub(crate) months: Vec<Month>,
 }
 
-struct FakeMonthRepo {
-    store: Mutex<MonthStore>,
+pub(crate) struct FakeMonthRepo {
+    pub(crate) store: Mutex<MonthStore>,
 }
 
 #[async_trait]

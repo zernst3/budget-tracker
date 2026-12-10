@@ -20,10 +20,13 @@
 //! get their own module and re-export through this root.
 
 pub mod account;
+pub mod account_snapshot;
 pub mod auth;
 pub mod budget;
 pub mod carryover;
+pub mod cash_flow;
 pub mod category;
+pub mod data_export;
 pub mod data_source;
 pub mod enums;
 pub mod error;
@@ -44,6 +47,8 @@ pub mod predicates;
 pub mod projections;
 pub mod repayment_obligation;
 pub mod repositories;
+pub mod retirement;
+pub mod trailing_cash_flow;
 pub mod transaction;
 pub mod uow;
 pub mod user;
@@ -60,6 +65,7 @@ pub use auth::{
 pub use budget::Budget;
 pub use carryover::{CarryoverCorrector, RowChange};
 pub use category::Category;
+pub use data_export::{DataExportRepository, ExportCell, ExportSheet};
 pub use data_source::DataSourceModes;
 pub use enums::{
     AccountType, Cadence, CategoryGrp, FundKind, IncomeKind, IncomeMode, MonthStatus,

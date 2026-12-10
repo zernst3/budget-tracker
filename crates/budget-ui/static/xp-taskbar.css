@@ -154,6 +154,17 @@
   white-space: nowrap;
 }
 
+/* Task buttons are real <button>s (they switch windows, they do not link). */
+button.taskbar__task {
+  margin: 0;
+  font-family: var(--xp-font);
+  line-height: 1.2;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
 .taskbar__task:hover {
   background: linear-gradient(to bottom, #75adfa 0%, #4f8ff6 12%, #4686f2 80%, #3a77e2 100%);
 }
@@ -427,6 +438,186 @@
   line-height: 1;
 }
 
+/* ===== Windows: title-bar buttons and the bare desktop =====================
+   components/desktop.rs. `WindowControls` is the first child of a page's
+   `main.page-content` (the window) and sits over the right end of its
+   `.page-title` bar: minimise (keeps the taskbar button) and close (removes
+   it). Both glyphs are drawn here in CSS, not taken from any operating
+   system. Phones hide them and keep the one-page taskbar. */
+.window-controls {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  z-index: 1;
+  display: flex;
+  gap: 2px;
+}
+
+.page-content .page-title {
+  padding-right: 5.4rem;
+}
+
+/* A transparent strip over the title bar: double-click toggles maximise. It
+   sits above the title text (which stays visible through it) and below the
+   buttons. */
+.window-titlebar-hit {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--xp-title-h);
+  z-index: 1;
+  cursor: default;
+}
+
+.window-controls {
+  z-index: 2;
+}
+
+.window-controls__btn {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #ffffff;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #6fa2f8 0%, #2a68e4 50%, #1a4fc8 100%);
+  box-shadow: inset -1px -1px 1px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+}
+
+.window-controls__btn:hover {
+  filter: brightness(1.12);
+}
+
+.window-controls__btn:active {
+  filter: brightness(0.9);
+  box-shadow: inset 1px 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+.window-controls__btn:focus-visible {
+  outline: 1px dotted #ffffff;
+  outline-offset: 1px;
+}
+
+.window-controls__btn--close {
+  background: linear-gradient(135deg, #f49a7e 0%, #e0532d 45%, #c43c17 100%);
+}
+
+.window-controls__glyph {
+  position: absolute;
+  inset: 0;
+}
+
+/* Minimise: a short bar near the bottom. */
+.window-controls__btn--min .window-controls__glyph::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  width: 8px;
+  height: 3px;
+  background: #ffffff;
+}
+
+/* Maximise: one window outline with a thick top edge. */
+.window-controls__btn--max .window-controls__glyph::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 5px;
+  width: 10px;
+  height: 9px;
+  box-sizing: border-box;
+  border: 1px solid #ffffff;
+  border-top-width: 3px;
+}
+
+/* Restore: two overlapping window outlines. */
+.window-controls__btn--restore .window-controls__glyph::before,
+.window-controls__btn--restore .window-controls__glyph::after {
+  content: "";
+  position: absolute;
+  width: 8px;
+  height: 7px;
+  box-sizing: border-box;
+  border: 1px solid #ffffff;
+  border-top-width: 2px;
+}
+
+.window-controls__btn--restore .window-controls__glyph::before {
+  left: 8px;
+  top: 4px;
+}
+
+.window-controls__btn--restore .window-controls__glyph::after {
+  left: 4px;
+  top: 8px;
+  background: #2a68e4;
+}
+
+/* Close: two crossed bars. */
+.window-controls__btn--close .window-controls__glyph::before,
+.window-controls__btn--close .window-controls__glyph::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 2px;
+  margin: -1px 0 0 -6px;
+  background: #ffffff;
+  transform: rotate(45deg);
+}
+
+.window-controls__btn--close .window-controls__glyph::after {
+  transform: rotate(-45deg);
+}
+
+/* A maximised window fills the desktop above the taskbar: no margins, no
+   rounded corners, at least the full height. Longer content still scrolls
+   the page (so inner tables, sticky headers and scroll chaining behave as in
+   the default size). Desktop widths only: phones keep their layout. */
+@media (min-width: 641px) {
+  .taskbar-root--maximized ~ .page-content {
+    width: 100%;
+    max-width: none;
+    margin: 0 0 calc(var(--xp-taskbar-h) + env(safe-area-inset-bottom, 0px));
+    min-height: calc(100vh - var(--xp-taskbar-h) - env(safe-area-inset-bottom, 0px));
+    min-height: calc(100dvh - var(--xp-taskbar-h) - env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box;
+    border-radius: 0;
+    border-left-width: 0;
+    border-right-width: 0;
+    box-shadow: none;
+  }
+
+  .taskbar-root--maximized ~ .page-content .page-title {
+    left: 0;
+    right: 0;
+    border-radius: 0;
+  }
+}
+
+/* The bare desktop: nothing but the wallpaper above the taskbar. */
+.desktop__area {
+  min-height: calc(100vh - var(--xp-taskbar-h));
+  min-height: calc(100dvh - var(--xp-taskbar-h));
+}
+
+.desktop__title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* ===== Phones ============================================================= */
 @media (max-width: 640px) {
   .taskbar__start {
@@ -449,6 +640,17 @@
 
   .taskbar__tray {
     padding: 0 0.6rem;
+  }
+
+  /* One page at a time on a phone: no minimise / maximise / close buttons,
+     and no double-click strip. */
+  .window-controls,
+  .window-titlebar-hit {
+    display: none;
+  }
+
+  .page-content .page-title {
+    padding-right: 0.75rem;
   }
 
   .start-menu {

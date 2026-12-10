@@ -391,4 +391,4 @@ fn first_of_month(year: i32, month: i32) -> Result<NaiveDate, DomainError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

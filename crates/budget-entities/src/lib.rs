@@ -18,11 +18,15 @@
 //!   - [`review_runs`] — append-only portfolio-review audit log (`SQL-AUDIT-COLUMNS-1`, m0007)
 //!   - [`dividend_events`] — ticker-keyed dividend cache (DRIP, m0008)
 //!   - [`drip_applications`] — append-only DRIP accretion chain (`SQL-AUDIT-COLUMNS-1`, m0008)
+//!   - [`retirement_goals`] — the owner's retirement goals; one row per user, every field optional (m0022)
+//!   - [`investment_account_profiles`] — kind / access age per investment account; FK to `accounts` (m0023)
+//!   - [`account_value_snapshots`] — one app-saved value per account per day (m0024)
 //!
 //! Pure data shape — no business logic, no DTOs, no serde on `Model` (`ENTITIES-2`).
 //! NUMERIC money columns map to `rust_decimal::Decimal` (`BUDGET-MONEY-1`), never to
 //! `f32`/`f64`.
 
+pub mod account_value_snapshots;
 pub mod accounts;
 pub mod budgets;
 pub mod cash_balances;
@@ -32,12 +36,14 @@ pub mod drip_applications;
 pub mod external_sync_connections;
 pub mod funds;
 pub mod inbound_emails;
+pub mod investment_account_profiles;
 pub mod login_challenges;
 pub mod months;
 pub mod paycheck_config;
 pub mod plaid_items;
 pub mod positions;
 pub mod repayment_obligations;
+pub mod retirement_goals;
 pub mod review_runs;
 pub mod transactions;
 pub mod users;

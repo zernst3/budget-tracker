@@ -137,6 +137,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let backup_db = connect()
         .await
         .context("connecting to the database (backup fingerprint)")?;
+    let data_export_db = connect()
+        .await
+        .context("connecting to the database (spreadsheet export)")?;
     let data_source_modes_db = connect()
         .await
         .context("connecting to the database (data source modes)")?;
@@ -328,6 +331,11 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     );
     std::sync::Arc::clone(&backup_state.manager).spawn_background_loop();
 
+    // Spreadsheet backup download (backlog item 10): needs no pg_dump, so it
+    // works in the cloud image.
+    let data_export_state =
+        crate::services::data_export::DataExportState::from_connection(data_export_db);
+
     // Month-view state: repos + lifecycle service for the B4 server functions.
     let month_view_state = MonthViewState::from_connections_with_income(
         months_db,
@@ -432,6 +440,35 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .map_err(|e| anyhow::anyhow!("configuring the Amazon email route: {e}"))?,
         None => None,
     };
+
+    // Retirement goals on /account and the once-a-day account snapshot
+    // (docs/PORTFOLIO_REVIEW_REDESIGN.md stages 1-2). No background task: the
+    // snapshot rides on the portfolio view (budget_app_services::account_snapshots).
+    let retirement_state = crate::server_state::retirement::RetirementState::from_connections(
+        crate::server_state::retirement::RetirementConnections {
+            goals: connect()
+                .await
+                .context("connecting to the database (retirement goals)")?,
+            profiles: connect()
+                .await
+                .context("connecting to the database (account profiles)")?,
+            goals_accounts: connect()
+                .await
+                .context("connecting to the database (goals accounts)")?,
+            positions: connect()
+                .await
+                .context("connecting to the database (goals positions)")?,
+            snapshots: connect()
+                .await
+                .context("connecting to the database (account snapshots)")?,
+            snapshot_reads: connect()
+                .await
+                .context("connecting to the database (account snapshot reads)")?,
+            snapshot_accounts: connect()
+                .await
+                .context("connecting to the database (snapshot accounts)")?,
+        },
+    );
 
     // Build the Axum router: SSR + static client bundle + server-function
     // endpoints (RUST-DIOXUS-11), then mount the auth layers AROUND it so they
@@ -569,8 +606,10 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         // function handlers downstream.
         .layer(Extension(live_quotes_hub))
         .layer(Extension(backup_state))
+        .layer(Extension(data_export_state))
         .layer(Extension(settings_state))
         .layer(Extension(data_source_state))
+        .layer(Extension(retirement_state))
         .layer(Extension(triage_state))
         .layer(Extension(month_view_state))
         .layer(Extension(state))
