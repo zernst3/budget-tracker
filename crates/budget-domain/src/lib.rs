@@ -48,6 +48,7 @@ pub mod projections;
 pub mod repayment_obligation;
 pub mod repositories;
 pub mod retirement;
+pub mod retirement_projection;
 pub mod trailing_cash_flow;
 pub mod transaction;
 pub mod uow;
