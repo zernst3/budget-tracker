@@ -1632,7 +1632,12 @@ fn ReviewResult(review: ReviewResultDto) -> Element {
             } else {
                 div { class: "insight-cards",
                     for (i, rec) in review.recommendations.iter().enumerate() {
-                        InsightCard { key: "{i}", rec: rec.clone() }
+                        InsightCard {
+                            key: "{i}",
+                            rec: rec.clone(),
+                            news: review.news.clone(),
+                            market_news: review.market_news.clone(),
+                        }
                     }
                 }
             }
@@ -1677,7 +1682,11 @@ fn TerminalStateBanner(state: ReviewTerminalStateDto) -> Element {
 /// One recommendation card: title, confidence, aggregate badge, per-claim badges,
 /// and any deterministic tax note.
 #[component]
-fn InsightCard(rec: RecommendationDto) -> Element {
+fn InsightCard(
+    rec: RecommendationDto,
+    news: Vec<crate::services::portfolio_review::ReviewNewsDto>,
+    market_news: Vec<crate::services::portfolio_review::ReviewNewsDto>,
+) -> Element {
     rsx! {
         article { class: "insight-card",
             header { class: "insight-card-header",
@@ -1686,7 +1695,11 @@ fn InsightCard(rec: RecommendationDto) -> Element {
                 span { class: "confidence-indicator confidence-{rec.confidence}",
                     "confidence: {rec.confidence}" }
             }
-            p { class: "insight-rationale", "{rec.rationale}" }
+            super::review_text::ReviewText {
+                text: rec.rationale.clone(),
+                news,
+                market_news,
+            }
 
             if !rec.claims.is_empty() {
                 ul { class: "insight-claims",

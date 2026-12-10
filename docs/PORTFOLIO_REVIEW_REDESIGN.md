@@ -142,3 +142,32 @@ Approved 2026-12-10. All four stages are built.
   - a monthly schedule and a stronger model (model ids are an owner decision, `ORCH-TRAINING-CUTOFF-1`);
   - the 401(k) contribution and employer match (§4);
   - target allocation drift (§7), which needs a structured allocation first.
+
+## Goals switched off; market summary only (2026-12-10)
+
+The owner's decision: the goal questions need more thought on the owner's side,
+and the market summary is what helps today. All the goals code stays wired.
+
+- `PORTFOLIO_REVIEW_GOALS` (`on`, `true` or `1`) turns the goals section back
+  on. It is off by default, and the review then returns one card,
+  "Today's market" (`ReviewKind::MarketSummary`, stored on the snapshot).
+- The summary is one opening sentence on the overall picture, then bullets: the
+  likely reasons for the market's move, then the holdings that moved notably,
+  then any holding with no news. Each reason comes only from a cited
+  `[news:ID]` / `[market:ID]` item and is worded as a possible cause. There is
+  no advice and there are no claims.
+- The page renders lines starting with "- " as a list, and each citation as a
+  link to the article, labelled with its source. A citation the review was not
+  given stays as plain text, and only http(s) links are linked. The news list
+  under the card stays.
+
+## Prices between syncs (2026-12-10)
+
+A sync, by Plaid or by CSV, is the baseline: what is owned, at the price as of
+the sync. Between syncs:
+
+- A holding with a market ticker follows its live quote (Finnhub WebSocket,
+  key from the environment or Key Vault).
+- A holding the market feed cannot price (a 401(k) fund) is shown as its
+  price at the last sync, moved with the S&P 500 (`SPY`) since then, and
+  marked as an estimate. The next sync resets the baseline.

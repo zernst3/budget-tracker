@@ -75,6 +75,7 @@ fn snapshot(positions: Vec<PricedPosition>, cash: Vec<CashBalance>) -> Portfolio
         news: Vec::new(),
         market_news: Vec::new(),
         goals: None,
+        review_kind: crate::portfolio::ReviewKind::Recommendations,
     }
 }
 

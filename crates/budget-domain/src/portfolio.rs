@@ -447,6 +447,23 @@ pub struct PortfolioSnapshot {
     /// snapshots stored before it existed.
     #[serde(default)]
     pub goals: Option<crate::review_goals::ReviewGoals>,
+    /// What the review is asked to produce. [`ReviewKind::MarketSummary`] while
+    /// the goals section is switched off (owner decision 2026-12-10); stored
+    /// runs from before it read as [`ReviewKind::Recommendations`].
+    #[serde(default)]
+    pub review_kind: ReviewKind,
+}
+
+/// What a portfolio review is asked to produce.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewKind {
+    /// Open-ended recommendations, or the goal questions when
+    /// [`PortfolioSnapshot::goals`] is set.
+    #[default]
+    Recommendations,
+    /// One summary of today's market and the holdings' moves, each reason
+    /// taken only from a cited news item.
+    MarketSummary,
 }
 
 // ===========================================================================

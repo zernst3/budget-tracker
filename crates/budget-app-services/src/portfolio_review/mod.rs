@@ -130,6 +130,8 @@ pub struct GeneratePortfolioReview {
     /// The owner's retirement projection (stage 4). When present, the
     /// snapshot carries the goals block the review answers against.
     projection: Option<crate::retirement_projection::RetirementProjectionReport>,
+    /// What the review is asked to produce (recorded on the snapshot).
+    kind: budget_domain::portfolio::ReviewKind,
 }
 
 impl GeneratePortfolioReview {
@@ -154,7 +156,17 @@ impl GeneratePortfolioReview {
             drip: None,
             news: None,
             projection: None,
+            kind: budget_domain::portfolio::ReviewKind::Recommendations,
         }
+    }
+
+    /// Ask for a different kind of review, e.g.
+    /// [`ReviewKind::MarketSummary`](budget_domain::portfolio::ReviewKind::MarketSummary)
+    /// while the goals section is switched off.
+    #[must_use]
+    pub fn with_kind(mut self, kind: budget_domain::portfolio::ReviewKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// Give the review the owner's retirement projection: the snapshot then
@@ -277,6 +289,8 @@ impl GeneratePortfolioReview {
                 },
             ));
         }
+
+        snapshot.review_kind = self.kind;
 
         // 4. The model call, latency-measured.
         let started = Instant::now();

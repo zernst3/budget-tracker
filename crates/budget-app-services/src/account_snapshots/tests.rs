@@ -86,6 +86,7 @@ fn snapshot(user_id: UserId, captured_at: chrono::DateTime<Utc>) -> PortfolioSna
         news: vec![],
         market_news: vec![],
         goals: None,
+        review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
     }
 }
 

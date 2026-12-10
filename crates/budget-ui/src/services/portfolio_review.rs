@@ -1958,22 +1958,6 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     } else {
         std::collections::BTreeMap::new()
     };
-    // Accounts Plaid syncs (and only while Portfolio Plaid mode is on): their
-    // stored unit price is Plaid's own daily price, shown as is (dated), not an
-    // S&P 500 estimate.
-    let plaid_managed: std::collections::BTreeSet<String> =
-        if let Some(db) = state.settings_db.as_deref() {
-            crate::services::portfolio_payroll::load_settings_for_user(db, user.id())
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| s.api_managed)
-                .map(|s| s.account_label)
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
-
     let needs_spy_proxy = snapshot.positions.iter().any(|pp| {
         pp.quote.is_none()
             && fallback_prices.contains_key(&(
@@ -2018,11 +2002,11 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
                 pp.position.ticker.as_str().to_owned(),
             ))
         {
-            let proxy = if plaid_managed.contains(&pp.position.account_label) {
-                plaid_price_quote(manual_unit, pp.position.baseline_as_of)
-            } else {
-                compute_fallback_proxy_quote(manual_unit, bench_base, spy_quote.as_ref(), now)
-            };
+            // CSV and Plaid alike (owner decision 2026-12-10): the stored unit
+            // price is the baseline as of the upload or sync, moved with the
+            // S&P 500 since then, so the value follows the market in real time.
+            let proxy =
+                compute_fallback_proxy_quote(manual_unit, bench_base, spy_quote.as_ref(), now);
             let mv = budget_domain::money::Money::from_decimal(
                 proxy.price.as_decimal() * pp.position.shares,
             )
@@ -2149,30 +2133,6 @@ fn apply_live_ws_tick_to_quote(
     }
     q.price = tick.price;
     q.as_of = tick.as_of;
-}
-
-/// The quote for a Plaid-synced holding the market feed cannot price (a 401(k)
-/// fund): Plaid's own unit price from the last sync, dated to that sync. It is
-/// reported, not estimated, so it carries no S&P 500 scaling and no daily
-/// change (Plaid gives one price a day).
-#[cfg(feature = "server")]
-#[must_use]
-pub(crate) fn plaid_price_quote(
-    plaid_unit_price: rust_decimal::Decimal,
-    synced_at: chrono::DateTime<chrono::Utc>,
-) -> budget_domain::portfolio::PriceQuote {
-    use budget_domain::money::Money;
-    use budget_domain::portfolio::{PriceProvenance, PriceQuote};
-
-    PriceQuote {
-        price: Money::from_decimal(plaid_unit_price).round_to_cents(),
-        provenance: PriceProvenance::Market {
-            source: "plaid".to_owned(),
-        },
-        as_of: synced_at,
-        daily_change: None,
-        daily_change_pct: None,
-    }
 }
 
 /// Pure generalized fallback quote for ANY holding whose ticker has no live
@@ -2390,6 +2350,15 @@ pub async fn list_models() -> Result<Vec<String>, ServerFnError> {
 /// is not in the allow-list; 503 if the real path is selected but its
 /// prerequisites (`KEY_VAULT_URL` / `GEMINI_MODEL_IDS`) are missing; 500 on a
 /// transport / persistence failure.
+/// Whether the review answers against the owner's goals (`PORTFOLIO_REVIEW_GOALS`
+/// = `on`, `true` or `1`). Off by default: the review is then one summary of
+/// today's market and the holdings' moves.
+#[cfg(feature = "server")]
+fn review_goals_enabled() -> bool {
+    std::env::var("PORTFOLIO_REVIEW_GOALS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+}
+
 /// Give the review the owner's goals and rounded projection figures (stage
 /// 4). A failed read never blocks the review: it runs without goals, as it
 /// did before stage 4, and the failure is logged.
@@ -2460,7 +2429,14 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
             })?;
 
     let now = chrono::Utc::now();
-    let service = with_goals(service, &retirement, &ledger, user.id(), now).await;
+    // The goals section is switched off unless `PORTFOLIO_REVIEW_GOALS` is on
+    // (owner decision 2026-12-10: the goal inputs need more thought; the market
+    // summary is what helps today). The goals code stays wired behind it.
+    let service = if review_goals_enabled() {
+        with_goals(service, &retirement, &ledger, user.id(), now).await
+    } else {
+        service.with_kind(budget_domain::portfolio::ReviewKind::MarketSummary)
+    };
 
     let run = service
         .generate_portfolio_review(user.id(), now)
@@ -2709,23 +2685,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plaid_price_is_reported_dated_and_never_estimated() {
-        use budget_domain::portfolio::PriceProvenance;
-        let synced = chrono::Utc::now();
-        let q = plaid_price_quote(rust_decimal::Decimal::new(22_69, 2), synced);
-        assert_eq!(q.price.as_decimal(), rust_decimal::Decimal::new(22_69, 2));
-        assert_eq!(
-            q.provenance,
-            PriceProvenance::Market {
-                source: "plaid".to_owned()
-            }
-        );
-        assert_eq!(provenance_to_string(&q.provenance), "market:plaid");
-        assert_eq!(q.as_of, synced);
-        assert!(q.daily_change.is_none() && q.daily_change_pct.is_none());
-    }
-
-    #[test]
     fn fallback_proxy_quote_scales_csv_unit_price_by_spy_move() {
         let now = chrono::Utc::now();
         let spy = PriceQuote {
@@ -2838,6 +2797,7 @@ mod tests {
             captured_at: Utc::now(),
             market_news: Vec::new(),
             goals: None,
+            review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
             news: Vec::new(),
         }
     }

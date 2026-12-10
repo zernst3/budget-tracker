@@ -97,6 +97,7 @@ fn base_snapshot() -> PortfolioSnapshot {
         captured_at: Utc::now(),
         market_news: Vec::new(),
         goals: None,
+        review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
         news: Vec::new(),
     }
 }

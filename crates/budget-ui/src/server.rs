@@ -670,22 +670,6 @@ async fn revalidate_wasm_assets(
     res
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_no_cache_asset_path;
-
-    #[test]
-    fn no_cache_asset_matcher_covers_unversioned_shell_and_wasm_paths() {
-        assert!(is_no_cache_asset_path("/app.css"));
-        assert!(is_no_cache_asset_path("/service-worker.js"));
-        assert!(is_no_cache_asset_path("/wasm/budget-server.js"));
-        assert!(is_no_cache_asset_path("/wasm/budget-server_bg.wasm"));
-        assert!(is_no_cache_asset_path("/assets/app.css"));
-        assert!(!is_no_cache_asset_path("/budget"));
-        assert!(!is_no_cache_asset_path("/api/health"));
-    }
-}
-
 /// The Finnhub key for the live 1-second quote feed: `FINNHUB_API_KEY` when set
 /// (local `.env`), else the same `finnhub-api-key` Key Vault secret the
 /// market-data provider reads (`KEY_VAULT_URL`, the cloud). Before this, the
@@ -730,5 +714,21 @@ async fn live_quotes_key() -> Option<String> {
             tracing::warn!("live quotes off: could not read the Finnhub key from Key Vault: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_cache_asset_path;
+
+    #[test]
+    fn no_cache_asset_matcher_covers_unversioned_shell_and_wasm_paths() {
+        assert!(is_no_cache_asset_path("/app.css"));
+        assert!(is_no_cache_asset_path("/service-worker.js"));
+        assert!(is_no_cache_asset_path("/wasm/budget-server.js"));
+        assert!(is_no_cache_asset_path("/wasm/budget-server_bg.wasm"));
+        assert!(is_no_cache_asset_path("/assets/app.css"));
+        assert!(!is_no_cache_asset_path("/budget"));
+        assert!(!is_no_cache_asset_path("/api/health"));
     }
 }
