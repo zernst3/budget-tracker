@@ -2083,7 +2083,14 @@ body {
    is the scroll box, so it also scrolls up and down, capped at most of the
    screen: a long table scrolls inside it and its header stays in view. Chorale
    tables (the ledger days) pin their own headers inside their own scroll box.
-   The header cells need an opaque background so rows pass under them. */
+   The header cells need an opaque background so rows pass under them.
+
+   Scroll chaining: these boxes keep the default `overscroll-behavior: auto`,
+   so a wheel or a swipe that reaches a box's end carries on scrolling the
+   page. `contain` here stopped the page from scrolling at all while the
+   pointer was over a box, even one too short to scroll itself (and the
+   envelope summary fills most of the window). Only the Start menu contains
+   its scroll (xp-taskbar.css), because it floats over the page. */
 .envelope-table-wrap,
 .portfolio-table-wrap,
 .table-scroll {
@@ -2091,7 +2098,7 @@ body {
   max-height: min(75dvh, 46rem);
   overflow: auto;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-y: contain;
+  overscroll-behavior-y: auto;
 }
 
 .envelope-table > thead th,
