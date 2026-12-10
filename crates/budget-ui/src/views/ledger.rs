@@ -955,23 +955,29 @@ fn LedgerTable(
 
     rsx! {
         KeyColumnsToggle {}
-        Table {
-            handle: table,
-            sort_enabled: true,
-            // Master/detail (cheat-sheet §1): Callback receiving the parent
-            // DayRow by value; mounts the child transaction table.
-            detail_renderer: Callback::new(move |day: DayRow| {
-                let opts = opts_for_detail.clone();
-                let name_to_id = name_to_id_for_detail.clone();
-                rsx! {
-                    DayDetail {
-                        transactions: day.transactions.clone(),
-                        category_options: opts,
-                        name_to_id,
-                        on_mutated,
+        // `.ledger-days` is the hook app.css uses to pin each day's header row
+        // just below the day table's own header (the nested tables' sticky
+        // headers would otherwise both pin to `top: 0`), see "Ledger: nested
+        // sticky headers" in app.css.
+        div { class: "ledger-days",
+            Table {
+                handle: table,
+                sort_enabled: true,
+                // Master/detail (cheat-sheet §1): Callback receiving the parent
+                // DayRow by value; mounts the child transaction table.
+                detail_renderer: Callback::new(move |day: DayRow| {
+                    let opts = opts_for_detail.clone();
+                    let name_to_id = name_to_id_for_detail.clone();
+                    rsx! {
+                        DayDetail {
+                            transactions: day.transactions.clone(),
+                            category_options: opts,
+                            name_to_id,
+                            on_mutated,
+                        }
                     }
-                }
-            }),
+                }),
+            }
         }
     }
 }

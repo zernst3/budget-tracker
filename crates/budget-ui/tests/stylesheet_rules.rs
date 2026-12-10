@@ -7,6 +7,9 @@
 //! `@media` blocks are included). It is enough for the plain CSS these files
 //! hold; it is not a general CSS parser.
 
+#![allow(clippy::expect_used)]
+#![allow(clippy::panic)]
+
 /// The four stylesheets, in the order `server.rs` concatenates them.
 const SHEETS: [(&str, &str); 4] = [
     ("app.css", include_str!("../static/app.css")),
@@ -122,4 +125,61 @@ fn only_the_start_menu_contains_its_scroll() {
             }
         }
     }
+}
+
+/// The `z-index` a rule declares, ignoring `!important`.
+fn z_index(rule: &Rule) -> Option<i32> {
+    declared(&rule.body, "z-index")
+        .and_then(|v| v.trim_end_matches("!important").trim().parse().ok())
+}
+
+fn rule_for<'a>(all: &'a [Rule], selector: &str) -> Option<&'a Rule> {
+    all.iter()
+        .rev()
+        .find(|r| r.selectors.iter().any(|s| s == selector))
+}
+
+/// Item 14: on the ledger the day table's header row and each expanded day's
+/// header row are both chorale sticky headers (`top: 0; z-index: 1`, inline).
+/// The day's header must pin directly below the day table's header, which
+/// stays on top; the day tables' roots must not be scroll containers (or
+/// their headers never pin); and their single-page pager stays hidden.
+#[test]
+fn ledger_day_headers_pin_below_the_day_table_header() {
+    let all = rules();
+    let outer = rule_for(
+        &all,
+        ".ledger-days > .chorale-root > div[id] > table > thead th",
+    )
+    .expect("a rule for the day table's header cells");
+    let inner = rule_for(&all, ".ledger-days .day-detail .chorale-root thead th")
+        .expect("a rule for the day detail header cells");
+    let root = rule_for(&all, ".ledger-days .day-detail .chorale-root")
+        .expect("a rule for the day detail table roots");
+    let footer = rule_for(
+        &all,
+        ".ledger-days .day-detail .chorale-root > div:last-child:not([id])",
+    )
+    .expect("a rule for the day detail footer");
+
+    assert_eq!(
+        declared(&outer.body, "height"),
+        Some("var(--ledger-day-head-h)")
+    );
+    assert_eq!(
+        declared(&inner.body, "top"),
+        Some("var(--ledger-day-head-h) !important")
+    );
+    let (outer_z, inner_z) = (z_index(outer), z_index(inner));
+    assert!(
+        matches!((outer_z, inner_z), (Some(o), Some(i)) if o > i && i > 1),
+        "day table header z-index {outer_z:?} must sit above the day header {inner_z:?}, \
+         and both above chorale's inline z-index 1"
+    );
+    assert!(declared(&outer.body, "z-index").is_some_and(|v| v.ends_with("!important")));
+    assert!(declared(&inner.body, "z-index").is_some_and(|v| v.ends_with("!important")));
+    assert_eq!(declared(&root.body, "overflow"), Some("visible !important"));
+    // chorale sets the footer's `display: flex` inline, so only
+    // `!important` hides it.
+    assert_eq!(declared(&footer.body, "display"), Some("none !important"));
 }
