@@ -61,8 +61,6 @@ pub use portfolio_drip::{
     compute_accretion, provenance_for,
 };
 pub use portfolio_review::GeneratePortfolioReview;
-pub use portfolio_review::reconcile::{
-    MONEY_BAND, PERCENT_PRECISION_DP, ReconcileResult, reconcile,
-};
+pub use portfolio_review::reconcile::{MONEY_BAND, PERCENT_TOLERANCE, ReconcileResult, reconcile};
 pub use portfolio_snapshot::{assemble_snapshot, assemble_snapshot_with_drip, price_position};
 pub use triage::{PendingTransaction, Treatment, TriageInput, TriageOutcome, TriageService};

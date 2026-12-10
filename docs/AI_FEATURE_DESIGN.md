@@ -287,7 +287,7 @@ pub enum ClaimSubject {
 }
 ```
 
-> `cited_percentage` unit (LOCKED): it is a **ratio** in `[0,1]`, not a 0–100 percentage. `reconcile` compares it against `market_value / total_invested` (also a ratio) at `PERCENT_PRECISION_DP`. The UI formatter multiplies by 100 for display. This is the single unit convention; the `responseSchema` description MUST instruct the model to emit the ratio.
+> `cited_percentage` unit (LOCKED): it is a **ratio** in `[0,1]`, not a 0–100 percentage. `reconcile` compares it against `market_value / total_invested` (also a ratio) within `PERCENT_TOLERANCE` (±0.5 percentage points, i.e. 0.005 of the ratio; replaced the one-decimal rounding `PERCENT_PRECISION_DP` on 2026-12-10, owner-approved). The UI formatter multiplies by 100 for display. This is the single unit convention; the `responseSchema` description MUST instruct the model to emit the ratio.
 
 #### Outcomes
 
@@ -667,8 +667,10 @@ crates/budget-infrastructure/tests/advisor_mock.rs            NEW — hallucinat
 ///   Money(Decimal::from_parts(1, 0, 0, false, 2))
 const MONEY_BAND: Money = /* Money::from_minor_const(1) == $0.01 */;
 
-/// Cited "% of portfolio" precision (ratio rounded to N dp). PINNED N = 1.
-const PERCENT_PRECISION_DP: u32 = 1;
+/// Cited "% of portfolio" band: |cited - ground_truth| <= 0.005 (±0.5 pp).
+/// Replaced `PERCENT_PRECISION_DP = 1` on 2026-12-10 (owner-approved): rounding
+/// a RATIO to 1 dp made 10-point buckets, so 25% vs an actual 25.2% failed.
+const PERCENT_TOLERANCE: Decimal = Decimal::from_parts(5, 0, 0, false, 3);
 ```
 
 > `MONEY_BAND` const-ness (LOCKED): `Money::from_minor` calls `Decimal::new`, which is NOT `const` in `rust_decimal` 1.x. Add `pub const fn from_minor_const(cents: i64) -> Self` to `money.rs` using `Decimal::from_parts` (exactly as `DeficitFinancingConfig` does), so `MONEY_BAND` is a genuine `const`. Confirm the `rust_decimal` version at build time; if `Decimal::new` is const there, use `from_minor` directly.
