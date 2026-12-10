@@ -1008,14 +1008,11 @@ async fn resolve_or_create_plaid_account(
 /// Whether two account masks name the same account: equal, or one ends with the
 /// other and the shorter has at least 3 digits. Brokerage CSVs show 3 to 5
 /// digits ("166", "85966") while Plaid reports the last 4 ("0166", "5966").
+/// The rule lives in the domain ([`budget_domain::account::masks_match`]) so
+/// label-to-account resolution uses the same one.
 #[must_use]
 pub fn masks_match(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    short == long || (short.len() >= 3 && long.ends_with(short))
+    budget_domain::account::masks_match(a, b)
 }
 
 /// Whether the Plaid account with `plaid_mask` may take over the existing

@@ -44,6 +44,7 @@ pub use lunch_money::{
     LunchMoneyTransaction, parse_lunch_money_plaid_accounts_json,
     parse_lunch_money_transactions_json,
 };
+pub use repositories::account_snapshots::PostgresAccountSnapshotRepository;
 pub use repositories::budgets::PostgresBudgetRepository;
 pub use repositories::data_export::PostgresDataExportRepository;
 pub use repositories::data_source_modes::PostgresDataSourceModeRepository;
@@ -56,6 +57,9 @@ pub use repositories::login_challenges::PostgresLoginChallengeRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;
 pub use repositories::plaid_items::PostgresPlaidItemRepository;
+pub use repositories::retirement::{
+    PostgresInvestmentAccountProfileRepository, PostgresRetirementGoalsRepository,
+};
 pub use repositories::review_runs::PostgresReviewRunRepository;
 pub use repositories::transactions::PostgresTransactionRepository;
 pub use repositories::users::PostgresUserRepository;

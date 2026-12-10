@@ -221,11 +221,79 @@ fn position_missing_market_data_is_missing_market_data() {
 
 #[test]
 fn position_correct_ratio_verifies() {
-    // AAPL $1800 / total_invested $4300 = 0.4186 -> round_dp(1) = 0.4.
+    // AAPL $1800 / total_invested $4300 = 0.41860 (41.86%); 42% is 0.14 pp off.
     assert_eq!(
-        single(position_claim("AAPL", 180_000, Some(Decimal::new(4, 1)))),
+        single(position_claim("AAPL", 180_000, Some(Decimal::new(42, 2)))),
         ValidationOutcome::Verified
     );
+}
+
+#[test]
+fn position_ratio_rounded_to_a_ten_point_bucket_no_longer_verifies() {
+    // 40% against an actual 41.86% is 1.86 pp off. The old one-decimal rounding
+    // of the RATIO accepted it (both sides became 0.4); the ±0.5 pp band does not.
+    let out = single(position_claim("AAPL", 180_000, Some(Decimal::new(4, 1))));
+    assert!(matches!(
+        out,
+        ValidationOutcome::Unverified(UnverifiedReason::PercentageMismatch { .. })
+    ));
+}
+
+/// Two holdings in a $10,000 invested total: `first_cents` in AAPL and the
+/// rest in NVDA, so AAPL's actual share is `first_cents / 1_000_000`.
+fn two_holding_snapshot(first_cents: i64) -> PortfolioSnapshot {
+    let total = 1_000_000;
+    let mut snap = base_snapshot();
+    snap.positions = vec![
+        priced("AAPL", 1, first_cents, None, true),
+        priced("NVDA", 1, total - first_cents, None, true),
+    ];
+    snap.total_invested = Money::from_minor(total);
+    snap.net_worth.total_positions = Money::from_minor(total);
+    snap
+}
+
+fn pct_outcome(first_cents: i64, cited_ratio: Decimal) -> ValidationOutcome {
+    let snap = two_holding_snapshot(first_cents);
+    let claim = position_claim("AAPL", first_cents, Some(cited_ratio));
+    reconcile(&rec(vec![claim]), &snap).outcome
+}
+
+#[test]
+fn twenty_five_percent_verifies_against_an_actual_25_point_2() {
+    // Regression (owner report 2026-12-10): a correct "25% of portfolio" with an
+    // actual 25.2% was shown as "unverified: data shows 30.0%".
+    assert_eq!(
+        pct_outcome(252_000, Decimal::new(25, 2)),
+        ValidationOutcome::Verified
+    );
+}
+
+#[test]
+fn twenty_five_percent_does_not_verify_against_an_actual_26() {
+    // 1 pp off is outside the ±0.5 pp band; the reported ground truth is the
+    // real ratio (0.26), not a 10-point bucket.
+    assert_eq!(
+        pct_outcome(260_000, Decimal::new(25, 2)),
+        ValidationOutcome::Unverified(UnverifiedReason::PercentageMismatch {
+            cited: Decimal::new(25, 2),
+            ground_truth: Decimal::new(2600, 4),
+        })
+    );
+}
+
+#[test]
+fn the_percent_band_is_half_a_point_inclusive() {
+    // 25.5% actual vs a cited 25%: exactly 0.5 pp, inside the band.
+    assert_eq!(
+        pct_outcome(255_000, Decimal::new(25, 2)),
+        ValidationOutcome::Verified
+    );
+    // 24.49% actual vs a cited 25%: 0.51 pp, outside it.
+    assert!(matches!(
+        pct_outcome(244_900, Decimal::new(25, 2)),
+        ValidationOutcome::Unverified(UnverifiedReason::PercentageMismatch { .. })
+    ));
 }
 
 #[test]

@@ -149,6 +149,24 @@ impl TransactionRepository for PostgresTransactionRepository {
         Self::map_txns(models)
     }
 
+    async fn list_for_months(
+        &self,
+        month_ids: &[MonthId],
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        if month_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One query for every month (SQL-DB-NPLUSONE-1), served by the
+        // month_id index from m0001.
+        let models = transactions::Entity::find()
+            .filter(transactions::Column::MonthId.is_in(month_ids.iter().map(MonthId::value)))
+            .order_by_asc(transactions::Column::Date)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        Self::map_txns(models)
+    }
+
     async fn list_pending_inbox(
         &self,
         user_id: UserId,

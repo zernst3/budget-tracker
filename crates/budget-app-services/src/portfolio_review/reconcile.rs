@@ -15,8 +15,16 @@
 //! - [`MONEY_BAND`] — the absolute money band, pinned at one cent, built via the
 //!   `const` [`Money::from_minor_const`] so the value is exact by construction
 //!   (mirrors `DeficitFinancingConfig`'s pinned-ratio style).
-//! - [`PERCENT_PRECISION_DP`] — the `% of portfolio` ratio is compared at one
-//!   decimal place.
+//! - [`PERCENT_TOLERANCE`] — a cited `% of portfolio` ratio reconciles when it
+//!   is within ±0.5 percentage points of the ground-truth ratio.
+//!
+//! The percent check used to round both ratios to one decimal place
+//! (`PERCENT_PRECISION_DP = 1`). On a ratio in `[0,1]` that is a 10-point
+//! bucket with banker's rounding, so a correct "25% of portfolio" against an
+//! actual 25.2% was shown as "unverified: data shows 30.0%". Replaced by the
+//! ±0.5 pp tolerance, owner-approved 2026-12-10 (`ORCH-CONTEXT-OVERRIDE-1`
+//! sign-off given; regression tests in `reconcile/tests.rs`,
+//! `PROC-REGRESSION-TEST-1`).
 
 use rust_decimal::Decimal;
 
@@ -32,9 +40,18 @@ use budget_domain::portfolio::{
 /// `const` in `rust_decimal` 1.x), so the band is exact at compile time.
 pub const MONEY_BAND: Money = Money::from_minor_const(1);
 
-/// The `% of portfolio` ratio is rounded to this many decimal places before the
-/// equality check. PINNED at 1.
-pub const PERCENT_PRECISION_DP: u32 = 1;
+/// Percent band: a cited `% of portfolio` RATIO reconciles when
+/// `|cited - ground_truth| <= PERCENT_TOLERANCE`. PINNED at 0.005, i.e. ±0.5
+/// percentage points (the ratio is in `[0,1]`, so 0.005 is half a point).
+///
+/// Built with the `const` [`Decimal::from_parts`] (5 at scale 3 = 0.005), so
+/// the band is exact at compile time, like [`MONEY_BAND`].
+pub const PERCENT_TOLERANCE: Decimal = Decimal::from_parts(5, 0, 0, false, 3);
+
+/// Decimal places the ground-truth ratio is reported with when a percent claim
+/// does not reconcile (4 dp of a ratio = 0.01 percentage points). Display only:
+/// the comparison itself is exact and unrounded.
+const PERCENT_REPORT_DP: u32 = 4;
 
 /// The reconciliation result for one [`Recommendation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,12 +140,12 @@ fn reconcile_position(claim: &Claim, ticker: &str, snap: &PortfolioSnapshot) -> 
         let ground = if total.is_zero() {
             Decimal::ZERO
         } else {
-            (market_value.as_decimal() / total).round_dp(PERCENT_PRECISION_DP)
+            market_value.as_decimal() / total
         };
-        if cited_pct.round_dp(PERCENT_PRECISION_DP) != ground {
+        if !within_percent_band(cited_pct, ground) {
             return ValidationOutcome::Unverified(UnverifiedReason::PercentageMismatch {
                 cited: cited_pct,
-                ground_truth: ground,
+                ground_truth: ground.round_dp(PERCENT_REPORT_DP),
             });
         }
     }
@@ -190,6 +207,13 @@ fn reconcile_money(cited: Money, ground_truth: Money) -> ValidationOutcome {
             ground_truth,
         })
     }
+}
+
+/// `true` when the cited ratio is within [`PERCENT_TOLERANCE`] (±0.5
+/// percentage points) of the ground-truth ratio. Exact `Decimal` arithmetic, no
+/// rounding of either side, no `f64`.
+fn within_percent_band(cited: Decimal, ground_truth: Decimal) -> bool {
+    (cited - ground_truth).abs() <= PERCENT_TOLERANCE
 }
 
 /// `true` when `|cited - ground_truth| <= MONEY_BAND` after rounding both to

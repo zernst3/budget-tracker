@@ -255,6 +255,23 @@ fn extract_mask_from_filename(filename: &str) -> Option<String> {
     candidate
 }
 
+/// Whether two account masks name the same account: equal, or one ends with the
+/// other and the shorter has at least 3 digits. Brokerage CSVs show 3 to 5
+/// digits ("166", "85966") while Plaid reports the last 4 ("0166", "5966").
+///
+/// The one rule for comparing masks: the Plaid sync's account matching and the
+/// label-to-account resolution ([`crate::account_snapshot::account_for_label`])
+/// both call it.
+#[must_use]
+pub fn masks_match(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short == long || (short.len() >= 3 && long.ends_with(short))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

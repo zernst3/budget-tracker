@@ -254,6 +254,25 @@ pub trait TransactionRepository: Send + Sync {
     /// [`RepositoryError`] on any persistence failure.
     async fn list_for_month(&self, month_id: MonthId) -> Result<Vec<Transaction>, RepositoryError>;
 
+    /// All transactions in any of `month_ids` (every status), in one read.
+    ///
+    /// The default asks [`Self::list_for_month`] once per month, for test
+    /// doubles; the Postgres repository overrides it with a single `IN` query
+    /// (`SQL-DB-NPLUSONE-1`).
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure.
+    async fn list_for_months(
+        &self,
+        month_ids: &[MonthId],
+    ) -> Result<Vec<Transaction>, RepositoryError> {
+        let mut all = Vec::new();
+        for id in month_ids {
+            all.extend(self.list_for_month(*id).await?);
+        }
+        Ok(all)
+    }
+
     /// The pending-triage inbox for a user (`SPEC §7`): every transaction with
     /// `status = 'settled'` AND `category_id IS NULL` — settled bank charges that
     /// have not yet been categorized.

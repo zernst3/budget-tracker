@@ -32,6 +32,7 @@
 //! path MUST call [`transactions::plaid_model_to_domain`] which flips the sign
 //! once and adds a runtime direction test.
 
+pub mod account_value_snapshots;
 pub mod accounts;
 pub mod budgets;
 pub mod cash_balances;
@@ -41,12 +42,14 @@ pub mod drip_applications;
 pub mod external_sync_connections;
 pub mod funds;
 pub mod inbound_emails;
+pub mod investment_account_profiles;
 pub mod login_challenges;
 pub mod months;
 pub mod paycheck_config;
 pub mod plaid_items;
 pub mod positions;
 pub mod repayment_obligations;
+pub mod retirement_goals;
 pub mod review_runs;
 pub mod transactions;
 pub mod users;

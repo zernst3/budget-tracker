@@ -441,6 +441,35 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         None => None,
     };
 
+    // Retirement goals on /account and the once-a-day account snapshot
+    // (docs/PORTFOLIO_REVIEW_REDESIGN.md stages 1-2). No background task: the
+    // snapshot rides on the portfolio view (budget_app_services::account_snapshots).
+    let retirement_state = crate::server_state::retirement::RetirementState::from_connections(
+        crate::server_state::retirement::RetirementConnections {
+            goals: connect()
+                .await
+                .context("connecting to the database (retirement goals)")?,
+            profiles: connect()
+                .await
+                .context("connecting to the database (account profiles)")?,
+            goals_accounts: connect()
+                .await
+                .context("connecting to the database (goals accounts)")?,
+            positions: connect()
+                .await
+                .context("connecting to the database (goals positions)")?,
+            snapshots: connect()
+                .await
+                .context("connecting to the database (account snapshots)")?,
+            snapshot_reads: connect()
+                .await
+                .context("connecting to the database (account snapshot reads)")?,
+            snapshot_accounts: connect()
+                .await
+                .context("connecting to the database (snapshot accounts)")?,
+        },
+    );
+
     // Build the Axum router: SSR + static client bundle + server-function
     // endpoints (RUST-DIOXUS-11), then mount the auth layers AROUND it so they
     // apply to the server-function routes too. `crate::App` is the single shared
@@ -580,6 +609,7 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .layer(Extension(data_export_state))
         .layer(Extension(settings_state))
         .layer(Extension(data_source_state))
+        .layer(Extension(retirement_state))
         .layer(Extension(triage_state))
         .layer(Extension(month_view_state))
         .layer(Extension(state))

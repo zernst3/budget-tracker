@@ -34,6 +34,7 @@ pub mod portfolio_csv;
 pub mod portfolio_intake;
 pub mod portfolio_payroll;
 pub mod portfolio_review;
+pub mod retirement_goals;
 pub mod signin;
 pub mod split_hold;
 pub mod triage;

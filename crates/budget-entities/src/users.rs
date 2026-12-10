@@ -13,7 +13,9 @@
 //!   - `has_many Budgets`, `has_many Accounts`, `has_many PlaidItems`,
 //!     `has_many Months`, `has_many Transactions`, `has_many Funds`,
 //!     `has_many RepaymentObligations`, `has_one PaycheckConfig`,
-//!     `has_many WebauthnCredentials`.
+//!     `has_many WebauthnCredentials`, `has_one RetirementGoals` (m0022),
+//!     `has_many InvestmentAccountProfiles` (m0023),
+//!     `has_many AccountValueSnapshots` (m0024).
 
 use sea_orm::entity::prelude::*;
 
@@ -53,6 +55,12 @@ pub enum Relation {
     WebauthnCredentials,
     #[sea_orm(has_many = "super::external_sync_connections::Entity")]
     ExternalSyncConnections,
+    #[sea_orm(has_one = "super::retirement_goals::Entity")]
+    RetirementGoals,
+    #[sea_orm(has_many = "super::investment_account_profiles::Entity")]
+    InvestmentAccountProfiles,
+    #[sea_orm(has_many = "super::account_value_snapshots::Entity")]
+    AccountValueSnapshots,
 }
 
 impl Related<super::budgets::Entity> for Entity {
@@ -112,6 +120,24 @@ impl Related<super::webauthn_credentials::Entity> for Entity {
 impl Related<super::external_sync_connections::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::ExternalSyncConnections.def()
+    }
+}
+
+impl Related<super::retirement_goals::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::RetirementGoals.def()
+    }
+}
+
+impl Related<super::investment_account_profiles::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::InvestmentAccountProfiles.def()
+    }
+}
+
+impl Related<super::account_value_snapshots::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AccountValueSnapshots.def()
     }
 }
 
