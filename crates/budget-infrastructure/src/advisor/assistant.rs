@@ -23,7 +23,7 @@ use budget_domain::auth::SecretVault;
 use budget_domain::money::Money;
 use budget_domain::portfolio::AdvisorError;
 
-use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET};
+use super::gemini::GEMINI_API_KEY_SECRET;
 use super::triage::{TriageLearnedExample, TriagePromptCategory, TriagePromptFund};
 use super::wire::GeminiResponse;
 
@@ -233,14 +233,8 @@ impl GeminiBudgetAssistant {
             }
         });
 
-        let url = format!(
-            "{base}/{model}:generateContent",
-            base = GEMINI_API_BASE,
-            model = self.model_id,
-        );
         let raw_body = super::post_gemini_json_with_retry(
             &self.http,
-            &url,
             api_key.as_str(),
             &self.model_id,
             "assistant",

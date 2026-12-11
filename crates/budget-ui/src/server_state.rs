@@ -737,7 +737,12 @@ impl PortfolioState {
         let advisor: Arc<dyn InvestmentAdvisor> = match &self.advisor_mode {
             PortfolioAdvisorMode::Mock => Arc::new(MockInvestmentAdvisor::default_mock()),
             PortfolioAdvisorMode::Real { vault } => {
-                Arc::new(GeminiAdvisor::new(Arc::clone(vault), model_id.to_owned()))
+                // A busy chosen model falls back to the ones after it in
+                // GEMINI_MODEL_IDS (backlog item 26).
+                Arc::new(
+                    GeminiAdvisor::new(Arc::clone(vault), model_id.to_owned())
+                        .with_fallbacks(&crate::services::portfolio_review::allowed_model_ids()),
+                )
             }
         };
 

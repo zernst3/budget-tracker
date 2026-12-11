@@ -53,7 +53,19 @@ Authoritative technical overview of the `budget-tracker` workspace. Update this 
   - `delete_transaction` (deletes a user-owned non-rollover transaction in an open month)
   - `record_large_purchase_spread` (creates a `repayment_obligation` via `FundService`)
   - `contribute_to_fund` / `create_savings_fund` / `match_placeholder`
-- `post_gemini_json_with_retry` retries `429`/`5xx` (600ms, 1500ms) and `run_assistant_proposer` / `run_triage_suggester` automatically fall back across `GEMINI_MODEL_IDS`.
+- Every Gemini call goes through `advisor::gemini_http::post_generate` (backlog item 26), which:
+  - refuses any request whose system instruction lacks `NO_FABRICATION_RULE`;
+  - retries a busy model (408, 429 rate limit, 500, 502, 503, 504, timeout) after about 1s and then 2s, with up to +50% jitter, as Google's troubleshooting page advises (checked 2026-12-11);
+  - honours a 429 `retryDelay` of 10s or less;
+  - moves on to the next model after its retries, after a used-up quota (`429 … exceeded your current quota`), or after a 404 (a retired model id);
+  - stops at once on 400, 401, 402 and 403, since no model can fix those;
+  - starts no new attempt 90s after the first.
+- The AI portfolio review (`GeminiAdvisor::with_fallbacks`) and its Google Search research fall back only to the models after the chosen one in `GEMINI_MODEL_IDS`.
+  - `review_runs.model_id` records the model that actually answered.
+  - The result says "Written by X because Y was busy" when that model is not the chosen one.
+  - When every model is busy, nothing is saved, and the panel says so in plain words.
+- `run_assistant_proposer` and `run_triage_suggester` still loop over `GEMINI_MODEL_IDS` themselves; each of their calls gets the per-model retry above.
+- For local testing only, `GEMINI_API_BASE_URL` points every Gemini call at a fake server. It is honoured only with `AI_MODE=local`, so a deployed key never leaves for anything but Google.
 
 ---
 

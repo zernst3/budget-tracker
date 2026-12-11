@@ -348,6 +348,52 @@ pub struct ReviewResultDto {
     /// found, or the search was unavailable).
     #[serde(default)]
     pub web_research_note: Option<String>,
+    /// The model that wrote this review (`review_runs.model_id`).
+    #[serde(default)]
+    pub model_id: String,
+    /// Set when the chosen model was busy and another one wrote the review
+    /// (backlog item 26), e.g. "Written by gemini-3.8-flash because
+    /// gemini-4-hydrogen was busy."
+    #[serde(default)]
+    pub fallback_note: Option<String>,
+}
+
+/// The note shown when `answered` (the model that wrote the review) is not
+/// the `chosen` one. `None` when the chosen model answered.
+#[must_use]
+pub fn fallback_note(chosen: &str, answered: &str) -> Option<String> {
+    (chosen != answered && !answered.is_empty())
+        .then(|| format!("Written by {answered} because {chosen} was busy."))
+}
+
+/// The message and status for a review that produced nothing. A busy or
+/// out-of-quota Gemini gets a plain explanation; anything else keeps the
+/// detail. Nothing is saved on these paths, so trying again is always safe.
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn review_failure(err: &budget_app_services::ServiceError) -> (u16, String) {
+    let text = err.to_string();
+    if let Some(i) = text.find("gemini busy on every model: ") {
+        let tried = &text[i + "gemini busy on every model: ".len()..];
+        return (
+            503,
+            format!(
+                "Gemini is overloaded right now, so no review was written. Tried: {tried}. \
+                 Nothing was saved; try again in a few minutes."
+            ),
+        );
+    }
+    if let Some(i) = text.find("gemini refused every model: ") {
+        let tried = &text[i + "gemini refused every model: ".len()..];
+        return (
+            429,
+            format!(
+                "The Gemini API quota refused every model, so no review was written. \
+                 Tried: {tried}. Nothing was saved."
+            ),
+        );
+    }
+    (500, text)
 }
 
 /// One same-day headline shown under the review.
@@ -1253,6 +1299,8 @@ pub fn review_run_to_dto(run: &budget_domain::portfolio::ReviewRun) -> ReviewRes
             .collect(),
         web_research: None,
         web_research_note: None,
+        model_id: run.model_id.clone(),
+        fallback_note: None,
     }
 }
 
@@ -2441,9 +2489,17 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
     let run = service
         .generate_portfolio_review(user.id(), now)
         .await
-        .map_err(|e| internal_error(e.to_string()))?;
+        .map_err(|e| {
+            let (code, message) = review_failure(&e);
+            ServerFnError::ServerError {
+                message,
+                code,
+                details: None,
+            }
+        })?;
 
     let mut dto = review_run_to_dto(&run);
+    dto.fallback_note = fallback_note(&model_id, &run.model_id);
     // Holdings that moved with no headline: ask Google Search (real path only;
     // the mock path makes no network calls). A failure here never fails the
     // review; it is reported in a note.
@@ -2451,10 +2507,13 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
         let moves = unexplained_moves(&run.snapshot);
         if !moves.is_empty() {
             let tickers: Vec<&str> = moves.iter().map(|m| m.ticker.as_str()).collect();
+            // Start at the model that just answered (a busy chosen model
+            // would only waste the retries again), then fall back below it.
             let research = budget_infrastructure::GeminiWebResearch::new(
                 std::sync::Arc::clone(vault),
-                model_id,
+                run.model_id.clone(),
             )
+            .with_fallbacks(&allowed)
             .explain_moves(&moves, run.snapshot.captured_at.date_naive())
             .await;
             match research {
@@ -3087,6 +3146,48 @@ mod tests {
             ticker: Ticker::try_new("AAPL").unwrap(),
         });
         assert_eq!(s, "AAPL unrealized gain");
+    }
+
+    #[test]
+    fn fallback_note_names_both_models_only_when_they_differ() {
+        assert_eq!(fallback_note("big", "big"), None);
+        assert_eq!(fallback_note("big", ""), None);
+        assert_eq!(
+            fallback_note("gemini-4-hydrogen", "gemini-3.8-flash").as_deref(),
+            Some("Written by gemini-3.8-flash because gemini-4-hydrogen was busy.")
+        );
+    }
+
+    #[test]
+    fn a_busy_gemini_failure_reads_plainly_and_is_a_503() {
+        use budget_app_services::ServiceError;
+        use budget_domain::portfolio::AdvisorError;
+        let busy = ServiceError::AdvisorTransport(
+            AdvisorError::Unavailable(
+                "gemini busy on every model: big (503 busy), lite (503 busy)".to_owned(),
+            )
+            .to_string(),
+        );
+        let (code, msg) = review_failure(&busy);
+        assert_eq!(code, 503);
+        assert!(msg.starts_with("Gemini is overloaded right now"), "{msg}");
+        assert!(
+            msg.contains("Tried: big (503 busy), lite (503 busy)."),
+            "{msg}"
+        );
+
+        let quota = ServiceError::AdvisorTransport(
+            AdvisorError::RateLimited(
+                "gemini refused every model: big (429 rate limited)".to_owned(),
+            )
+            .to_string(),
+        );
+        assert_eq!(review_failure(&quota).0, 429);
+
+        let other = ServiceError::AdvisorTransport("secret vault failure: x".to_owned());
+        let (code, msg) = review_failure(&other);
+        assert_eq!(code, 500);
+        assert!(msg.contains("secret vault failure"));
     }
 
     #[test]

@@ -701,6 +701,11 @@ pub struct AdvisorOutput {
     /// [`AdvisorError`], not an `AdvisorOutput`). Persisted to
     /// `review_runs.finish_reason`.
     pub finish_reason: Option<String>,
+    /// The model that actually wrote the output, when the advisor fell back
+    /// from its configured model because that one was busy (backlog item 26).
+    /// `None` means the configured model ([`InvestmentAdvisor::model_id`])
+    /// answered. The use-case records this one on `review_runs.model_id`.
+    pub answered_by: Option<String>,
 }
 
 /// The market-data port — resolves a per-ticker quote.
@@ -1002,6 +1007,7 @@ mod tests {
             prompt_tokens: None,
             completion_tokens: None,
             finish_reason: None,
+            answered_by: None,
         };
         assert_eq!(output.finish_reason, None);
     }

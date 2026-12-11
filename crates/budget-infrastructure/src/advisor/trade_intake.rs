@@ -16,7 +16,7 @@ use serde_json::json;
 use budget_domain::auth::SecretVault;
 use budget_domain::portfolio::AdvisorError;
 
-use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET, redact, summarize_gemini_error};
+use super::gemini::GEMINI_API_KEY_SECRET;
 use super::wire::GeminiResponse;
 
 /// Kind of portfolio trade or cash movement parsed from a confirmation email.
@@ -132,33 +132,18 @@ impl GeminiTradeIntake {
             }
         });
 
-        let url = format!("{GEMINI_API_BASE}/{}:generateContent", self.model_id);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(45))
             .build()
             .map_err(|e| AdvisorError::Unavailable(format!("http client build failed: {e}")))?;
-
-        let resp = client
-            .post(&url)
-            .header("x-goog-api-key", key.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), &key)))?;
-
-        let status = resp.status();
-        let raw_body = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 429 {
-            return Err(AdvisorError::RateLimited(summarize_gemini_error(
-                &raw_body, &key,
-            )));
-        }
-        if !status.is_success() {
-            return Err(AdvisorError::Api(format!(
-                "HTTP {status}: {}",
-                summarize_gemini_error(&raw_body, &key)
-            )));
-        }
+        let raw_body = super::post_gemini_json_with_retry(
+            &client,
+            key.as_str(),
+            &self.model_id,
+            "trade_intake",
+            &body,
+        )
+        .await?;
 
         parse_gemini_trade_response(&raw_body)
     }

@@ -218,6 +218,7 @@ fn output(recs: Vec<Recommendation>, finish: Option<&str>) -> AdvisorOutput {
         prompt_tokens: Some(100),
         completion_tokens: Some(20),
         finish_reason: finish.map(str::to_owned),
+        answered_by: None,
     }
 }
 
@@ -363,6 +364,35 @@ async fn one_verified_recommendation_is_completed() {
     assert_eq!(run.finish_reason, Some("STOP".to_owned()));
     assert_eq!(run.prompt_tokens, Some(100));
     assert_eq!(run.completion_tokens, Some(20));
+}
+
+#[tokio::test]
+async fn the_run_records_the_model_that_answered_not_the_one_chosen() {
+    // Backlog item 26: the chosen model was busy and a fallback wrote it.
+    let mut out = output(
+        vec![rec(vec![aapl_value_claim(180_000)], Confidence::High)],
+        None,
+    );
+    out.answered_by = Some("fallback-lite".to_owned());
+    let advisor = Arc::new(ScriptedAdvisor { result: Ok(out) });
+    let (uc, repo) = build(vec![aapl_position()], vec![], market(18_000), advisor);
+    let run = uc
+        .generate_portfolio_review(UserId::generate(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(run.model_id, "fallback-lite");
+    assert_eq!(repo.runs.lock().unwrap()[0].model_id, "fallback-lite");
+
+    // No fallback: the configured model is recorded, as before.
+    let advisor = Arc::new(ScriptedAdvisor {
+        result: Ok(output(vec![], None)),
+    });
+    let (uc, _repo) = build(vec![aapl_position()], vec![], market(18_000), advisor);
+    let run = uc
+        .generate_portfolio_review(UserId::generate(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(run.model_id, "scripted-advisor");
 }
 
 #[tokio::test]

@@ -194,6 +194,7 @@ pub(crate) fn parse_advisor_response(wire: GeminiResponse) -> Result<AdvisorOutp
         prompt_tokens,
         completion_tokens,
         finish_reason,
+        answered_by: None,
     })
 }
 

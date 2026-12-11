@@ -1562,8 +1562,12 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
             return;
         }
         running.set(true);
+        // Clear the last result first: a retry after a failure must not keep
+        // showing the OLD error while it runs (owner, 2026-12-11: the error
+        // stayed up and read as the new run's outcome).
+        result.set(None);
         spawn(async move {
-            let outcome = run_review(model).await.map_err(|e| e.to_string());
+            let outcome = run_review(model).await.map_err(|e| server_message(&e));
             result.set(Some(outcome));
             running.set(false);
         });
@@ -1608,6 +1612,11 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
             }}
 
             {match &*result.read() {
+                None if *running.read() => rsx! {
+                    p { class: "loading-text review-running",
+                        "Writing the review… if Gemini is busy this retries and then tries \
+                         the next model, so it can take a minute or two." }
+                },
                 None => rsx! {},
                 Some(Err(msg)) => rsx! {
                     p { class: "error-text", "Review failed: {msg}" }
@@ -1618,6 +1627,16 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
     }
 }
 
+/// The server's own message from a failed server call, without the
+/// "error running server function:" wrapper and status suffix that
+/// `ServerFnError`'s `Display` adds.
+fn server_message(e: &ServerFnError) -> String {
+    match e {
+        ServerFnError::ServerError { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Render a completed review result: the terminal-state banner, the insight
 /// cards, and the always-present standing disclaimer.
 #[component]
@@ -1625,6 +1644,11 @@ fn ReviewResult(review: ReviewResultDto) -> Element {
     rsx! {
         div { class: "review-result",
             TerminalStateBanner { state: review.terminal_state.clone() }
+            if let Some(note) = &review.fallback_note {
+                p { class: "review-banner banner-info review-fallback-note", "{note}" }
+            } else if !review.model_id.is_empty() {
+                p { class: "review-model", "Written by {review.model_id}." }
+            }
 
             if review.recommendations.is_empty() {
                 p { class: "empty-text",
