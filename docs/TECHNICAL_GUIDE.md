@@ -65,6 +65,14 @@ Authoritative technical overview of the `budget-tracker` workspace. Update this 
   - The result says "Written by X because Y was busy" when that model is not the chosen one.
   - When every model is busy, nothing is saved, and the panel says so in plain words.
 - `run_assistant_proposer` and `run_triage_suggester` still loop over `GEMINI_MODEL_IDS` themselves; each of their calls gets the per-model retry above.
+- Model tiers (`budget_domain::ai_models`, `services/model_tiers.rs`, the **Models** box in the AI review panel):
+  - Pro, Flash and Lite are positions 1-3 of `GEMINI_MODEL_IDS`. A model the owner picks in the app is saved in `ai_model_tiers` (m0026) and takes that tier's place in `allowed_model_ids()` for every AI feature.
+  - The panel reads Google's model list (`GET /v1beta/models`, every page) at most once a day per server, or on **Check now**. It flags a tier whose model Google no longer lists and offers the other text `generateContent` models, each with **Use as Pro / Flash / Lite**.
+  - Google's list has no tier, stability or date field (checked 2026-12-11), so the app never picks a tier on its own. `set_model_tier` re-reads the list and accepts only a model it offers.
+  - The table is app configuration with no `user_id`, so the backup leaves it out.
+- Past reviews: **Past reviews** in the AI review panel lists the last 50 saved runs (`ReviewRunRepository::list_summaries`, light columns only), and `open_past_review` reopens one, labelled with its date because its news is from that day.
+- Every AI call leaves out `temperature`, `topP` and `topK`, which Google deprecates for newer models; `advisor::sampling_param_tests` keeps them out.
+- The portfolio snapshot asks for each distinct ticker's quote once, at most `QUOTE_CONCURRENCY` (4) at a time, so the Finnhub news fetch that follows is not rate limited. A news fetch that gets a 429 anyway is retried once after 1.5s.
 - For local testing only, `GEMINI_API_BASE_URL` points every Gemini call at a fake server. It is honoured only with `AI_MODE=local`, so a deployed key never leaves for anything but Google.
 
 ---

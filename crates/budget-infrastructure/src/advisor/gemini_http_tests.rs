@@ -20,7 +20,7 @@ const KEY: &str = "TEST-KEY-not-real";
 /// records the requested path and whether the key header arrived.
 pub(crate) struct FakeGemini {
     pub(crate) base: String,
-    paths: Arc<Mutex<Vec<String>>>,
+    pub(crate) paths: Arc<Mutex<Vec<String>>>,
 }
 
 pub(crate) async fn fake_gemini(script: Vec<(u16, &'static str)>) -> FakeGemini {

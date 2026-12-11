@@ -667,6 +667,10 @@ pub struct PortfolioState {
     /// Server-side Finnhub live WebSocket hub (disabled under mock or when
     /// `FINNHUB_API_KEY` is unset).
     pub live_quotes: Arc<crate::finnhub_ws::FinnhubLiveHub>,
+    /// The owner's Gemini model pick per tier (`ai_model_tiers`, m0026,
+    /// backlog item 29). `None` in harnesses without Postgres: the tiers then
+    /// come from `GEMINI_MODEL_IDS` alone.
+    pub model_tiers: Option<Arc<dyn budget_domain::ai_models::ModelTierRepository>>,
 }
 
 impl PortfolioState {
@@ -692,7 +696,18 @@ impl PortfolioState {
             drip,
             settings_db: None,
             live_quotes: crate::finnhub_ws::FinnhubLiveHub::disabled(),
+            model_tiers: None,
         }
+    }
+
+    /// Attach the tier-pick repository (backlog item 29).
+    #[must_use]
+    pub fn with_model_tiers(
+        mut self,
+        repo: Arc<dyn budget_domain::ai_models::ModelTierRepository>,
+    ) -> Self {
+        self.model_tiers = Some(repo);
+        self
     }
 
     /// Attach a `DatabaseConnection` for per-account portfolio settings

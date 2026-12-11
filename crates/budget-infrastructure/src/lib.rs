@@ -54,6 +54,7 @@ pub use repositories::external_sync_connections::PostgresExternalSyncConnectionR
 pub use repositories::funds::PostgresFundRepository;
 pub use repositories::inbound_emails::PostgresInboundEmailRepository;
 pub use repositories::login_challenges::PostgresLoginChallengeRepository;
+pub use repositories::model_tiers::PostgresModelTierRepository;
 pub use repositories::months::PostgresMonthRepository;
 pub use repositories::paycheck_config::PostgresPaycheckConfigRepository;
 pub use repositories::plaid_items::PostgresPlaidItemRepository;
@@ -102,6 +103,7 @@ pub use dividend_sources::{
 // wire->domain path (`parse_advisor_response`, §0.3). `GEMINI_API_KEY_SECRET` is
 // the vault secret name the real adapter reads the API key under
 // (`BUDGET-PLAID-TOKEN-VAULT-1`).
+pub use advisor::model_catalog::list_gemini_models;
 pub use advisor::{
     AssistantAction, AssistantContext, AssistantProposal, AssistantTxnRef, GEMINI_API_KEY_SECRET,
     GeminiAdvisor, GeminiBudgetAssistant, GeminiTradeIntake, GeminiTriageSuggester, MOCK_MODEL_ID,

@@ -15,6 +15,7 @@ mod desktop;
 mod held_money;
 mod ledger;
 mod login;
+mod model_tiers_panel;
 mod passkey_card;
 mod paste_pending_dialog;
 mod pending;

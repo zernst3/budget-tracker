@@ -21,6 +21,7 @@
 
 pub mod account;
 pub mod account_snapshot;
+pub mod ai_models;
 pub mod auth;
 pub mod budget;
 pub mod carryover;

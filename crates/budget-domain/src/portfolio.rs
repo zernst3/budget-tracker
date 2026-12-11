@@ -633,6 +633,36 @@ pub struct ReviewRun {
     pub occurred_at: DateTime<Utc>,
 }
 
+/// A light row for the "Past reviews" list (backlog item 25): enough to
+/// label a saved review without loading its snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRunSummary {
+    /// The run's id (open it with `ReviewRunRepository::get_for_user`).
+    pub id: ReviewRunId,
+    /// The model that wrote it.
+    pub model_id: String,
+    /// How the run ended.
+    pub terminal_state: ReviewTerminalState,
+    /// The first recommendation's title, if any (e.g. "Today's market").
+    pub first_title: Option<String>,
+    /// When the review ran, UTC.
+    pub occurred_at: DateTime<Utc>,
+}
+
+impl ReviewRunSummary {
+    /// The summary of a full run.
+    #[must_use]
+    pub fn of(run: &ReviewRun) -> Self {
+        Self {
+            id: run.id,
+            model_id: run.model_id.clone(),
+            terminal_state: run.terminal_state.clone(),
+            first_title: run.recommendations.first().map(|r| r.title.clone()),
+            occurred_at: run.occurred_at,
+        }
+    }
+}
+
 /// The terminal classification of a review run.
 ///
 /// A stale/failed quote is NOT a terminal state — it degrades a position to

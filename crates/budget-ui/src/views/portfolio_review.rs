@@ -48,7 +48,8 @@ use crate::services::portfolio_payroll::{
 use crate::services::portfolio_review::{
     AccountSummaryRowDto, CashBalanceDto, PortfolioSnapshotDto, PositionDto, PricedPositionDto,
     RecommendationDto, ReviewResultDto, ReviewTerminalStateDto, ValidationBadgeDto,
-    list_cash_balances, list_models, list_positions, portfolio_snapshot, run_review,
+    list_cash_balances, list_models, list_past_reviews, list_positions, open_past_review,
+    portfolio_snapshot, run_review,
 };
 use crate::services::{get_data_source_modes, logout};
 use crate::views::PortfolioIntakePanel;
@@ -78,7 +79,7 @@ pub fn PortfolioReviewView() -> Element {
     let mut positions = use_resource(move || async move { list_positions().await });
     let mut balances = use_resource(move || async move { list_cash_balances().await });
     let snapshot = use_resource(move || async move { portfolio_snapshot().await });
-    let models = use_resource(move || async move { list_models().await });
+    let mut models = use_resource(move || async move { list_models().await });
     let payroll_settings =
         use_resource(move || async move { get_payroll_contribution_settings().await });
     let mut connections = use_resource(move || async move { get_brokerage_connections().await });
@@ -465,6 +466,9 @@ pub fn PortfolioReviewView() -> Element {
             if *show_ai_review.read() {
                 section { class: "portfolio-card portfolio-ai-review",
                     ReviewPanel { models: models.read().clone() }
+                    super::model_tiers_panel::ModelTiersPanel {
+                        on_changed: move |()| models.restart(),
+                    }
                 }
             }
 
@@ -1540,16 +1544,19 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
     let mut running = use_signal(|| false);
     // The latest review result (or an error string for display).
     let mut result = use_signal(|| None::<Result<ReviewResultDto, String>>);
+    // Saved reviews (backlog item 25), reloaded after each new run.
+    let mut past = use_resource(move || async move { list_past_reviews().await });
 
-    // Seed the selection to the first allowed model when the list first resolves
-    // and nothing is selected yet.
+    // Select the first allowed model when the list resolves and nothing valid
+    // is selected: at first load, and after a tier pick (backlog item 29)
+    // replaces the selected model in the list, which would otherwise leave a
+    // model the server no longer allows selected.
     let model_list: Vec<String> = match &models {
         Some(Ok(list)) => list.clone(),
         _ => Vec::new(),
     };
-    if selected_model.read().is_empty()
-        && let Some(first) = model_list.first()
-    {
+    let selection_is_stale = !model_list.contains(&*selected_model.peek());
+    if selection_is_stale && let Some(first) = model_list.first() {
         selected_model.set(first.clone());
     }
 
@@ -1568,6 +1575,25 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
         result.set(None);
         spawn(async move {
             let outcome = run_review(model).await.map_err(|e| server_message(&e));
+            let saved = outcome.is_ok();
+            result.set(Some(outcome));
+            running.set(false);
+            if saved {
+                past.restart();
+            }
+        });
+    };
+
+    let mut on_open_past = move |run_id: uuid::Uuid| {
+        if *running.read() {
+            return;
+        }
+        running.set(true);
+        result.set(None);
+        spawn(async move {
+            let outcome = open_past_review(run_id)
+                .await
+                .map_err(|e| server_message(&e));
             result.set(Some(outcome));
             running.set(false);
         });
@@ -1596,8 +1622,16 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
                                 value: "{selected_model}",
                                 disabled: *running.read(),
                                 onchange: move |e| selected_model.set(e.value()),
+                                // `selected` on the option too: when a tier pick
+                                // swaps the list, the browser otherwise keeps the old
+                                // position and shows a model that will not run.
                                 for m in list {
-                                    option { key: "{m}", value: "{m}", "{m}" }
+                                    option {
+                                        key: "{m}",
+                                        value: "{m}",
+                                        selected: *selected_model.read() == m,
+                                        "{m}"
+                                    }
                                 }
                             }
                             button {
@@ -1609,6 +1643,35 @@ fn ReviewPanel(models: Option<Result<Vec<String>, ServerFnError>>) -> Element {
                         }
                     }
                 }
+            }}
+
+            {match &*past.read() {
+                Some(Ok(list)) if !list.is_empty() => {
+                    let list = list.clone();
+                    rsx! {
+                        details { class: "past-reviews",
+                            summary { "Past reviews ({list.len()})" }
+                            ul { class: "past-review-list",
+                                for row in list {
+                                    li { key: "{row.run_id}",
+                                        button {
+                                            class: "past-review-open",
+                                            disabled: *running.read(),
+                                            onclick: move |_| on_open_past(row.run_id),
+                                            span { class: "past-review-when", "{row.when}" }
+                                            span { class: "past-review-title", "{row.title}" }
+                                            span { class: "past-review-model", "{row.model_id}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Err(_)) => rsx! {
+                    p { class: "muted-text", "Past reviews could not be loaded." }
+                },
+                _ => rsx! {},
             }}
 
             {match &*result.read() {
@@ -1643,6 +1706,9 @@ fn server_message(e: &ServerFnError) -> String {
 fn ReviewResult(review: ReviewResultDto) -> Element {
     rsx! {
         div { class: "review-result",
+            if let Some(from) = &review.from_label {
+                p { class: "review-banner review-from-label", "{from}. The news below is from that day, not today." }
+            }
             TerminalStateBanner { state: review.terminal_state.clone() }
             if let Some(note) = &review.fallback_note {
                 p { class: "review-banner banner-info review-fallback-note", "{note}" }

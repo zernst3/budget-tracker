@@ -27,6 +27,7 @@ pub mod data_source;
 mod health;
 pub mod ledger;
 pub mod ledger_edit;
+pub mod model_tiers;
 pub mod month_view;
 pub mod passkey;
 pub mod plaid_vault_sync;

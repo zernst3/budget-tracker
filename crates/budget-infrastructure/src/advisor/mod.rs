@@ -25,6 +25,7 @@ pub mod gemini_http;
 pub mod goals_prompt;
 pub mod market_summary_prompt;
 pub mod mock;
+pub mod model_catalog;
 pub mod trade_intake;
 pub mod triage;
 pub mod web_research;
@@ -146,8 +147,10 @@ pub async fn generate_gemini_json(
             "role": "user",
             "parts": [{ "text": user_prompt }]
         }],
+        // No `temperature`: Google's troubleshooting page (checked 2026-12-11)
+        // says Gemini 3.6+ and 4 warn on temperature/top_p/top_k and will
+        // eventually reject them with 400.
         "generationConfig": {
-            "temperature": 0.1,
             "responseMimeType": "application/json"
         }
     });
@@ -176,6 +179,26 @@ pub async fn generate_gemini_json(
 }
 
 #[cfg(test)]
+mod sampling_param_tests {
+    /// Google is retiring `temperature`/`topP`/`topK` on Gemini 3.6+ and 4
+    /// (they will return 400); no request body in the crate may set them.
+    #[test]
+    fn no_request_sets_deprecated_sampling_parameters() {
+        for (name, source) in super::no_fabrication_tests::SOURCES {
+            for param in [
+                "\"temperature\"",
+                "\"topP\"",
+                "\"topK\"",
+                "\"top_p\"",
+                "\"top_k\"",
+            ] {
+                assert!(!source.contains(param), "{name} sends {param}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod no_fabrication_tests {
     //! Structural guard (like the `CATEGORY_SPENT_SQL` test): every source file
     //! that builds a Gemini `generateContent` request must send
@@ -184,7 +207,7 @@ mod no_fabrication_tests {
     //! item 26 every request goes through `gemini_http::post_generate`, which
     //! also refuses at run time a body whose system instruction lacks the rule.
 
-    const SOURCES: &[(&str, &str)] = &[
+    pub(super) const SOURCES: &[(&str, &str)] = &[
         ("mod.rs", include_str!("mod.rs")),
         ("amazon_email.rs", include_str!("amazon_email.rs")),
         ("assistant.rs", include_str!("assistant.rs")),
