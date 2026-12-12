@@ -470,6 +470,10 @@ pub(crate) const EXCLUDED_TABLES: &[(&str, &str)] = &[
         "dividend_events",
         "shared market-data cache with no user_id; re-fetched from the price providers",
     ),
+    (
+        "ai_model_tiers",
+        "app-wide AI model choice per tier with no user_id; re-picked from Google's model list",
+    ),
 ];
 
 /// Columns left out of otherwise exported tables, as `(table, column, reason)`.

@@ -212,6 +212,9 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
     let portfolio_settings_db = connect()
         .await
         .context("connecting to the database (portfolio account settings)")?;
+    let model_tiers_db = connect()
+        .await
+        .context("connecting to the database (AI model tiers)")?;
 
     // Apply pending schema migrations before serving any traffic (idempotent).
     run_pending_migrations(&db)
@@ -403,7 +406,10 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         ) {
             Ok(ps) => Some(
                 ps.with_settings_db(portfolio_settings_db)
-                    .with_live_quotes(std::sync::Arc::clone(&live_quotes_hub)),
+                    .with_live_quotes(std::sync::Arc::clone(&live_quotes_hub))
+                    .with_model_tiers(std::sync::Arc::new(
+                        budget_infrastructure::PostgresModelTierRepository::new(model_tiers_db),
+                    )),
             ),
             Err(e) => {
                 tracing::warn!("AI Portfolio Insights not wired (AI prerequisites missing): {e}");

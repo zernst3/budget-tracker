@@ -51,6 +51,8 @@ pub struct FinnhubNews {
     http: reqwest::Client,
     base_url: String,
     market_url: String,
+    /// The waits before retrying a 429 (one retry after ~1.5s).
+    retry_waits: Vec<std::time::Duration>,
 }
 
 impl FinnhubNews {
@@ -72,6 +74,7 @@ impl FinnhubNews {
             http,
             base_url,
             market_url: FINNHUB_MARKET_NEWS_URL.to_owned(),
+            retry_waits: vec![std::time::Duration::from_millis(1500)],
         }
     }
 
@@ -82,26 +85,36 @@ impl FinnhubNews {
             .get_secret(FINNHUB_API_KEY_SECRET)
             .await
             .map_err(|e| MarketDataError::SecretVault(e.to_string()))?;
-        let response = self
-            .http
-            .get(url)
-            .header("X-Finnhub-Token", api_key.as_str())
-            .send()
-            .await
-            .map_err(|e| MarketDataError::Api(format!("finnhub news request failed: {e}")))?;
-        let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(MarketDataError::RateLimited(format!(
-                "finnhub news http {status}"
-            )));
+        // One more try after a short wait on 429: Finnhub's per-second cap
+        // clears quickly, and a refused fetch leaves that holding without news
+        // in the review (prod 2026-12-11).
+        let mut waits = self.retry_waits.iter();
+        loop {
+            let response = self
+                .http
+                .get(url)
+                .header("X-Finnhub-Token", api_key.as_str())
+                .send()
+                .await
+                .map_err(|e| MarketDataError::Api(format!("finnhub news request failed: {e}")))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if let Some(wait) = waits.next() {
+                    tokio::time::sleep(*wait).await;
+                    continue;
+                }
+                return Err(MarketDataError::RateLimited(format!(
+                    "finnhub news http {status}"
+                )));
+            }
+            if !status.is_success() {
+                return Err(MarketDataError::Api(format!("finnhub news http {status}")));
+            }
+            return response
+                .text()
+                .await
+                .map_err(|e| MarketDataError::Api(format!("finnhub news body read failed: {e}")));
         }
-        if !status.is_success() {
-            return Err(MarketDataError::Api(format!("finnhub news http {status}")));
-        }
-        response
-            .text()
-            .await
-            .map_err(|e| MarketDataError::Api(format!("finnhub news body read failed: {e}")))
     }
 }
 
@@ -201,6 +214,34 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// Regression (prod 2026-12-11): a 429 left the holding with no news.
+    #[tokio::test]
+    async fn a_rate_limited_news_fetch_is_retried_once() {
+        use crate::InMemorySecretVault;
+        use crate::advisor::gemini_http::tests::fake_gemini;
+
+        let vault = Arc::new(InMemorySecretVault::new());
+        vault
+            .set_secret(FINNHUB_API_KEY_SECRET, "TEST-KEY-not-real")
+            .await
+            .unwrap();
+        let body = r#"[{"datetime":1796856708,"headline":"AAPL slips","id":1,"source":"Yahoo","summary":"","url":"https://example.test/a"}]"#;
+        let fake = fake_gemini(vec![(429, "{}"), (200, body)]).await;
+        let mut news = FinnhubNews::with_base_url(vault.clone(), fake.base.clone());
+        news.retry_waits = vec![std::time::Duration::ZERO];
+        let ticker = Ticker::try_new("AAPL").unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let items = news.company_news(&ticker, day, day).await.unwrap();
+        assert_eq!(items.len(), 1);
+
+        // Still refused after the retry: RateLimited, as before.
+        let fake = fake_gemini(vec![(429, "{}"), (429, "{}")]).await;
+        let mut news = FinnhubNews::with_base_url(vault, fake.base.clone());
+        news.retry_waits = vec![std::time::Duration::ZERO];
+        let err = news.company_news(&ticker, day, day).await.unwrap_err();
+        assert!(matches!(err, MarketDataError::RateLimited(_)), "{err:?}");
+    }
 
     #[test]
     fn parses_items_and_drops_undated_or_unlinked_ones() {

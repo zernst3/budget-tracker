@@ -65,6 +65,7 @@ mod m0022_retirement_goals;
 mod m0023_investment_account_profiles;
 mod m0024_account_value_snapshots;
 mod m0025_cash_balance_available;
+mod m0026_ai_model_tiers;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -101,6 +102,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0023_investment_account_profiles::Migration),
             Box::new(m0024_account_value_snapshots::Migration),
             Box::new(m0025_cash_balance_available::Migration),
+            Box::new(m0026_ai_model_tiers::Migration),
         ]
     }
 }

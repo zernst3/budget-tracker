@@ -21,6 +21,7 @@
 //!   - [`retirement_goals`] — the owner's retirement goals; one row per user, every field optional (m0022)
 //!   - [`investment_account_profiles`] — kind / access age per investment account; FK to `accounts` (m0023)
 //!   - [`account_value_snapshots`] — one app-saved value per account per day (m0024)
+//!   - [`ai_model_tiers`] — the owner's Gemini model pick per tier (m0026)
 //!
 //! Pure data shape — no business logic, no DTOs, no serde on `Model` (`ENTITIES-2`).
 //! NUMERIC money columns map to `rust_decimal::Decimal` (`BUDGET-MONEY-1`), never to
@@ -28,6 +29,7 @@
 
 pub mod account_value_snapshots;
 pub mod accounts;
+pub mod ai_model_tiers;
 pub mod budgets;
 pub mod cash_balances;
 pub mod categories;

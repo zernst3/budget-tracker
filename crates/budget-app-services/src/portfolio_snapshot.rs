@@ -10,8 +10,9 @@
 //!
 //! ## Concurrency (`ARCH-PARALLEL-INDEPENDENT-1`)
 //!
-//! Per-ticker `market.quote(..)` calls are independent, so they fan out
-//! concurrently via `try_join_all`. A provider error on ANY ticker fails the
+//! Per-ticker `market.quote(..)` calls are independent, so they run
+//! concurrently: once per distinct ticker, at most [`QUOTE_CONCURRENCY`] at a
+//! time. A provider error on ANY ticker fails the
 //! whole assembly (it is a transport failure, not a per-ticker degrade); a
 //! provider that wants a ticker to degrade returns `Ok(None)` instead.
 //!
@@ -38,13 +39,20 @@ use futures::future::try_join_all;
 
 use budget_domain::ids::UserId;
 use budget_domain::money::Money;
+use std::collections::HashMap;
+
 use budget_domain::portfolio::{
     CashBalance, MarketDataError, MarketDataProvider, NetWorth, PortfolioSnapshot, Position,
-    PriceQuote, PricedPosition, ShareProvenance,
+    PriceQuote, PricedPosition, ShareProvenance, Ticker,
 };
 
 use crate::error::ServiceError;
 use crate::portfolio_drip::DripCatchUpService;
+
+/// How many quote requests run at once. The default provider is Finnhub
+/// (60 calls a minute on the free plan, per its docs), shared with the review's
+/// news calls, so a snapshot asks a few at a time.
+pub const QUOTE_CONCURRENCY: usize = 4;
 
 /// Resolve quotes for `positions` concurrently and assemble the grounding
 /// [`PortfolioSnapshot`] (`ARCH-PARALLEL-INDEPENDENT-1`).
@@ -61,13 +69,15 @@ pub async fn assemble_snapshot(
     market: &dyn MarketDataProvider,
     now: DateTime<Utc>,
 ) -> Result<PortfolioSnapshot, MarketDataError> {
-    // Concurrent per-position quote fan-out. Each future resolves the ticker's
-    // quote; the position is moved into the future so the result zips back 1:1.
-    let priced = try_join_all(positions.into_iter().map(|position| async move {
-        let quote = market.quote(&position.ticker).await?;
-        Ok::<PricedPosition, MarketDataError>(price_position(position, quote))
-    }))
-    .await?;
+    // One quote per distinct ticker, a few at a time, then price every position.
+    let quotes = quote_distinct(market, positions.iter().map(|p| &p.ticker)).await?;
+    let priced = positions
+        .into_iter()
+        .map(|position| {
+            let quote = quotes.get(&position.ticker).cloned().flatten();
+            price_position(position, quote)
+        })
+        .collect();
 
     // v1 net worth is assets-only (`§Open Items 3` resolved): liabilities = ZERO,
     // a reserved flag, not an assumption — handled in `assemble_from_priced`.
@@ -121,19 +131,45 @@ pub async fn assemble_snapshot_with_drip(
 
     // 2. Concurrent quote fan-out over the estimated positions, carrying each
     // position's provenance onto the priced row.
-    let priced = try_join_all(estimated.into_iter().map(|(position, provenance)| {
-        let market = &market;
-        async move {
-            let quote = market.quote(&position.ticker).await?;
-            Ok::<PricedPosition, MarketDataError>(price_position_with_provenance(
-                position, quote, provenance,
-            ))
-        }
-    }))
-    .await
-    .map_err(|e| ServiceError::AdvisorTransport(e.to_string()))?;
+    let quotes = quote_distinct(market, estimated.iter().map(|(p, _)| &p.ticker))
+        .await
+        .map_err(|e| ServiceError::AdvisorTransport(e.to_string()))?;
+    let priced = estimated
+        .into_iter()
+        .map(|(position, provenance)| {
+            let quote = quotes.get(&position.ticker).cloned().flatten();
+            price_position_with_provenance(position, quote, provenance)
+        })
+        .collect();
 
     Ok(assemble_from_priced(user_id, priced, cash_balances, now))
+}
+
+/// Quote each DISTINCT ticker once, at most [`QUOTE_CONCURRENCY`] at a time
+/// (`SPIRIT-OPTIMIZE-1`: no N+1). A ticker held in several accounts used to be
+/// fetched once per position, all at once, which ran Finnhub past its rate
+/// limit (prod 2026-12-11). A provider error on any ticker fails the whole
+/// assembly, as before.
+async fn quote_distinct<'a>(
+    market: &dyn MarketDataProvider,
+    tickers: impl Iterator<Item = &'a Ticker>,
+) -> Result<HashMap<Ticker, Option<PriceQuote>>, MarketDataError> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    let mut distinct: Vec<Ticker> = Vec::new();
+    for t in tickers {
+        if !distinct.contains(t) {
+            distinct.push(t.clone());
+        }
+    }
+    futures::stream::iter(distinct)
+        .map(|ticker| async move {
+            let quote = market.quote(&ticker).await?;
+            Ok::<_, MarketDataError>((ticker, quote))
+        })
+        .buffer_unordered(QUOTE_CONCURRENCY)
+        .try_collect()
+        .await
 }
 
 /// Build the aggregate [`PortfolioSnapshot`] from already-priced positions +
@@ -393,6 +429,63 @@ mod tests {
         )
         .await;
         assert_eq!(out, Err(MarketDataError::Api("boom".to_owned())));
+    }
+
+    /// Counts calls per ticker and the most calls in flight at once.
+    #[derive(Default)]
+    struct CountingMarket {
+        calls: std::sync::Mutex<HashMap<String, usize>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MarketDataProvider for CountingMarket {
+        async fn quote(&self, ticker: &Ticker) -> Result<Option<PriceQuote>, MarketDataError> {
+            use std::sync::atomic::Ordering;
+            *self
+                .calls
+                .lock()
+                .unwrap()
+                .entry(ticker.as_str().to_owned())
+                .or_default() += 1;
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(quote(
+                10_000,
+                PriceProvenance::Market {
+                    source: "test".to_owned(),
+                },
+            )))
+        }
+    }
+
+    /// Regression (2026-12-11 prod): ~50 positions fanned out one Finnhub call
+    /// each, all at once, so Finnhub answered 429 and the review's news calls
+    /// right after it were refused too. Each distinct ticker is now asked once,
+    /// a few at a time.
+    #[tokio::test]
+    async fn each_ticker_is_quoted_once_and_only_a_few_at_a_time() {
+        use std::sync::atomic::Ordering;
+        let tickers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"];
+        // Every ticker held in three accounts: 24 positions, 8 tickers.
+        let positions: Vec<Position> = (0..3)
+            .flat_map(|_| tickers.iter().map(|t| position(t, 1)))
+            .collect();
+        let market = CountingMarket::default();
+        let snap = assemble_snapshot(UserId::generate(), positions, vec![], &market, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(snap.positions.len(), 24, "every position is still priced");
+        assert!(snap.positions.iter().all(|p| p.quote.is_some()));
+        let calls = market.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 8);
+        assert!(calls.values().all(|n| *n == 1), "{calls:?}");
+        assert!(market.max_in_flight.load(Ordering::SeqCst) <= QUOTE_CONCURRENCY);
     }
 
     #[tokio::test]

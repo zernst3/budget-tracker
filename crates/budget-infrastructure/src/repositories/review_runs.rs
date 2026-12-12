@@ -15,11 +15,14 @@
 //! [`map_read`], not a panic).
 
 use async_trait::async_trait;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, DatabaseBackend, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, Statement,
+};
 
 use budget_domain::RepositoryError;
-use budget_domain::ids::UserId;
-use budget_domain::portfolio::ReviewRun;
+use budget_domain::ids::{ReviewRunId, UserId};
+use budget_domain::portfolio::{ReviewRun, ReviewRunSummary, ReviewTerminalState};
 use budget_domain::repositories::ReviewRunRepository;
 use budget_domain::uow::UnitOfWork;
 
@@ -29,6 +32,38 @@ use budget_mappers::review_runs as review_runs_mapper;
 use crate::conn::with_conn;
 use crate::error::map_db_err;
 use crate::repositories::map_read;
+
+/// The "Past reviews" list: the light columns plus the first recommendation's
+/// title read out of the JSONB, never the snapshot or raw output
+/// (`SPIRIT-OPTIMIZE-1`). Served by the `(user_id, occurred_at DESC)` index.
+// Source: review_runs as created in m0007 (`RUST-SEAORM-RAW-SQL-ESCAPE-1`).
+const SUMMARIES_SQL: &str = "SELECT id, model_id, terminal_state::text AS terminal_state, \
+     recommendations->0->>'title' AS first_title, occurred_at \
+     FROM review_runs WHERE user_id = $1 ORDER BY occurred_at DESC LIMIT $2";
+
+#[derive(Debug, FromQueryResult)]
+struct SummaryRow {
+    id: uuid::Uuid,
+    model_id: String,
+    terminal_state: String,
+    first_title: Option<String>,
+    occurred_at: chrono::DateTime<chrono::FixedOffset>,
+}
+
+/// The stored enum label to the domain state (labels from m0007's enum).
+fn terminal_state_from_label(label: &str) -> Result<ReviewTerminalState, RepositoryError> {
+    Ok(match label {
+        "completed" => ReviewTerminalState::Completed,
+        "no_verifiable_insights" => ReviewTerminalState::NoVerifiableInsights,
+        "empty_portfolio" => ReviewTerminalState::EmptyPortfolio,
+        "malformed_output" => ReviewTerminalState::MalformedOutput,
+        other => {
+            return Err(RepositoryError::Database(format!(
+                "unknown review terminal state '{other}'"
+            )));
+        }
+    })
+}
 
 /// `SeaORM`-backed [`ReviewRunRepository`] (append-only audit log).
 pub struct PostgresReviewRunRepository {
@@ -83,6 +118,51 @@ impl ReviewRunRepository for PostgresReviewRunRepository {
             .map(|m| review_runs_mapper::model_to_domain(m).map_err(map_read))
             .collect()
     }
+
+    async fn list_summaries(
+        &self,
+        user_id: UserId,
+        limit: u64,
+    ) -> Result<Vec<ReviewRunSummary>, RepositoryError> {
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            SUMMARIES_SQL,
+            [
+                user_id.value().into(),
+                i64::try_from(limit).unwrap_or(i64::MAX).into(),
+            ],
+        );
+        let rows = SummaryRow::find_by_statement(stmt)
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(ReviewRunSummary {
+                    id: ReviewRunId::new(r.id),
+                    model_id: r.model_id,
+                    terminal_state: terminal_state_from_label(&r.terminal_state)?,
+                    first_title: r.first_title,
+                    occurred_at: r.occurred_at.with_timezone(&chrono::Utc),
+                })
+            })
+            .collect()
+    }
+
+    async fn get_for_user(
+        &self,
+        user_id: UserId,
+        id: ReviewRunId,
+    ) -> Result<Option<ReviewRun>, RepositoryError> {
+        // Owner-scoped: another user's id finds nothing.
+        review_runs::Entity::find_by_id(id.value())
+            .filter(review_runs::Column::UserId.eq(user_id.value()))
+            .one(&self.db)
+            .await
+            .map_err(map_db_err)?
+            .map(|m| review_runs_mapper::model_to_domain(m).map_err(map_read))
+            .transpose()
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +197,27 @@ mod tests {
             review_kind: budget_domain::portfolio::ReviewKind::Recommendations,
             news: Vec::new(),
         }
+    }
+
+    #[test]
+    fn every_stored_terminal_state_label_maps() {
+        assert_eq!(
+            terminal_state_from_label("completed").unwrap(),
+            ReviewTerminalState::Completed
+        );
+        assert_eq!(
+            terminal_state_from_label("no_verifiable_insights").unwrap(),
+            ReviewTerminalState::NoVerifiableInsights
+        );
+        assert_eq!(
+            terminal_state_from_label("empty_portfolio").unwrap(),
+            ReviewTerminalState::EmptyPortfolio
+        );
+        assert_eq!(
+            terminal_state_from_label("malformed_output").unwrap(),
+            ReviewTerminalState::MalformedOutput
+        );
+        assert!(terminal_state_from_label("other").is_err());
     }
 
     /// `list_for_user` maps a stored row through the JSONB-decoding mapper. A

@@ -30,7 +30,7 @@ use crate::ids::{
 use crate::month::Month;
 use crate::paycheck_config::PaycheckConfig;
 use crate::plaid_item::PlaidItem;
-use crate::portfolio::{CashBalanceSource, Position, PositionSource, ReviewRun};
+use crate::portfolio::{CashBalanceSource, Position, PositionSource, ReviewRun, ReviewRunSummary};
 use crate::portfolio::{DividendEvent, DripApplication, Ticker};
 use crate::projections::CategorySpent;
 use crate::repayment_obligation::RepaymentObligation;
@@ -667,6 +667,43 @@ pub trait ReviewRunRepository: Send + Sync {
     /// # Errors
     /// [`RepositoryError`] on any persistence failure.
     async fn list_for_user(&self, user_id: UserId) -> Result<Vec<ReviewRun>, RepositoryError>;
+
+    /// The newest `limit` runs as light rows for a "Past reviews" list
+    /// (backlog item 25): no snapshot, no raw output. The default derives them
+    /// from [`Self::list_for_user`]; the Postgres repository reads only the
+    /// columns it needs (`SPIRIT-OPTIMIZE-1`).
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure.
+    async fn list_summaries(
+        &self,
+        user_id: UserId,
+        limit: u64,
+    ) -> Result<Vec<ReviewRunSummary>, RepositoryError> {
+        Ok(self
+            .list_for_user(user_id)
+            .await?
+            .iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(ReviewRunSummary::of)
+            .collect())
+    }
+
+    /// One run, only if it belongs to `user_id` (`None` otherwise).
+    ///
+    /// # Errors
+    /// [`RepositoryError`] on any persistence failure.
+    async fn get_for_user(
+        &self,
+        user_id: UserId,
+        id: crate::ids::ReviewRunId,
+    ) -> Result<Option<ReviewRun>, RepositoryError> {
+        Ok(self
+            .list_for_user(user_id)
+            .await?
+            .into_iter()
+            .find(|r| r.id == id))
+    }
 }
 
 /// Persistence for the [`Position`] aggregate (`REPO-1`).

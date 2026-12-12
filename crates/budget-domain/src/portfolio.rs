@@ -633,6 +633,36 @@ pub struct ReviewRun {
     pub occurred_at: DateTime<Utc>,
 }
 
+/// A light row for the "Past reviews" list (backlog item 25): enough to
+/// label a saved review without loading its snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRunSummary {
+    /// The run's id (open it with `ReviewRunRepository::get_for_user`).
+    pub id: ReviewRunId,
+    /// The model that wrote it.
+    pub model_id: String,
+    /// How the run ended.
+    pub terminal_state: ReviewTerminalState,
+    /// The first recommendation's title, if any (e.g. "Today's market").
+    pub first_title: Option<String>,
+    /// When the review ran, UTC.
+    pub occurred_at: DateTime<Utc>,
+}
+
+impl ReviewRunSummary {
+    /// The summary of a full run.
+    #[must_use]
+    pub fn of(run: &ReviewRun) -> Self {
+        Self {
+            id: run.id,
+            model_id: run.model_id.clone(),
+            terminal_state: run.terminal_state.clone(),
+            first_title: run.recommendations.first().map(|r| r.title.clone()),
+            occurred_at: run.occurred_at,
+        }
+    }
+}
+
 /// The terminal classification of a review run.
 ///
 /// A stale/failed quote is NOT a terminal state — it degrades a position to
@@ -701,6 +731,11 @@ pub struct AdvisorOutput {
     /// [`AdvisorError`], not an `AdvisorOutput`). Persisted to
     /// `review_runs.finish_reason`.
     pub finish_reason: Option<String>,
+    /// The model that actually wrote the output, when the advisor fell back
+    /// from its configured model because that one was busy (backlog item 26).
+    /// `None` means the configured model ([`InvestmentAdvisor::model_id`])
+    /// answered. The use-case records this one on `review_runs.model_id`.
+    pub answered_by: Option<String>,
 }
 
 /// The market-data port — resolves a per-ticker quote.
@@ -1002,6 +1037,7 @@ mod tests {
             prompt_tokens: None,
             completion_tokens: None,
             finish_reason: None,
+            answered_by: None,
         };
         assert_eq!(output.finish_reason, None);
     }

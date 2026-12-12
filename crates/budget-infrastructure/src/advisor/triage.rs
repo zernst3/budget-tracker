@@ -34,7 +34,7 @@ use budget_domain::auth::SecretVault;
 use budget_domain::money::Money;
 use budget_domain::portfolio::AdvisorError;
 
-use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET};
+use super::gemini::GEMINI_API_KEY_SECRET;
 use super::wire::GeminiResponse;
 
 /// Outflows at or above this exact dollar amount ($500.00) are eligible to be
@@ -332,14 +332,8 @@ impl GeminiTriageSuggester {
             }
         });
 
-        let url = format!(
-            "{base}/{model}:generateContent",
-            base = GEMINI_API_BASE,
-            model = self.model_id,
-        );
         let raw_body = super::post_gemini_json_with_retry(
             &self.http,
-            &url,
             api_key,
             &self.model_id,
             "triage",

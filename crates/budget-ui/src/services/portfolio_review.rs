@@ -348,6 +348,107 @@ pub struct ReviewResultDto {
     /// found, or the search was unavailable).
     #[serde(default)]
     pub web_research_note: Option<String>,
+    /// The model that wrote this review (`review_runs.model_id`).
+    #[serde(default)]
+    pub model_id: String,
+    /// Set when the chosen model was busy and another one wrote the review
+    /// (backlog item 26), e.g. "Written by gemini-3.8-flash because
+    /// gemini-4-hydrogen was busy."
+    #[serde(default)]
+    pub fallback_note: Option<String>,
+    /// Set when this is a saved review reopened from the list (backlog item
+    /// 25), e.g. "Saved review from Dec 10, 2026, 3:31 PM ET", so old news is
+    /// never mistaken for today's.
+    #[serde(default)]
+    pub from_label: Option<String>,
+}
+
+/// One row of the "Past reviews" list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastReviewDto {
+    /// The saved run's id (pass to `open_past_review`).
+    pub run_id: Uuid,
+    /// When it ran, in the home time zone, e.g. "Dec 10, 2026, 3:31 PM ET".
+    pub when: String,
+    /// The model that wrote it.
+    pub model_id: String,
+    /// The first card's title, or a short state label when it had none.
+    pub title: String,
+}
+
+/// How many past reviews the list shows.
+pub const PAST_REVIEWS_SHOWN: u64 = 50;
+
+/// A UTC time as the home time zone's wall clock ("Dec 10, 2026, 3:31 PM ET").
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn format_et(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.with_timezone(&chrono_tz::America::New_York)
+        .format("%b %-d, %Y, %-I:%M %p ET")
+        .to_string()
+}
+
+/// The list row for a saved run.
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn past_review_to_dto(s: &budget_domain::portfolio::ReviewRunSummary) -> PastReviewDto {
+    use budget_domain::portfolio::ReviewTerminalState as S;
+    let title = s
+        .first_title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            match s.terminal_state {
+                S::Completed | S::NoVerifiableInsights => "Review (no cards)",
+                S::EmptyPortfolio => "Empty portfolio",
+                S::MalformedOutput => "Unreadable model output",
+            }
+            .to_owned()
+        });
+    PastReviewDto {
+        run_id: s.id.value(),
+        when: format_et(s.occurred_at),
+        model_id: s.model_id.clone(),
+        title,
+    }
+}
+
+/// The note shown when `answered` (the model that wrote the review) is not
+/// the `chosen` one. `None` when the chosen model answered.
+#[must_use]
+pub fn fallback_note(chosen: &str, answered: &str) -> Option<String> {
+    (chosen != answered && !answered.is_empty())
+        .then(|| format!("Written by {answered} because {chosen} was busy."))
+}
+
+/// The message and status for a review that produced nothing. A busy or
+/// out-of-quota Gemini gets a plain explanation; anything else keeps the
+/// detail. Nothing is saved on these paths, so trying again is always safe.
+#[cfg(feature = "server")]
+#[must_use]
+pub(crate) fn review_failure(err: &budget_app_services::ServiceError) -> (u16, String) {
+    let text = err.to_string();
+    if let Some(i) = text.find("gemini busy on every model: ") {
+        let tried = &text[i + "gemini busy on every model: ".len()..];
+        return (
+            503,
+            format!(
+                "Gemini is overloaded right now, so no review was written. Tried: {tried}. \
+                 Nothing was saved; try again in a few minutes."
+            ),
+        );
+    }
+    if let Some(i) = text.find("gemini refused every model: ") {
+        let tried = &text[i + "gemini refused every model: ".len()..];
+        return (
+            429,
+            format!(
+                "The Gemini API quota refused every model, so no review was written. \
+                 Tried: {tried}. Nothing was saved."
+            ),
+        );
+    }
+    (500, text)
 }
 
 /// One same-day headline shown under the review.
@@ -1253,6 +1354,9 @@ pub fn review_run_to_dto(run: &budget_domain::portfolio::ReviewRun) -> ReviewRes
             .collect(),
         web_research: None,
         web_research_note: None,
+        model_id: run.model_id.clone(),
+        fallback_note: None,
+        from_label: None,
     }
 }
 
@@ -1328,14 +1432,26 @@ fn parse_model_ids(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Resolve the allowed model-id list from `GEMINI_MODEL_IDS` (comma-separated),
-/// falling back to the seeded default. Delegates parsing to [`parse_model_ids`].
+/// The configured model-id list from `GEMINI_MODEL_IDS` (comma-separated),
+/// falling back to the seeded default: Pro, Flash, Lite by position.
 #[cfg(feature = "server")]
 #[must_use]
-pub fn allowed_model_ids() -> Vec<String> {
+pub fn configured_model_ids() -> Vec<String> {
     let raw =
         std::env::var("GEMINI_MODEL_IDS").unwrap_or_else(|_| DEFAULT_GEMINI_MODEL_IDS.to_owned());
     parse_model_ids(&raw)
+}
+
+/// The allow-list every AI feature uses: the configured list with the owner's
+/// saved tier picks in their tiers' places (backlog item 29; picks as last
+/// read by `model_tiers::server::refresh_picks`).
+#[cfg(feature = "server")]
+#[must_use]
+pub fn allowed_model_ids() -> Vec<String> {
+    budget_domain::ai_models::effective_model_ids(
+        &configured_model_ids(),
+        &crate::services::model_tiers::server::cached_picks(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2325,6 +2441,8 @@ pub async fn list_models() -> Result<Vec<String>, ServerFnError> {
     use crate::services::gate::require_authed_user;
 
     let _user = require_authed_user().await?;
+    let state = crate::server_state::PortfolioState::extract().await?;
+    crate::services::model_tiers::server::refresh_picks(&state).await;
     let models = allowed_model_ids();
     if models.is_empty() {
         return Err(ServerFnError::ServerError {
@@ -2404,6 +2522,7 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
         crate::server_state::MonthViewState::extract(),
     )?;
 
+    crate::services::model_tiers::server::refresh_picks(&state).await;
     // Validate the chosen model id against the allow-list (locked decision #1).
     // A model id NOT in the list is a typed 400 (a tampered/stale client choice),
     // never silently honored.
@@ -2441,9 +2560,17 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
     let run = service
         .generate_portfolio_review(user.id(), now)
         .await
-        .map_err(|e| internal_error(e.to_string()))?;
+        .map_err(|e| {
+            let (code, message) = review_failure(&e);
+            ServerFnError::ServerError {
+                message,
+                code,
+                details: None,
+            }
+        })?;
 
     let mut dto = review_run_to_dto(&run);
+    dto.fallback_note = fallback_note(&model_id, &run.model_id);
     // Holdings that moved with no headline: ask Google Search (real path only;
     // the mock path makes no network calls). A failure here never fails the
     // review; it is reported in a note.
@@ -2451,10 +2578,13 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
         let moves = unexplained_moves(&run.snapshot);
         if !moves.is_empty() {
             let tickers: Vec<&str> = moves.iter().map(|m| m.ticker.as_str()).collect();
+            // Start at the model that just answered (a busy chosen model
+            // would only waste the retries again), then fall back below it.
             let research = budget_infrastructure::GeminiWebResearch::new(
                 std::sync::Arc::clone(vault),
-                model_id,
+                run.model_id.clone(),
             )
+            .with_fallbacks(&allowed)
             .explain_moves(&moves, run.snapshot.captured_at.date_naive())
             .await;
             match research {
@@ -2500,6 +2630,56 @@ pub async fn run_review(model_id: String) -> Result<ReviewResultDto, ServerFnErr
             }
         }
     }
+    Ok(dto)
+}
+
+/// The newest saved reviews for the "Past reviews" list (backlog item 25),
+/// light rows only.
+///
+/// # Errors
+/// `ServerFnError` (401) without a valid session; 500 on a read failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn list_past_reviews() -> Result<Vec<PastReviewDto>, ServerFnError> {
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+    let rows = state
+        .review_runs
+        .list_summaries(user.id(), PAST_REVIEWS_SHOWN)
+        .await
+        .map_err(|e| internal_error(e.to_string()))?;
+    Ok(rows.iter().map(past_review_to_dto).collect())
+}
+
+/// Reopen one saved review exactly as it was shown (same cards, news and
+/// links), labelled with when it ran. Owner-scoped: another user's id is 404.
+///
+/// # Errors
+/// `ServerFnError` (401) without a valid session; 404 if the run is not the
+/// user's; 500 on a read failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn open_past_review(run_id: Uuid) -> Result<ReviewResultDto, ServerFnError> {
+    use crate::server_state::PortfolioState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = PortfolioState::extract().await?;
+    let run = state
+        .review_runs
+        .get_for_user(user.id(), budget_domain::ids::ReviewRunId::new(run_id))
+        .await
+        .map_err(|e| internal_error(e.to_string()))?
+        .ok_or_else(|| ServerFnError::ServerError {
+            message: "That saved review was not found.".to_owned(),
+            code: 404,
+            details: None,
+        })?;
+    let mut dto = review_run_to_dto(&run);
+    dto.from_label = Some(format!("Saved review from {}", format_et(run.occurred_at)));
     Ok(dto)
 }
 
@@ -3087,6 +3267,79 @@ mod tests {
             ticker: Ticker::try_new("AAPL").unwrap(),
         });
         assert_eq!(s, "AAPL unrealized gain");
+    }
+
+    #[test]
+    fn past_reviews_show_eastern_time_and_a_title() {
+        use budget_domain::ids::ReviewRunId;
+        use budget_domain::portfolio::{ReviewRunSummary, ReviewTerminalState};
+        use chrono::TimeZone;
+        // 20:31 UTC on Dec 10 is 3:31 PM in New York (EST, UTC-5).
+        let at = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 10, 20, 31, 0)
+            .unwrap();
+        assert_eq!(format_et(at), "Dec 10, 2026, 3:31 PM ET");
+        let summary = ReviewRunSummary {
+            id: ReviewRunId::generate(),
+            model_id: "gemini-3.8-flash".to_owned(),
+            terminal_state: ReviewTerminalState::Completed,
+            first_title: Some("Today's market".to_owned()),
+            occurred_at: at,
+        };
+        let dto = past_review_to_dto(&summary);
+        assert_eq!(dto.title, "Today's market");
+        assert_eq!(dto.when, "Dec 10, 2026, 3:31 PM ET");
+        let no_cards = ReviewRunSummary {
+            first_title: None,
+            terminal_state: ReviewTerminalState::MalformedOutput,
+            ..summary
+        };
+        assert_eq!(
+            past_review_to_dto(&no_cards).title,
+            "Unreadable model output"
+        );
+    }
+
+    #[test]
+    fn fallback_note_names_both_models_only_when_they_differ() {
+        assert_eq!(fallback_note("big", "big"), None);
+        assert_eq!(fallback_note("big", ""), None);
+        assert_eq!(
+            fallback_note("gemini-4-hydrogen", "gemini-3.8-flash").as_deref(),
+            Some("Written by gemini-3.8-flash because gemini-4-hydrogen was busy.")
+        );
+    }
+
+    #[test]
+    fn a_busy_gemini_failure_reads_plainly_and_is_a_503() {
+        use budget_app_services::ServiceError;
+        use budget_domain::portfolio::AdvisorError;
+        let busy = ServiceError::AdvisorTransport(
+            AdvisorError::Unavailable(
+                "gemini busy on every model: big (503 busy), lite (503 busy)".to_owned(),
+            )
+            .to_string(),
+        );
+        let (code, msg) = review_failure(&busy);
+        assert_eq!(code, 503);
+        assert!(msg.starts_with("Gemini is overloaded right now"), "{msg}");
+        assert!(
+            msg.contains("Tried: big (503 busy), lite (503 busy)."),
+            "{msg}"
+        );
+
+        let quota = ServiceError::AdvisorTransport(
+            AdvisorError::RateLimited(
+                "gemini refused every model: big (429 rate limited)".to_owned(),
+            )
+            .to_string(),
+        );
+        assert_eq!(review_failure(&quota).0, 429);
+
+        let other = ServiceError::AdvisorTransport("secret vault failure: x".to_owned());
+        let (code, msg) = review_failure(&other);
+        assert_eq!(code, 500);
+        assert!(msg.contains("secret vault failure"));
     }
 
     #[test]

@@ -69,6 +69,12 @@ pub(crate) const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.
 pub struct GeminiAdvisor {
     vault: Arc<dyn SecretVault>,
     model_id: String,
+    /// The models to try, in order: `model_id` first, then its fallbacks
+    /// (backlog item 26). Just `[model_id]` unless [`Self::with_fallbacks`].
+    chain: Vec<String>,
+    /// The `generateContent` base ([`super::gemini_http::api_base`]).
+    base: String,
+    policy: super::gemini_http::RetryPolicy,
     http: reqwest::Client,
 }
 
@@ -86,9 +92,29 @@ impl GeminiAdvisor {
             .unwrap_or_default();
         Self {
             vault,
+            chain: vec![model_id.clone()],
             model_id,
+            base: super::gemini_http::api_base(),
+            policy: super::gemini_http::RetryPolicy::interactive(),
             http,
         }
+    }
+
+    /// Fall back down `allowed` (the `GEMINI_MODEL_IDS` order) when the chosen
+    /// model stays busy: only to the models AFTER it
+    /// ([`super::gemini_http::fallback_chain`]).
+    #[must_use]
+    pub fn with_fallbacks(mut self, allowed: &[String]) -> Self {
+        self.chain = super::gemini_http::fallback_chain(&self.model_id, allowed);
+        self
+    }
+
+    /// Point at another endpoint with another retry policy (tests).
+    #[cfg(test)]
+    fn with_endpoint(mut self, base: &str, policy: super::gemini_http::RetryPolicy) -> Self {
+        self.base = base.to_owned();
+        self.policy = policy;
+        self
     }
 
     /// The JSON `responseSchema` the model must conform to (§0.5). Identical for
@@ -329,47 +355,33 @@ impl InvestmentAdvisor for GeminiAdvisor {
             },
         };
 
-        // 4. Call Gemini. The key rides only in the request header (never in a
-        // log; `x-goog-api-key` is the header form, avoiding it landing in any
-        // URL-logging middleware).
-        let url = format!(
-            "{base}/{model}:generateContent",
-            base = GEMINI_API_BASE,
-            model = self.model_id,
-        );
-        let response = self
-            .http
-            .post(&url)
-            .header("x-goog-api-key", api_key.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), &api_key)))?;
-
-        // 5. Map HTTP status to a typed error (no key, no raw Gemini error body
-        // in the returned error). Log a sanitized snippet from Gemini's error
-        // message so local smoke tests reveal bad model IDs or quota blocks.
-        let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, &api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini rate limited");
-            return Err(AdvisorError::RateLimited(format!("gemini http {status}")));
-        }
-        if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, &api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini api error");
-            return Err(AdvisorError::Api(format!("gemini http {status}")));
+        // 4. Call Gemini: retry a busy model, then fall back down the chain
+        // (backlog item 26). The key rides only in the `x-goog-api-key` header
+        // and is redacted from every log and error (`gemini_http`).
+        let body = serde_json::to_value(&body)
+            .map_err(|e| AdvisorError::Api(format!("gemini request encode failed: {e}")))?;
+        let answer = super::gemini_http::post_generate(
+            &self.http,
+            &self.base,
+            api_key.as_str(),
+            &self.chain,
+            "portfolio_review",
+            &body,
+            &self.policy,
+        )
+        .await?;
+        if !answer.skipped.is_empty() {
+            tracing::info!(
+                answered_by = %answer.model_id,
+                skipped = ?answer.skipped,
+                "portfolio review fell back to another model"
+            );
         }
 
         // 6. Deserialize the envelope, then map through the SAME wire->domain path
         // the mock uses. A decode/parse failure is a Parse error carrying the raw
         // body (the use-case persists it as MalformedOutput).
-        let raw_body = response
-            .text()
-            .await
-            .map_err(|e| AdvisorError::Api(redact(&e.to_string(), &api_key)))?;
+        let raw_body = answer.body;
         let envelope: GeminiResponse = serde_json::from_str(&raw_body).map_err(|e| {
             AdvisorError::Parse(format!("gemini response envelope decode failed: {e}"))
         })?;
@@ -378,6 +390,9 @@ impl InvestmentAdvisor for GeminiAdvisor {
         // 7. The real adapter fills prompt_hash over the rendered prompt (the mock
         // stubs it empty).
         output.prompt_hash = prompt_hash;
+        if answer.model_id != self.model_id {
+            output.answered_by = Some(answer.model_id);
+        }
         Ok(output)
     }
 
@@ -718,6 +733,48 @@ mod tests {
             confidence_enum,
             &serde_json::json!(["high", "medium", "low"])
         );
+    }
+
+    /// Backlog item 26 regression: one 503 used to fail the whole review
+    /// (seen in prod 2026-12-11, three times in a row on gemini-4-hydrogen).
+    #[tokio::test]
+    async fn a_busy_model_falls_back_and_the_output_names_who_answered() {
+        use super::super::gemini_http::{RetryPolicy, tests::fake_gemini};
+        use crate::InMemorySecretVault;
+
+        let vault = Arc::new(InMemorySecretVault::new());
+        vault
+            .set_secret(GEMINI_API_KEY_SECRET, "TEST-KEY-not-real")
+            .await
+            .unwrap();
+        let allowed = vec!["big".to_owned(), "mid".to_owned(), "lite".to_owned()];
+
+        // Busy once, then answers: same model, no fallback recorded.
+        let fake = fake_gemini(vec![(503, "{}"), (200, CAPTURED_RESPONSE)]).await;
+        let advisor = GeminiAdvisor::new(vault.clone(), "big".to_owned())
+            .with_fallbacks(&allowed)
+            .with_endpoint(&fake.base, RetryPolicy::immediate(1));
+        let out = advisor.recommend(&fixed_snapshot()).await.unwrap();
+        assert_eq!(out.answered_by, None);
+        assert_eq!(out.recommendations.len(), 1);
+        assert!(!out.prompt_hash.is_empty());
+
+        // Busy through its retry: "mid" writes it.
+        let fake = fake_gemini(vec![(503, "{}"), (503, "{}"), (200, CAPTURED_RESPONSE)]).await;
+        let advisor = GeminiAdvisor::new(vault.clone(), "big".to_owned())
+            .with_fallbacks(&allowed)
+            .with_endpoint(&fake.base, RetryPolicy::immediate(1));
+        let out = advisor.recommend(&fixed_snapshot()).await.unwrap();
+        assert_eq!(out.answered_by.as_deref(), Some("mid"));
+        assert_eq!(advisor.model_id(), "big", "the chosen model is unchanged");
+
+        // The last model has nothing below it to fall back to.
+        let fake = fake_gemini(vec![(503, "{}"); 2]).await;
+        let advisor = GeminiAdvisor::new(vault, "lite".to_owned())
+            .with_fallbacks(&allowed)
+            .with_endpoint(&fake.base, RetryPolicy::immediate(1));
+        let err = advisor.recommend(&fixed_snapshot()).await.unwrap_err();
+        assert!(matches!(err, AdvisorError::Unavailable(_)), "{err:?}");
     }
 
     #[test]

@@ -26,7 +26,7 @@ use serde_json::json;
 use budget_domain::auth::SecretVault;
 use budget_domain::portfolio::AdvisorError;
 
-use super::gemini::{GEMINI_API_BASE, GEMINI_API_KEY_SECRET, redact, summarize_gemini_error};
+use super::gemini::GEMINI_API_KEY_SECRET;
 
 /// The most holdings researched in one call (keeps searches, and cost, small).
 pub const MAX_RESEARCHED_MOVES: usize = 8;
@@ -63,7 +63,8 @@ pub struct WebResearch {
 /// The Gemini web-research client.
 pub struct GeminiWebResearch {
     vault: Arc<dyn SecretVault>,
-    model_id: String,
+    /// The models to try in order (the chosen one, then its fallbacks).
+    chain: Vec<String>,
     http: reqwest::Client,
 }
 
@@ -77,9 +78,19 @@ impl GeminiWebResearch {
             .unwrap_or_default();
         Self {
             vault,
-            model_id,
+            chain: vec![model_id],
             http,
         }
+    }
+
+    /// Fall back down `allowed` after the first model when it stays busy
+    /// ([`super::gemini_http::fallback_chain`]).
+    #[must_use]
+    pub fn with_fallbacks(mut self, allowed: &[String]) -> Self {
+        if let Some(first) = self.chain.first().cloned() {
+            self.chain = super::gemini_http::fallback_chain(&first, allowed);
+        }
+        self
     }
 
     /// Research why `moves` happened on `today` (at most
@@ -106,33 +117,18 @@ impl GeminiWebResearch {
             "contents": [{ "parts": [{ "text": research_prompt(moves, today) }] }],
             "tools": [{ "google_search": {} }],
         });
-        let url = format!(
-            "{GEMINI_API_BASE}/{model}:generateContent",
-            model = self.model_id
-        );
-        let response = self
-            .http
-            .post(&url)
-            .header("x-goog-api-key", api_key.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdvisorError::Unavailable(redact(&e.to_string(), &api_key)))?;
-        let status = response.status();
-        if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
-            let detail = summarize_gemini_error(&err_body, &api_key);
-            tracing::warn!(%status, model = %self.model_id, %detail, "gemini web research error");
-            return Err(if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                AdvisorError::RateLimited(format!("gemini http {status}"))
-            } else {
-                AdvisorError::Api(format!("gemini http {status}"))
-            });
-        }
-        let raw = response
-            .text()
-            .await
-            .map_err(|e| AdvisorError::Api(redact(&e.to_string(), &api_key)))?;
+        // Retry a busy model, then fall back down the chain (backlog item 26).
+        let raw = super::gemini_http::post_generate(
+            &self.http,
+            &super::gemini_http::api_base(),
+            api_key.as_str(),
+            &self.chain,
+            "web_research",
+            &body,
+            &super::gemini_http::RetryPolicy::interactive(),
+        )
+        .await?
+        .body;
         parse_grounded_answer(&raw)
     }
 }

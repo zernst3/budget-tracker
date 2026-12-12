@@ -416,7 +416,10 @@ fn completed_run(
     ReviewRun {
         id: ReviewRunId::generate(),
         user_id,
-        model_id: advisor.model_id().to_owned(),
+        // The model that wrote it: a fallback when the chosen one was busy.
+        model_id: output
+            .answered_by
+            .unwrap_or_else(|| advisor.model_id().to_owned()),
         prompt_hash: output.prompt_hash,
         raw_output: output.raw_output,
         snapshot,
