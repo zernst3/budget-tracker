@@ -421,22 +421,27 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
 
     // Forwarded Amazon emails (`POST /api/ingest/amazon`): mounted only when the
     // forwarder is configured, the owner resolved and the AI reader is wired.
-    let amazon_reader = portfolio_state.as_ref().map(|ps| match &ps.advisor_mode {
-        crate::server_state::PortfolioAdvisorMode::Mock => {
-            crate::amazon_ingest::EmailReader::Offline
-        }
-        crate::server_state::PortfolioAdvisorMode::Real { vault } => {
-            crate::amazon_ingest::EmailReader::Gemini {
-                vault: std::sync::Arc::clone(vault),
-                models: crate::services::portfolio_review::allowed_model_ids(),
+    let amazon_reader: Option<std::sync::Arc<dyn crate::amazon_ingest::reader::EmailReader>> =
+        portfolio_state.as_ref().map(|ps| match &ps.advisor_mode {
+            crate::server_state::PortfolioAdvisorMode::Mock => {
+                std::sync::Arc::new(crate::amazon_ingest::reader::OfflineReader)
+                    as std::sync::Arc<dyn crate::amazon_ingest::reader::EmailReader>
             }
-        }
-    });
+            crate::server_state::PortfolioAdvisorMode::Real { vault } => {
+                std::sync::Arc::new(crate::amazon_ingest::reader::GeminiReader {
+                    vault: std::sync::Arc::clone(vault),
+                    models: crate::services::portfolio_review::allowed_model_ids(),
+                })
+            }
+        });
     let amazon_ingest = match ingest_user {
         Some((user_id, tracking_start_date)) => crate::amazon_ingest::AmazonIngestState::from_env(
             user_id,
             tracking_start_date,
             amazon_reader,
+            std::sync::Arc::new(crate::amazon_ingest::ledger::MonthViewLedger::new(
+                month_view_state.clone(),
+            )),
             Database::connect(&database_url)
                 .await
                 .context("connecting to the database (Amazon email)")?,
@@ -444,6 +449,12 @@ pub async fn build_router() -> anyhow::Result<axum::Router> {
         .map_err(|e| anyhow::anyhow!("configuring the Amazon email route: {e}"))?,
         None => None,
     };
+    // Emails saved before this start that were not finished (a redeploy killed
+    // their task): ONE query now, then each is scheduled. No timer, no polling,
+    // so the database can sleep when nothing is pending.
+    if let Some(state) = &amazon_ingest {
+        crate::amazon_ingest::worker::spawn_startup_sweep(state.clone());
+    }
 
     // Retirement goals on /account and the once-a-day account snapshot
     // (docs/PORTFOLIO_REVIEW_REDESIGN.md stages 1-2). No background task: the

@@ -1,5 +1,9 @@
-//! `inbound_emails` — one forwarded email received (`m0020`,
-//! `budget_domain::inbound_email`). Never holds the email body.
+//! `inbound_emails` — one forwarded email received (`m0020`, `m0027`,
+//! `budget_domain::inbound_email`). Holds the email text only while the row is
+//! not done (`ck_inbound_emails_done_no_body`). `kind` and `outcome` are NULL
+//! until it is done (`ck_inbound_emails_done_has_outcome`). Uniqueness the macro
+//! cannot express lives in the migrations: `(user_id, message_id)` and
+//! `mailgun_token` (m0020).
 
 use sea_orm::entity::prelude::*;
 
@@ -50,12 +54,21 @@ pub struct Model {
     pub received_at: DateTimeWithTimeZone,
     pub sender: String,
     pub subject: String,
-    pub kind: InboundEmailKind,
-    pub outcome: InboundEmailOutcome,
+    pub kind: Option<InboundEmailKind>,
+    pub outcome: Option<InboundEmailOutcome>,
     pub order_number: Option<String>,
     pub transaction_id: Option<Uuid>,
     pub detail: Option<String>,
     pub reviewed_at: Option<DateTimeWithTimeZone>,
+    /// `received`, `reading` or `done` (m0027).
+    pub status: String,
+    pub attempts: i32,
+    pub next_attempt_at: Option<DateTimeWithTimeZone>,
+    pub claimed_until: Option<DateTimeWithTimeZone>,
+    pub last_error: Option<String>,
+    pub from_address: Option<String>,
+    pub email_text: Option<String>,
+    pub email_date: Option<Date>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

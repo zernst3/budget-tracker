@@ -11,11 +11,19 @@
 //!    domain, or Gmail's own forwarding confirmation (strangers), and
 //! 5. no DMARC failure (spoofed Amazon mail).
 //!
-//! Replies follow Mailgun's retry rules: `200` when handled (including emails
-//! that only wait for review), `406` to refuse without a retry, `503` when
-//! something is briefly down so Mailgun tries again (it retries for 8 hours).
-//! A retried delivery of an email already recorded gets `200` and changes
-//! nothing; one order can never become two rows (`amazon:` keys are unique).
+//! The request then only SAVES the email (`inbound_emails`, status `received`)
+//! and answers; it never waits for the AI, because Mailgun gives up after 10 s.
+//! A detached task ([`worker`]) reads it afterwards and changes the ledger.
+//!
+//! Replies follow Mailgun's retry rules: `200` when saved (or already saved),
+//! `406` to refuse without a retry, `503` when something is briefly down so
+//! Mailgun tries again (it retries for 8 hours). A retried delivery of an email
+//! already saved gets `200` and changes nothing; one order can never become two
+//! rows (`amazon:` keys are unique).
+
+pub mod ledger;
+pub mod reader;
+pub mod worker;
 
 use std::sync::Arc;
 
@@ -25,16 +33,16 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, Utc};
 
-use budget_app_services::amazon_email::{LedgerChange, PlanInput, lookup_for, plan};
 use budget_domain::auth::SecretVault;
 use budget_domain::ids::{AccountId, InboundEmailId, UserId};
-use budget_domain::inbound_email::{AmazonEmail, InboundEmail, InboundEmailRepository};
-use budget_infrastructure::advisor::amazon_email::{
-    EmailToRead, forwarding_confirmation, read_offline, read_with_gemini,
+use budget_domain::inbound_email::{
+    InboundEmailRepository, InsertReceived, NewInboundEmail, cap_email_text,
 };
+use budget_infrastructure::advisor::amazon_email::{EmailToRead, forwarding_confirmation};
 use budget_infrastructure::inbound::{MailgunMessage, verify_signature};
 
-use crate::server_state::MonthViewState;
+use self::ledger::AmazonLedger;
+use self::reader::EmailReader;
 
 /// Key Vault secret holding Mailgun's HTTP webhook signing key (in the vault
 /// that holds `mailgun-api-key`).
@@ -44,24 +52,8 @@ pub const FORWARDER_ENV: &str = "AMAZON_EMAIL_FORWARDER";
 /// Optional: the ledger account id of the Amazon store card.
 pub const ACCOUNT_ENV: &str = "AMAZON_EMAIL_ACCOUNT_ID";
 
-/// After this long, a request that still cannot be read (the AI is down) is
-/// kept as a review item instead of asking Mailgun to retry, so no email is
-/// lost when Mailgun's 8 hours of retries run out.
-const GIVE_UP_RETRYING_AFTER_HOURS: i64 = 6;
-
-/// How the email text is read.
-#[derive(Clone)]
-pub enum EmailReader {
-    /// `AI_MODE=mock`: the offline reader, no network.
-    Offline,
-    /// Gemini through `vault`, trying `models` in order.
-    Gemini {
-        /// Holds `gemini-api-key`.
-        vault: Arc<dyn SecretVault>,
-        /// Allowed model ids (`GEMINI_MODEL_IDS`).
-        models: Vec<String>,
-    },
-}
+/// The clock the route and its worker read (tests replace it).
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
 /// Everything the route needs. Mounted only when [`FORWARDER_ENV`] is set and
 /// the single user resolved.
@@ -80,7 +72,11 @@ pub struct AmazonIngestState {
     /// The email records.
     pub inbound: Arc<dyn InboundEmailRepository>,
     /// How emails are read.
-    pub reader: EmailReader,
+    pub reader: Arc<dyn EmailReader>,
+    /// The ledger the worker reads and writes.
+    pub ledger: Arc<dyn AmazonLedger>,
+    /// Now (UTC).
+    pub now: Clock,
 }
 
 fn reply(status: StatusCode, msg: &'static str) -> Response {
@@ -90,10 +86,7 @@ fn reply(status: StatusCode, msg: &'static str) -> Response {
 /// The route handler. Answers `404` when the route is not configured (no
 /// [`AmazonIngestState`] mounted).
 pub async fn handle(req: Request) -> Response {
-    let (Some(state), Some(month_view)) = (
-        req.extensions().get::<AmazonIngestState>().cloned(),
-        req.extensions().get::<MonthViewState>().cloned(),
-    ) else {
+    let Some(state) = req.extensions().get::<AmazonIngestState>().cloned() else {
         return reply(StatusCode::NOT_FOUND, "not found");
     };
     let fields = match extract_fields(req).await {
@@ -104,62 +97,22 @@ pub async fn handle(req: Request) -> Response {
         }
     };
     let msg = MailgunMessage::from_fields(fields);
-    let now = Utc::now();
+    let now = (state.now)();
 
-    // 1-2. Signature and age.
-    let key = match state.mailgun_vault.get_secret(SIGNING_KEY_SECRET).await {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("amazon ingest: signing key unavailable: {e}");
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "try again later");
-        }
+    let message_id = match verify_request(&state, &msg, now).await {
+        Ok(message_id) => message_id,
+        Err(refusal) => return refusal,
     };
-    if !verify_signature(&msg.token, &msg.timestamp, &msg.signature, key.as_str()) {
-        tracing::warn!("amazon ingest: bad Mailgun signature");
-        return reply(StatusCode::NOT_ACCEPTABLE, "bad signature");
-    }
-    if !msg.is_fresh(now) {
-        tracing::warn!("amazon ingest: request signed too long ago");
-        return reply(StatusCode::NOT_ACCEPTABLE, "stale request");
-    }
-
-    // A retried delivery of an email already handled: nothing to do.
-    let message_id = msg
-        .message_id()
-        .unwrap_or_else(|| format!("mailgun-token:{}", msg.token));
-    match state
-        .inbound
-        .find_by_message_id(state.user_id, &message_id)
-        .await
-    {
-        Ok(Some(_)) => return reply(StatusCode::OK, "already received"),
-        Ok(None) => {}
-        Err(e) => {
-            tracing::error!("amazon ingest: record lookup failed: {e}");
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "try again later");
-        }
-    }
-    // 3. Single-use token.
-    match state.inbound.token_used(&msg.token).await {
-        Ok(false) => {}
-        Ok(true) => {
-            tracing::warn!("amazon ingest: replayed Mailgun token");
-            return reply(StatusCode::NOT_ACCEPTABLE, "replayed request");
-        }
-        Err(e) => {
-            tracing::error!("amazon ingest: token lookup failed: {e}");
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "try again later");
-        }
-    }
 
     // 4-5. Who sent it.
     let from_address = msg.from_address();
     let text = readable_text(&msg, &from_address);
+    let email_date = email_date(&msg, now);
     let to_read = EmailToRead {
         subject: &msg.subject,
         from_address: &from_address,
         text: &text,
-        date: email_date(&msg, now),
+        date: email_date,
     };
     let is_gmail_confirmation = forwarding_confirmation(&to_read).is_some();
     let from_owner = msg.forwarded_by(&state.forwarder) && msg.from_domain_is("amazon.com");
@@ -172,29 +125,101 @@ pub async fn handle(req: Request) -> Response {
         return reply(StatusCode::NOT_ACCEPTABLE, "failed DMARC");
     }
 
-    // Read it.
-    let email = match read(&state.reader, &to_read).await {
-        Ok(e) => e,
-        Err(why) if signed_hours_ago(&msg, now) < GIVE_UP_RETRYING_AFTER_HOURS => {
-            tracing::warn!("amazon ingest: could not read the email yet, retry: {why}");
-            return reply(StatusCode::SERVICE_UNAVAILABLE, "try again later");
+    // Save it, then answer. The read happens in a detached task.
+    let (kept_text, cut) = cap_email_text(&text);
+    if cut {
+        tracing::warn!(
+            "amazon ingest: email text of {} bytes cut to {} bytes before saving",
+            text.len(),
+            kept_text.len()
+        );
+    }
+    let id = InboundEmailId::generate();
+    let saved = state
+        .inbound
+        .insert_received(&NewInboundEmail {
+            id,
+            user_id: state.user_id,
+            message_id,
+            mailgun_token: msg.token.clone(),
+            received_at: now,
+            sender: msg.sender.chars().take(320).collect(),
+            subject: msg.subject.chars().take(500).collect(),
+            from_address,
+            email_text: kept_text.to_owned(),
+            email_date,
+        })
+        .await;
+    match saved {
+        Ok(InsertReceived::Inserted) => {
+            worker::spawn_read(state, id, None);
+            reply(StatusCode::OK, "received")
         }
-        Err(why) => AmazonEmail::Unreadable {
-            reason: format!(
-                "\"{}\" could not be read after hours of retries ({why}). Check it in your \
-                 mail and add it by hand if needed.",
-                msg.subject
-            ),
-        },
-    };
-
-    match apply(&state, &month_view, &msg, &message_id, &email, now).await {
-        Ok(()) => reply(StatusCode::OK, "received"),
+        // The same email arrived twice at once: the other delivery saved it.
+        Ok(InsertReceived::DuplicateMessage) => reply(StatusCode::OK, "already received"),
+        Ok(InsertReceived::DuplicateToken) => {
+            tracing::warn!("amazon ingest: replayed Mailgun token");
+            reply(StatusCode::NOT_ACCEPTABLE, "replayed request")
+        }
         Err(e) => {
-            tracing::error!("amazon ingest: saving failed: {e}");
+            tracing::error!("amazon ingest: saving the email failed: {e}");
             reply(StatusCode::SERVICE_UNAVAILABLE, "try again later")
         }
     }
+}
+
+/// Checks 1-3: Mailgun's signature, its age, a retried delivery of an email
+/// already saved (`200`) and a replayed token. Returns the email's `Message-Id`
+/// (or a stand-in) when the request may go on, else the response to send.
+async fn verify_request(
+    state: &AmazonIngestState,
+    msg: &MailgunMessage,
+    now: DateTime<Utc>,
+) -> Result<String, Response> {
+    let key = match state.mailgun_vault.get_secret(SIGNING_KEY_SECRET).await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("amazon ingest: signing key unavailable: {e}");
+            return Err(reply(StatusCode::SERVICE_UNAVAILABLE, "try again later"));
+        }
+    };
+    if !verify_signature(&msg.token, &msg.timestamp, &msg.signature, key.as_str()) {
+        tracing::warn!("amazon ingest: bad Mailgun signature");
+        return Err(reply(StatusCode::NOT_ACCEPTABLE, "bad signature"));
+    }
+    if !msg.is_fresh(now) {
+        tracing::warn!("amazon ingest: request signed too long ago");
+        return Err(reply(StatusCode::NOT_ACCEPTABLE, "stale request"));
+    }
+
+    let message_id = msg
+        .message_id()
+        .unwrap_or_else(|| format!("mailgun-token:{}", msg.token));
+    match state
+        .inbound
+        .message_recorded(state.user_id, &message_id)
+        .await
+    {
+        Ok(true) => return Err(reply(StatusCode::OK, "already received")),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!("amazon ingest: record lookup failed: {e}");
+            return Err(reply(StatusCode::SERVICE_UNAVAILABLE, "try again later"));
+        }
+    }
+    // 3. Single-use token.
+    match state.inbound.token_used(&msg.token).await {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::warn!("amazon ingest: replayed Mailgun token");
+            return Err(reply(StatusCode::NOT_ACCEPTABLE, "replayed request"));
+        }
+        Err(e) => {
+            tracing::error!("amazon ingest: token lookup failed: {e}");
+            return Err(reply(StatusCode::SERVICE_UNAVAILABLE, "try again later"));
+        }
+    }
+    Ok(message_id)
 }
 
 /// The text the reader sees. Gmail's confirmation link may sit only in an
@@ -209,94 +234,6 @@ fn readable_text(msg: &MailgunMessage, from_address: &str) -> String {
     }
 }
 
-async fn read(reader: &EmailReader, email: &EmailToRead<'_>) -> Result<AmazonEmail, String> {
-    match reader {
-        EmailReader::Offline => Ok(read_offline(email)),
-        EmailReader::Gemini { vault, models } => read_with_gemini(vault.as_ref(), models, email)
-            .await
-            .map_err(|e| e.to_string()),
-    }
-}
-
-/// Plan the email's ledger change, save it, then record the email. Saving
-/// the row first is safe: if the record fails, Mailgun retries, and the row's
-/// unique key makes the second attempt a no-op.
-async fn apply(
-    state: &AmazonIngestState,
-    month_view: &MonthViewState,
-    msg: &MailgunMessage,
-    message_id: &str,
-    email: &AmazonEmail,
-    now: DateTime<Utc>,
-) -> Result<(), String> {
-    let lookup = lookup_for(email, message_id);
-    let existing = match &lookup {
-        Some(l) => month_view
-            .transactions
-            .find_by_plaid_transaction_id(&l.key)
-            .await
-            .map_err(|e| e.to_string())?
-            .filter(|t| t.user_id == state.user_id),
-        None => None,
-    };
-    let month = match lookup.as_ref().map(|l| l.new_row_date) {
-        Some(date) if existing.is_none() => {
-            crate::services::assistant::resolve_open_month_for_write(
-                state.user_id,
-                date,
-                state.tracking_start_date,
-                month_view,
-            )
-            .await
-            .map(|m| m.id)
-            .map_err(|e| server_fn_message(&e))
-        }
-        _ => Err("no new row".to_owned()),
-    };
-    let planned = plan(
-        email,
-        &PlanInput {
-            user_id: state.user_id,
-            account_id: state.account_id,
-            message_id,
-            existing: existing.as_ref(),
-            month,
-            now,
-        },
-    );
-    match &planned.change {
-        LedgerChange::Create(row) => month_view
-            .transactions
-            .save(row.as_ref(), None)
-            .await
-            .map_err(|e| e.to_string())?,
-        LedgerChange::None => {}
-    }
-    let record = InboundEmail {
-        id: InboundEmailId::generate(),
-        user_id: state.user_id,
-        message_id: message_id.to_owned(),
-        mailgun_token: msg.token.clone(),
-        received_at: now,
-        sender: msg.sender.chars().take(320).collect(),
-        subject: msg.subject.chars().take(500).collect(),
-        kind: planned.kind,
-        outcome: planned.outcome,
-        order_number: planned.order_number,
-        transaction_id: planned.transaction_id,
-        detail: planned.detail,
-        reviewed_at: None,
-    };
-    state.inbound.save(&record).await.map_err(|e| e.to_string())
-}
-
-fn server_fn_message(e: &dioxus::prelude::ServerFnError) -> String {
-    match e {
-        dioxus::prelude::ServerFnError::ServerError { message, .. } => message.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// The email's own date in the home time zone (its `Date` header), else today.
 fn email_date(msg: &MailgunMessage, now: DateTime<Utc>) -> NaiveDate {
     let when = msg
@@ -305,15 +242,6 @@ fn email_date(msg: &MailgunMessage, now: DateTime<Utc>) -> NaiveDate {
         .map_or(now, |d| d.with_timezone(&Utc));
     when.with_timezone(&chrono_tz::America::New_York)
         .date_naive()
-}
-
-fn signed_hours_ago(msg: &MailgunMessage, now: DateTime<Utc>) -> i64 {
-    msg.timestamp
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0))
-        .map_or(0, |signed| (now - signed).num_hours())
 }
 
 /// The posted fields: `multipart/form-data` when the email has attachments,
@@ -361,7 +289,8 @@ impl AmazonIngestState {
     pub fn from_env(
         user_id: UserId,
         tracking_start_date: NaiveDate,
-        reader: Option<EmailReader>,
+        reader: Option<Arc<dyn EmailReader>>,
+        ledger: Arc<dyn AmazonLedger>,
         db: sea_orm::DatabaseConnection,
     ) -> Result<Option<Self>, String> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
@@ -403,6 +332,8 @@ impl AmazonIngestState {
                 db,
             )),
             reader,
+            ledger,
+            now: Arc::new(Utc::now),
         }))
     }
 }

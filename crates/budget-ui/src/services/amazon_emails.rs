@@ -104,7 +104,7 @@ pub async fn dismiss_amazon_email_review(
     let Some(state) = ingest_state().await else {
         return Err(bad_request("review item not found"));
     };
-    let Some(mut record) = state
+    let Some(record) = state
         .inbound
         .find(user.id(), id)
         .await
@@ -113,10 +113,9 @@ pub async fn dismiss_amazon_email_review(
         return Err(bad_request("review item not found"));
     };
     if record.reviewed_at.is_none() {
-        record.reviewed_at = Some(chrono::Utc::now());
         state
             .inbound
-            .save(&record)
+            .mark_reviewed(user.id(), id, chrono::Utc::now())
             .await
             .map_err(|e| server_error(&e.to_string()))?;
     }

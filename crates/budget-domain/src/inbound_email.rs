@@ -18,6 +18,12 @@
 //! Amounts are never guessed: a figure the email does not show word for word is
 //! a review item, not a row ([`amount_appears_in`]).
 //!
+//! The email is saved first and read afterwards (m0027): a row starts as
+//! [`InboundEmailStatus::Received`] holding the fields the reader needs, a
+//! worker claims it ([`InboundEmailStatus::Reading`]), reads it, changes the
+//! ledger and finishes it ([`InboundEmailStatus::Done`]). Only finished rows
+//! have a `kind` and an `outcome`, and they no longer hold the email text.
+//!
 //! This module holds the types and the port; the parser and the repository
 //! live in `budget-infrastructure` (`DOMAIN-1`).
 
@@ -75,8 +81,19 @@ pub enum InboundEmailOutcome {
     NeedsReview,
 }
 
-/// One forwarded email received (a row of `inbound_emails`). The body is never
-/// stored.
+/// Where a forwarded email is in being handled (`inbound_emails.status`, m0027).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundEmailStatus {
+    /// Saved, waiting for a worker (or for its next retry).
+    Received,
+    /// A worker holds the claim and is reading it.
+    Reading,
+    /// Finished: it has a kind and an outcome, and no email text.
+    Done,
+}
+
+/// One finished forwarded email (a row of `inbound_emails` with
+/// `status = 'done'`). The body is never kept once the row is done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundEmail {
     /// Surrogate key (`DOMAIN-2`).
@@ -235,21 +252,169 @@ pub fn google_mail_link_in(text: &str) -> Option<&str> {
         })
 }
 
+/// An email just received, saved before anything reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInboundEmail {
+    /// Surrogate key.
+    pub id: InboundEmailId,
+    /// The budget's owner.
+    pub user_id: UserId,
+    /// The email's `Message-Id` (or `mailgun-token:<token>` when it has none).
+    pub message_id: String,
+    /// Mailgun's single-use token.
+    pub mailgun_token: String,
+    /// When the app received it (UTC): the start of the give-up clock.
+    pub received_at: DateTime<Utc>,
+    /// The forwarding address (envelope sender).
+    pub sender: String,
+    /// The email's subject.
+    pub subject: String,
+    /// The bare `From` address.
+    pub from_address: String,
+    /// The text the reader sees (at most [`MAX_EMAIL_TEXT_BYTES`]).
+    pub email_text: String,
+    /// The email's own date in the home time zone, fixed at receipt.
+    pub email_date: NaiveDate,
+}
+
+/// The most email text kept for the reader (256 KiB); longer text is cut.
+pub const MAX_EMAIL_TEXT_BYTES: usize = 256 * 1024;
+
+/// `text` cut to [`MAX_EMAIL_TEXT_BYTES`] at a character boundary, and whether
+/// it was cut.
+#[must_use]
+pub fn cap_email_text(text: &str) -> (&str, bool) {
+    if text.len() <= MAX_EMAIL_TEXT_BYTES {
+        return (text, false);
+    }
+    let mut end = MAX_EMAIL_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+/// How saving a received email ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertReceived {
+    /// A new row was saved.
+    Inserted,
+    /// The same `(user, Message-Id)` is already saved (a re-delivery, or two
+    /// deliveries at once).
+    DuplicateMessage,
+    /// Another email already used this Mailgun token (a replay).
+    DuplicateToken,
+}
+
+/// A row a worker has claimed: everything the reader and the ledger step need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedEmail {
+    /// Surrogate key.
+    pub id: InboundEmailId,
+    /// The budget's owner.
+    pub user_id: UserId,
+    /// The email's `Message-Id`.
+    pub message_id: String,
+    /// When it was first received (the give-up clock).
+    pub received_at: DateTime<Utc>,
+    /// The email's subject.
+    pub subject: String,
+    /// The bare `From` address.
+    pub from_address: String,
+    /// The text to read.
+    pub email_text: String,
+    /// The email's date.
+    pub email_date: NaiveDate,
+    /// Claims so far, this one included (1 on the first attempt).
+    pub attempts: i32,
+}
+
+/// What a worker records when it finishes a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailFinish {
+    /// What the email was.
+    pub kind: InboundEmailKind,
+    /// What the app did.
+    pub outcome: InboundEmailOutcome,
+    /// The order number, when the email shows one.
+    pub order_number: Option<String>,
+    /// The ledger row created or already present.
+    pub transaction_id: Option<TransactionId>,
+    /// Why it needs review, or the Gmail confirmation code.
+    pub detail: Option<String>,
+}
+
+/// A row not yet done, as the startup sweep sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedEmail {
+    /// Surrogate key.
+    pub id: InboundEmailId,
+    /// `Received` or `Reading`.
+    pub status: InboundEmailStatus,
+    /// When a `Received` row is next due (None: now).
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    /// When a `Reading` row's claim expires.
+    pub claimed_until: Option<DateTime<Utc>>,
+}
+
 /// Stores [`InboundEmail`] records.
 #[async_trait::async_trait]
 pub trait InboundEmailRepository: Send + Sync {
-    /// The record for the email `message_id` of `user_id`, if one exists.
-    async fn find_by_message_id(
+    /// Whether any record (in any status) exists for the email `message_id` of
+    /// `user_id`.
+    async fn message_recorded(
         &self,
         user_id: UserId,
         message_id: &str,
-    ) -> Result<Option<InboundEmail>, RepositoryError>;
+    ) -> Result<bool, RepositoryError>;
+
+    /// Save a received email as `status = 'received'`. A unique violation is
+    /// an answer, not an error ([`InsertReceived`]).
+    async fn insert_received(
+        &self,
+        email: &NewInboundEmail,
+    ) -> Result<InsertReceived, RepositoryError>;
+
+    /// Claim row `id` in ONE atomic statement: it must be `received`, or
+    /// `reading` with a claim that expired before `now`. On success it is
+    /// `reading` until `now + lease`, `attempts` is one higher, and the row's
+    /// fields are returned. `None`: another worker holds it, or it is done.
+    async fn claim(
+        &self,
+        id: InboundEmailId,
+        now: DateTime<Utc>,
+        lease: chrono::Duration,
+    ) -> Result<Option<ClaimedEmail>, RepositoryError>;
+
+    /// Give a claimed row back as `received`, due again at `next_attempt_at`,
+    /// remembering why the attempt failed.
+    async fn release_for_retry(
+        &self,
+        id: InboundEmailId,
+        next_attempt_at: DateTime<Utc>,
+        last_error: &str,
+    ) -> Result<(), RepositoryError>;
+
+    /// Mark row `id` done with `finish`, and clear its email text, in one
+    /// statement.
+    async fn finish(&self, id: InboundEmailId, finish: &EmailFinish)
+    -> Result<(), RepositoryError>;
+
+    /// Every row not done (`received`, or `reading`), oldest first. Run once
+    /// at startup; never on a timer.
+    async fn list_unfinished(&self) -> Result<Vec<UnfinishedEmail>, RepositoryError>;
 
     /// Whether a request carrying this Mailgun token was already accepted.
     async fn token_used(&self, mailgun_token: &str) -> Result<bool, RepositoryError>;
 
-    /// Insert or update a record.
-    async fn save(&self, email: &InboundEmail) -> Result<(), RepositoryError>;
+    /// Mark the finished record `id` of `user_id` as seen by the owner (it
+    /// leaves `/pending`). Does nothing when it is already marked or unknown.
+    async fn mark_reviewed(
+        &self,
+        user_id: UserId,
+        id: InboundEmailId,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError>;
 
     /// The user's records waiting on review, oldest first.
     async fn list_open_reviews(
@@ -302,6 +467,20 @@ mod tests {
         assert!(!amount_appears_in(Money::from_minor(4_820), "Total 48.20"));
         assert!(!amount_appears_in(Money::from_minor(482), "Total $4.825"));
         assert!(amount_appears_in(Money::from_minor(5), "Tax $0.05"));
+    }
+
+    #[test]
+    fn email_text_is_cut_to_the_cap_at_a_character_boundary() {
+        let short = "Order Total: $20.00";
+        assert_eq!(cap_email_text(short), (short, false));
+        let exact = "a".repeat(MAX_EMAIL_TEXT_BYTES);
+        assert_eq!(cap_email_text(&exact).0.len(), MAX_EMAIL_TEXT_BYTES);
+        assert!(!cap_email_text(&exact).1);
+        // A 3-byte character straddling the cap is dropped whole, not split.
+        let straddling = format!("{}€", "a".repeat(MAX_EMAIL_TEXT_BYTES - 1));
+        let (kept, cut) = cap_email_text(&straddling);
+        assert!(cut);
+        assert_eq!(kept.len(), MAX_EMAIL_TEXT_BYTES - 1);
     }
 
     #[test]

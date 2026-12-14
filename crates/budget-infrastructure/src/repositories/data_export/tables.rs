@@ -377,6 +377,10 @@ pub(crate) const EXPORTED_TABLES: &[ExportTable] = &[
             col("transaction_id", Text),
             col("detail", Text),
             col("reviewed_at", Timestamp),
+            // m0027: processing state. The other new columns are excluded
+            // (EXCLUDED_COLUMNS).
+            col("status", Text),
+            col("attempts", Integer),
         ],
     },
     // m0022-m0024 (goals-based review, stages 1-2): the owner's own inputs and
@@ -501,6 +505,36 @@ pub(crate) const EXCLUDED_COLUMNS: &[(&str, &str, &str)] = &[
         "inbound_emails",
         "mailgun_token",
         "Mailgun webhook signature token",
+    ),
+    (
+        "inbound_emails",
+        "next_attempt_at",
+        "retry scheduling state (m0027); only meaningful to the running app",
+    ),
+    (
+        "inbound_emails",
+        "claimed_until",
+        "worker claim lease (m0027); only meaningful to the running app",
+    ),
+    (
+        "inbound_emails",
+        "last_error",
+        "diagnostic text of the last failed read attempt (m0027)",
+    ),
+    (
+        "inbound_emails",
+        "from_address",
+        "email content kept only until the email is read (m0027)",
+    ),
+    (
+        "inbound_emails",
+        "email_text",
+        "email content kept only until the email is read (m0027)",
+    ),
+    (
+        "inbound_emails",
+        "email_date",
+        "email content kept only until the email is read (m0027)",
     ),
 ];
 
