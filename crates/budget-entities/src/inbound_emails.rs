@@ -69,6 +69,9 @@ pub struct Model {
     pub from_address: Option<String>,
     pub email_text: Option<String>,
     pub email_date: Option<Date>,
+    /// Positive dollar figure the reader saw for an order-like review item (m0028).
+    #[sea_orm(column_type = "Decimal(Some((18, 2)))", nullable)]
+    pub suggested_amount: Option<Decimal>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

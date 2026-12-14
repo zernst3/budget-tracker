@@ -50,6 +50,8 @@ pub fn html_to_text(html: &str) -> String {
             "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "td" | "table"
         ) {
             out.push('\n');
+        } else if name == "sup" {
+            out.push(' ');
         }
     }
 
@@ -85,6 +87,17 @@ mod tests {
         assert_eq!(
             html_to_text(html),
             "Order #\n112-1\nOrder Total:\n$48.20\nTom & Jerry"
+        );
+    }
+
+    #[test]
+    fn superscript_cents_stay_separated_from_dollars() {
+        let html =
+            "<table><tr><td>Grand Total:</td><td><span>$12<sup>34</sup></span></td></tr></table>";
+        let text = html_to_text(html);
+        assert!(
+            text.contains("$12 34") || text.contains("$12.34"),
+            "expected separated cents, got: {text:?}"
         );
     }
 }

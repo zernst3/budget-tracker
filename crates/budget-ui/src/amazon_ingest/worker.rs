@@ -122,13 +122,11 @@ pub async fn process_once(state: &AmazonIngestState, id: InboundEmailId) -> Step
             tracing::warn!("amazon ingest: could not read {id} yet, will retry: {why}");
             return release(state, &claimed, now, &why).await;
         }
-        Err(why) => AmazonEmail::Unreadable {
-            reason: format!(
-                "\"{}\" could not be read after hours of retries ({why}). Check it in your \
-                 mail and add it by hand if needed.",
-                claimed.subject
-            ),
-        },
+        Err(why) => AmazonEmail::unreadable(format!(
+            "\"{}\" could not be read after hours of retries ({why}). Check it in your \
+             mail and add it by hand if needed.",
+            claimed.subject
+        )),
     };
 
     let finish = match apply(state, &claimed, &email, now).await {
@@ -180,6 +178,7 @@ async fn retry_or_give_up(
              hand if needed.",
             claimed.subject
         )),
+        suggested_amount: None,
     };
     match state.inbound.finish(claimed.id, &review).await {
         Ok(()) => {
@@ -262,6 +261,7 @@ async fn apply(
         order_number: planned.order_number,
         transaction_id: planned.transaction_id,
         detail: planned.detail,
+        suggested_amount: planned.suggested_amount,
     })
 }
 
