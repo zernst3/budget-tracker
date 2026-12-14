@@ -244,7 +244,13 @@ dotenvy = "0.15"
 [dev-dependencies]
 async-trait = { workspace = true }
 chrono = { workspace = true }
-tokio = { workspace = true }
+# `test-util` gives the Amazon email tests a paused clock (`start_paused`), so
+# hours of retries run in no time.
+tokio = { workspace = true, features = ["test-util"] }
+# Sign test requests the way Mailgun does (HMAC-SHA256 over timestamp + token).
+hmac = "0.12"
+sha2 = { workspace = true }
+hex = { workspace = true }
 axum = "0.8"
 http = "1"
 tower-sessions = { version = "0.14", features = ["memory-store"] }

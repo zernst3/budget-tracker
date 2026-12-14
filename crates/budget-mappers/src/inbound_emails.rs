@@ -1,12 +1,14 @@
 //! Mapper: `budget-entities::inbound_emails::Model` ↔
-//! `budget-domain::inbound_email::InboundEmail`. Total in both directions: the
-//! row carries no validated newtype.
+//! `budget-domain::inbound_email::InboundEmail`. Rows are written by the
+//! repository's own statements (insert, claim, finish); only the read
+//! direction maps here, and only for a finished row.
 
 use chrono::Utc;
-use sea_orm::ActiveValue::Set;
 
 use budget_domain::ids::{InboundEmailId, TransactionId, UserId};
-use budget_domain::inbound_email::{InboundEmail, InboundEmailKind, InboundEmailOutcome};
+use budget_domain::inbound_email::{
+    InboundEmail, InboundEmailKind, InboundEmailOutcome, InboundEmailStatus,
+};
 
 use budget_entities::inbound_emails as e;
 
@@ -21,17 +23,6 @@ const fn kind_to_domain(k: e::InboundEmailKind) -> InboundEmailKind {
     }
 }
 
-const fn kind_to_entity(k: InboundEmailKind) -> e::InboundEmailKind {
-    match k {
-        InboundEmailKind::Order => e::InboundEmailKind::Order,
-        InboundEmailKind::Shipment => e::InboundEmailKind::Shipment,
-        InboundEmailKind::Cancellation => e::InboundEmailKind::Cancellation,
-        InboundEmailKind::Refund => e::InboundEmailKind::Refund,
-        InboundEmailKind::ForwardingConfirmation => e::InboundEmailKind::ForwardingConfirmation,
-        InboundEmailKind::Other => e::InboundEmailKind::Other,
-    }
-}
-
 const fn outcome_to_domain(o: e::InboundEmailOutcome) -> InboundEmailOutcome {
     match o {
         e::InboundEmailOutcome::Applied => InboundEmailOutcome::Applied,
@@ -41,19 +32,12 @@ const fn outcome_to_domain(o: e::InboundEmailOutcome) -> InboundEmailOutcome {
     }
 }
 
-const fn outcome_to_entity(o: InboundEmailOutcome) -> e::InboundEmailOutcome {
-    match o {
-        InboundEmailOutcome::Applied => e::InboundEmailOutcome::Applied,
-        InboundEmailOutcome::AlreadyApplied => e::InboundEmailOutcome::AlreadyApplied,
-        InboundEmailOutcome::Ignored => e::InboundEmailOutcome::Ignored,
-        InboundEmailOutcome::NeedsReview => e::InboundEmailOutcome::NeedsReview,
-    }
-}
-
-/// Row → domain.
+/// Row → domain, for a finished row. `None` for a row not done yet (it has no
+/// kind or outcome).
 #[must_use]
-pub fn model_to_domain(m: e::Model) -> InboundEmail {
-    InboundEmail {
+pub fn model_to_domain(m: e::Model) -> Option<InboundEmail> {
+    let (kind, outcome) = (m.kind?, m.outcome?);
+    Some(InboundEmail {
         id: InboundEmailId::new(m.id),
         user_id: UserId::new(m.user_id),
         message_id: m.message_id,
@@ -61,32 +45,47 @@ pub fn model_to_domain(m: e::Model) -> InboundEmail {
         received_at: m.received_at.with_timezone(&Utc),
         sender: m.sender,
         subject: m.subject,
-        kind: kind_to_domain(m.kind),
-        outcome: outcome_to_domain(m.outcome),
+        kind: kind_to_domain(kind),
+        outcome: outcome_to_domain(outcome),
         order_number: m.order_number,
         transaction_id: m.transaction_id.map(TransactionId::new),
         detail: m.detail,
         reviewed_at: m.reviewed_at.map(|t| t.with_timezone(&Utc)),
+    })
+}
+
+/// The stored status label to the domain status (`None`: unknown label).
+#[must_use]
+pub fn status_from_label(label: &str) -> Option<InboundEmailStatus> {
+    match label {
+        "received" => Some(InboundEmailStatus::Received),
+        "reading" => Some(InboundEmailStatus::Reading),
+        "done" => Some(InboundEmailStatus::Done),
+        _ => None,
     }
 }
 
-/// Domain → `ActiveModel` for insert or update.
+/// The domain kind to its stored label (the pg-enum value).
 #[must_use]
-pub fn domain_to_active_model(v: &InboundEmail) -> e::ActiveModel {
-    e::ActiveModel {
-        id: Set(v.id.value()),
-        user_id: Set(v.user_id.value()),
-        message_id: Set(v.message_id.clone()),
-        mailgun_token: Set(v.mailgun_token.clone()),
-        received_at: Set(v.received_at.into()),
-        sender: Set(v.sender.clone()),
-        subject: Set(v.subject.clone()),
-        kind: Set(kind_to_entity(v.kind)),
-        outcome: Set(outcome_to_entity(v.outcome)),
-        order_number: Set(v.order_number.clone()),
-        transaction_id: Set(v.transaction_id.map(|t| t.value())),
-        detail: Set(v.detail.clone()),
-        reviewed_at: Set(v.reviewed_at.map(Into::into)),
+pub fn kind_label(k: InboundEmailKind) -> &'static str {
+    match k {
+        InboundEmailKind::Order => "order",
+        InboundEmailKind::Shipment => "shipment",
+        InboundEmailKind::Cancellation => "cancellation",
+        InboundEmailKind::Refund => "refund",
+        InboundEmailKind::ForwardingConfirmation => "forwarding_confirmation",
+        InboundEmailKind::Other => "other",
+    }
+}
+
+/// The domain outcome to its stored label (the pg-enum value).
+#[must_use]
+pub fn outcome_label(o: InboundEmailOutcome) -> &'static str {
+    match o {
+        InboundEmailOutcome::Applied => "applied",
+        InboundEmailOutcome::AlreadyApplied => "already_applied",
+        InboundEmailOutcome::Ignored => "ignored",
+        InboundEmailOutcome::NeedsReview => "needs_review",
     }
 }
 
@@ -96,52 +95,73 @@ mod tests {
 
     use super::*;
     use chrono::DateTime;
-    use sea_orm::Iterable;
+    use sea_orm::{ActiveEnum, Iterable};
 
-    #[test]
-    fn every_kind_and_outcome_round_trips() {
-        for k in e::InboundEmailKind::iter() {
-            assert_eq!(kind_to_entity(kind_to_domain(k)), k);
-        }
-        for o in e::InboundEmailOutcome::iter() {
-            assert_eq!(outcome_to_entity(outcome_to_domain(o)), o);
+    fn model(
+        kind: Option<e::InboundEmailKind>,
+        outcome: Option<e::InboundEmailOutcome>,
+    ) -> e::Model {
+        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        e::Model {
+            id: uuid::Uuid::new_v4(),
+            user_id: uuid::Uuid::new_v4(),
+            message_id: "<m@x>".into(),
+            mailgun_token: "tok".into(),
+            received_at: now.into(),
+            sender: "me@example.test".into(),
+            subject: "Your Amazon.com order".into(),
+            kind,
+            outcome,
+            order_number: Some("123-1234567-1234567".into()),
+            transaction_id: None,
+            detail: None,
+            reviewed_at: None,
+            status: "done".into(),
+            attempts: 1,
+            next_attempt_at: None,
+            claimed_until: None,
+            last_error: None,
+            from_address: None,
+            email_text: None,
+            email_date: None,
         }
     }
 
     #[test]
-    fn a_record_round_trips() {
-        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
-        let v = InboundEmail {
-            id: InboundEmailId::new(uuid::Uuid::new_v4()),
-            user_id: UserId::new(uuid::Uuid::new_v4()),
-            message_id: "<m@x>".into(),
-            mailgun_token: "tok".into(),
-            received_at: now,
-            sender: "me@example.test".into(),
-            subject: "Your Amazon.com order".into(),
-            kind: InboundEmailKind::Order,
-            outcome: InboundEmailOutcome::Applied,
-            order_number: Some("112-1".into()),
-            transaction_id: Some(TransactionId::new(uuid::Uuid::new_v4())),
-            detail: None,
-            reviewed_at: Some(now),
-        };
-        let a = domain_to_active_model(&v);
-        let m = e::Model {
-            id: a.id.clone().unwrap(),
-            user_id: a.user_id.clone().unwrap(),
-            message_id: a.message_id.clone().unwrap(),
-            mailgun_token: a.mailgun_token.clone().unwrap(),
-            received_at: a.received_at.clone().unwrap(),
-            sender: a.sender.clone().unwrap(),
-            subject: a.subject.clone().unwrap(),
-            kind: a.kind.clone().unwrap(),
-            outcome: a.outcome.clone().unwrap(),
-            order_number: a.order_number.clone().unwrap(),
-            transaction_id: a.transaction_id.clone().unwrap(),
-            detail: a.detail.clone().unwrap(),
-            reviewed_at: a.reviewed_at.clone().unwrap(),
-        };
-        assert_eq!(model_to_domain(m), v);
+    fn a_finished_row_maps_to_a_record() {
+        let m = model(
+            Some(e::InboundEmailKind::Order),
+            Some(e::InboundEmailOutcome::Applied),
+        );
+        let v = model_to_domain(m.clone()).unwrap();
+        assert_eq!(v.message_id, "<m@x>");
+        assert_eq!(v.kind, InboundEmailKind::Order);
+        assert_eq!(v.outcome, InboundEmailOutcome::Applied);
+        assert_eq!(v.order_number.as_deref(), Some("123-1234567-1234567"));
+    }
+
+    #[test]
+    fn a_row_not_done_yet_is_not_a_record() {
+        assert!(model_to_domain(model(None, None)).is_none());
+    }
+
+    #[test]
+    fn status_and_enum_labels_match_the_database() {
+        assert_eq!(
+            status_from_label("received"),
+            Some(InboundEmailStatus::Received)
+        );
+        assert_eq!(
+            status_from_label("reading"),
+            Some(InboundEmailStatus::Reading)
+        );
+        assert_eq!(status_from_label("done"), Some(InboundEmailStatus::Done));
+        assert_eq!(status_from_label("other"), None);
+        for k in e::InboundEmailKind::iter() {
+            assert_eq!(kind_label(kind_to_domain(k)), k.to_value());
+        }
+        for o in e::InboundEmailOutcome::iter() {
+            assert_eq!(outcome_label(outcome_to_domain(o)), o.to_value());
+        }
     }
 }
