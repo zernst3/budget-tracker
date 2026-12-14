@@ -10,8 +10,11 @@
 //! app makes no query for this feature. A restart loses the sleeping tasks, so
 //! one query at boot ([`resume_unfinished`]) schedules every row not done.
 //!
-//! After [`GIVE_UP_AFTER`] since the email was received, a read that still fails
-//! becomes an unreadable-email review item on `/pending`, so nothing is lost.
+//! After [`GIVE_UP_AFTER`] since the email was received, a read, a ledger save
+//! or a finish that still fails becomes a review item on `/pending` (naming the
+//! error), so nothing is lost and nothing retries forever. If even that review
+//! item cannot be written, the task stops and logs an error; the next startup
+//! sweep tries the row once more.
 
 use std::time::Duration as StdDuration;
 
@@ -20,7 +23,8 @@ use chrono::{DateTime, Duration, Utc};
 use budget_app_services::amazon_email::{LedgerChange, PlanInput, lookup_for, plan};
 use budget_domain::ids::InboundEmailId;
 use budget_domain::inbound_email::{
-    AmazonEmail, ClaimedEmail, EmailFinish, InboundEmailStatus, UnfinishedEmail,
+    AmazonEmail, ClaimedEmail, EmailFinish, InboundEmailKind, InboundEmailOutcome,
+    InboundEmailStatus, UnfinishedEmail,
 };
 use budget_infrastructure::advisor::amazon_email::EmailToRead;
 
@@ -57,6 +61,9 @@ pub enum Step {
     Skipped,
     /// A transient failure: try again at this time.
     RetryAt(DateTime<Utc>),
+    /// Past the give-up time and even the review item could not be written:
+    /// stop retrying (an error was logged).
+    Abandoned,
 }
 
 /// Start the detached task that reads email `id`, at once (`run_at: None`) or
@@ -80,7 +87,7 @@ pub async fn run_until_settled(
             }
         }
         match process_once(&state, id).await {
-            Step::Finished | Step::Skipped => return,
+            Step::Finished | Step::Skipped | Step::Abandoned => return,
             Step::RetryAt(at) => run_at = Some(at),
         }
     }
@@ -127,8 +134,8 @@ pub async fn process_once(state: &AmazonIngestState, id: InboundEmailId) -> Step
     let finish = match apply(state, &claimed, &email, now).await {
         Ok(finish) => finish,
         Err(why) => {
-            tracing::error!("amazon ingest: saving {id} failed, will retry: {why}");
-            return release(state, &claimed, now, &why).await;
+            tracing::error!("amazon ingest: saving {id} failed: {why}");
+            return retry_or_give_up(state, &claimed, now, "could not be saved", &why).await;
         }
     };
     match state.inbound.finish(id, &finish).await {
@@ -136,8 +143,60 @@ pub async fn process_once(state: &AmazonIngestState, id: InboundEmailId) -> Step
         Err(e) => {
             // The ledger row may already exist. The retry finds it by its key
             // and records `already_applied`, never a second row.
-            tracing::error!("amazon ingest: finishing {id} failed, will retry: {e}");
-            release(state, &claimed, now, &e.to_string()).await
+            tracing::error!("amazon ingest: finishing {id} failed: {e}");
+            retry_or_give_up(
+                state,
+                &claimed,
+                now,
+                "could not be recorded",
+                &e.to_string(),
+            )
+            .await
+        }
+    }
+}
+
+/// A save or finish failed. Within [`GIVE_UP_AFTER`] of receipt, release the
+/// claim for a retry; past it, finish the row as a review item that names the
+/// error instead (a permanent error would otherwise retry hourly forever and
+/// keep the database awake). If that finish fails too, stop and log.
+async fn retry_or_give_up(
+    state: &AmazonIngestState,
+    claimed: &ClaimedEmail,
+    now: DateTime<Utc>,
+    what: &str,
+    why: &str,
+) -> Step {
+    if now - claimed.received_at < GIVE_UP_AFTER {
+        return release(state, claimed, now, why).await;
+    }
+    let review = EmailFinish {
+        kind: InboundEmailKind::Other,
+        outcome: InboundEmailOutcome::NeedsReview,
+        order_number: None,
+        transaction_id: None,
+        detail: Some(format!(
+            "\"{}\" {what} after hours of retries ({why}). Check it in your mail and add it by \
+             hand if needed.",
+            claimed.subject
+        )),
+    };
+    match state.inbound.finish(claimed.id, &review).await {
+        Ok(()) => {
+            tracing::error!(
+                "amazon ingest: gave up on {} after {} h; kept as a review item",
+                claimed.id,
+                GIVE_UP_AFTER.num_hours()
+            );
+            Step::Finished
+        }
+        Err(e) => {
+            tracing::error!(
+                "amazon ingest: gave up on {} but could not record the review item, \
+                 no more retries: {e}",
+                claimed.id
+            );
+            Step::Abandoned
         }
     }
 }

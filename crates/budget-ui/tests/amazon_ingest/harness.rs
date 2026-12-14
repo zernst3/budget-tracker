@@ -349,6 +349,10 @@ impl InboundEmailRepository for FakeInbound {
 #[derive(Default)]
 pub struct FakeLedger {
     pub rows: Mutex<Vec<Transaction>>,
+    /// Every save fails (a constraint the row breaks, say).
+    pub fail_save: AtomicBool,
+    /// Every `save_row` call, failed or not.
+    pub save_calls: AtomicUsize,
 }
 
 impl FakeLedger {
@@ -380,6 +384,10 @@ impl AmazonLedger for FakeLedger {
 
     /// The unique index on `plaid_transaction_id`.
     async fn save_row(&self, row: &Transaction) -> Result<(), String> {
+        self.save_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err("check constraint \"ck_transactions_amount\" violated".to_owned());
+        }
         let mut rows = self.rows.lock().unwrap();
         if rows.iter().any(|t| {
             t.plaid_transaction_id.is_some() && t.plaid_transaction_id == row.plaid_transaction_id

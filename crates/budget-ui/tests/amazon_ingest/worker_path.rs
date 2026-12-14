@@ -271,3 +271,80 @@ async fn a_crash_after_the_ledger_write_never_charges_twice() {
     );
     assert_eq!(rig.ledger.rows().len(), 1, "still one charge");
 }
+
+/// A save that fails for good (a constraint the row breaks) does not retry
+/// hourly forever: 6 h after receipt it becomes a review item naming the error,
+/// and nothing is scheduled afterwards.
+#[tokio::test(start_paused = true)]
+async fn a_save_that_always_fails_ends_as_a_review_item_after_six_hours() {
+    let reader = happy_reader();
+    let rig = Rig::new(reader.clone());
+    rig.ledger.fail_save.store(true, Ordering::SeqCst);
+    rig.deliver("tok-1", "<order-1@example.com>", "Your Amazon.com order")
+        .await;
+
+    tokio::time::sleep(Duration::from_hours(5)).await;
+    settle().await;
+    assert_ne!(
+        rig.inbound.rows()[0].status,
+        InboundEmailStatus::Done,
+        "still retrying at 5 h"
+    );
+
+    tokio::time::sleep(Duration::from_hours(2)).await;
+    settle().await;
+
+    let row = rig.inbound.rows()[0].clone();
+    assert_eq!(row.status, InboundEmailStatus::Done);
+    let finish = row.finished.unwrap();
+    assert_eq!(finish.outcome, InboundEmailOutcome::NeedsReview);
+    assert_eq!(
+        finish.kind,
+        budget_domain::inbound_email::InboundEmailKind::Other
+    );
+    let detail = finish.detail.unwrap();
+    assert!(
+        detail.contains("ck_transactions_amount"),
+        "names the save error: {detail}"
+    );
+    assert!(detail.contains("Your Amazon.com order"));
+    assert!(row.email_text.is_none(), "text cleared");
+    assert_eq!(
+        rig.inbound.list_open_reviews_len(rig.state.user_id).await,
+        1
+    );
+    assert!(rig.ledger.rows().is_empty());
+
+    // Nothing is scheduled any more: days later no read, no save, no query.
+    let (calls, saves, reads) = (
+        rig.inbound.calls(),
+        rig.ledger.save_calls.load(Ordering::SeqCst),
+        reader.calls(),
+    );
+    tokio::time::sleep(Duration::from_hours(72)).await;
+    settle().await;
+    assert_eq!(rig.inbound.calls(), calls);
+    assert_eq!(rig.ledger.save_calls.load(Ordering::SeqCst), saves);
+    assert_eq!(reader.calls(), reads);
+}
+
+/// If even the review item cannot be written, the task stops (and logs an
+/// error) instead of looping.
+#[tokio::test(start_paused = true)]
+async fn when_the_review_item_cannot_be_written_the_task_stops() {
+    let reader = happy_reader();
+    let rig = Rig::new(reader.clone());
+    rig.inbound.fail_finish.store(10_000, Ordering::SeqCst);
+    rig.deliver("tok-1", "<order-1@example.com>", "Your Amazon.com order")
+        .await;
+
+    tokio::time::sleep(Duration::from_hours(7)).await;
+    settle().await;
+    assert_ne!(rig.inbound.rows()[0].status, InboundEmailStatus::Done);
+
+    let (calls, reads) = (rig.inbound.calls(), reader.calls());
+    tokio::time::sleep(Duration::from_hours(72)).await;
+    settle().await;
+    assert_eq!(rig.inbound.calls(), calls, "no further attempts");
+    assert_eq!(reader.calls(), reads);
+}
