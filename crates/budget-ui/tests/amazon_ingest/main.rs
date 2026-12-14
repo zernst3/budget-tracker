@@ -8,6 +8,7 @@
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod confirm_review;
 mod harness;
 mod request_path;
 mod worker_path;

@@ -25,6 +25,12 @@ pub struct AmazonEmailReviewDto {
     /// For Gmail's forwarding confirmation: the Google link that confirms it
     /// (shown as a link; only Google mail hosts qualify).
     pub link: Option<String>,
+    /// True when this review item looks like an order and `/pending` should
+    /// show the amount box + Confirm button.
+    pub can_confirm: bool,
+    /// Pre-filled dollar figure (e.g. `"48.20"`) when the reader saw one on an
+    /// order-like review item; `None` starts the box empty.
+    pub suggested_amount: Option<String>,
 }
 
 /// One forwarded email that is saved but not read yet. Carries no email text
@@ -136,6 +142,51 @@ pub async fn list_amazon_emails_waiting()
     Ok(waiting_dtos(rows))
 }
 
+/// Build the browser DTO for one open review record.
+#[cfg(feature = "server")]
+#[must_use]
+pub fn review_dto(r: budget_domain::inbound_email::InboundEmail) -> AmazonEmailReviewDto {
+    use budget_domain::inbound_email::InboundEmailKind;
+
+    let can_confirm = r.is_order_like_review();
+    let suggested_amount = can_confirm
+        .then_some(r.suggested_amount)
+        .flatten()
+        .map(|m| format!("{:.2}", m.abs().round_to_cents().as_decimal()));
+    let kind = match r.kind {
+        InboundEmailKind::Order => "order",
+        InboundEmailKind::Shipment => "shipment",
+        InboundEmailKind::Cancellation => "cancellation",
+        InboundEmailKind::Refund => "refund",
+        InboundEmailKind::ForwardingConfirmation => "forwarding confirmation",
+        InboundEmailKind::Other => "other",
+    }
+    .to_owned();
+    let link = (r.kind == InboundEmailKind::ForwardingConfirmation)
+        .then(|| {
+            r.detail
+                .as_deref()
+                .and_then(budget_domain::inbound_email::google_mail_link_in)
+                .map(str::to_owned)
+        })
+        .flatten();
+    AmazonEmailReviewDto {
+        id: r.id.to_string(),
+        received_on: r
+            .received_at
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive()
+            .to_string(),
+        subject: r.subject,
+        kind,
+        order_number: r.order_number,
+        link,
+        detail: r.detail.unwrap_or_default(),
+        can_confirm,
+        suggested_amount,
+    }
+}
+
 /// The authenticated user's forwarded Amazon emails waiting for review, oldest
 /// first. Empty when the Amazon email route is not configured.
 ///
@@ -145,8 +196,6 @@ pub async fn list_amazon_emails_waiting()
 #[server]
 pub async fn list_amazon_email_reviews()
 -> Result<Vec<AmazonEmailReviewDto>, dioxus::prelude::ServerFnError> {
-    use budget_domain::inbound_email::InboundEmailKind;
-
     use crate::services::gate::require_authed_user;
 
     let user = require_authed_user().await?;
@@ -158,37 +207,212 @@ pub async fn list_amazon_email_reviews()
         .list_open_reviews(user.id())
         .await
         .map_err(|e| server_error(&e.to_string()))?;
-    Ok(rows
-        .into_iter()
-        .map(|r| AmazonEmailReviewDto {
-            id: r.id.to_string(),
-            received_on: r
-                .received_at
-                .with_timezone(&chrono_tz::America::New_York)
-                .date_naive()
-                .to_string(),
-            subject: r.subject,
-            kind: match r.kind {
-                InboundEmailKind::Order => "order",
-                InboundEmailKind::Shipment => "shipment",
-                InboundEmailKind::Cancellation => "cancellation",
-                InboundEmailKind::Refund => "refund",
-                InboundEmailKind::ForwardingConfirmation => "forwarding confirmation",
-                InboundEmailKind::Other => "other",
+    Ok(rows.into_iter().map(review_dto).collect())
+}
+
+/// Validate a user-typed dollar amount for confirming an Amazon order review:
+/// positive, at most two decimal places, no sign or non-numeric garbage.
+#[must_use]
+pub fn is_valid_confirm_amount_input(raw: &str) -> bool {
+    let trimmed = raw.trim().strip_prefix('$').unwrap_or(raw.trim()).trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return false;
+    }
+    let clean: String = trimmed.chars().filter(|c| *c != ',').collect();
+    let mut parts = clean.split('.');
+    let Some(whole) = parts.next() else {
+        return false;
+    };
+    let frac = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    if whole.is_empty() && frac.is_none_or(str::is_empty) {
+        return false;
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(f) = frac
+        && (f.len() > 2 || !f.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    // Must have at least one non-zero digit.
+    clean.chars().any(|c| matches!(c, '1'..='9'))
+}
+
+/// Parse a user-typed dollar amount into a positive [`budget_domain::money::Money`].
+#[cfg(feature = "server")]
+fn parse_confirmed_amount(raw: &str) -> Result<budget_domain::money::Money, String> {
+    if !is_valid_confirm_amount_input(raw) {
+        return Err("Enter a positive dollar amount with up to two decimal places.".to_owned());
+    }
+    let trimmed = raw.trim().strip_prefix('$').unwrap_or(raw.trim()).trim();
+    let clean: String = trimmed.chars().filter(|c| *c != ',').collect();
+    let money = budget_domain::money::Money::try_parse("amount", &clean)
+        .map_err(|_| "Enter a positive dollar amount with up to two decimal places.".to_owned())?;
+    if !money.is_positive() {
+        return Err("Amount must be greater than $0.00.".to_owned());
+    }
+    Ok(money)
+}
+
+/// Confirm an order-like review item with the owner-supplied dollar amount.
+/// Uses the exact same planning path as automatic orders (`amazon:<order>` or
+/// `amazon:msg:<Message-Id>` when no order number is present), so confirming
+/// twice or alongside a later automatic order cannot create two charges.
+///
+/// # Errors
+/// Returns `(status_code, message)` on invalid input, non-order item, closed
+/// month, or persistence failure.
+#[cfg(feature = "server")]
+pub async fn confirm_review_in_state(
+    state: &crate::amazon_ingest::AmazonIngestState,
+    user_id: budget_domain::ids::UserId,
+    review_id: budget_domain::ids::InboundEmailId,
+    raw_amount: &str,
+) -> Result<(), (u16, String)> {
+    use budget_app_services::amazon_email::{
+        LedgerChange, PlanInput, lookup_for_confirmed_order, plan_confirmed_order,
+    };
+    use budget_domain::inbound_email::InboundEmailOutcome;
+
+    let amount = parse_confirmed_amount(raw_amount).map_err(|m| (400, m))?;
+    let Some(record) = state
+        .inbound
+        .find(user_id, review_id)
+        .await
+        .map_err(|e| (500, e.to_string()))?
+    else {
+        return Err((400, "review item not found".to_owned()));
+    };
+    if !record.is_open_review() {
+        // Idempotent if already confirmed; refuse if it was dismissed or ignored.
+        if matches!(
+            record.outcome,
+            InboundEmailOutcome::Applied | InboundEmailOutcome::AlreadyApplied
+        ) {
+            return Ok(());
+        }
+        return Err((400, "review item is already closed".to_owned()));
+    }
+    if !record.is_order_like_review() {
+        return Err((400, "only order review items can be confirmed".to_owned()));
+    }
+
+    let now = (state.now)();
+    let date = record.email_date.unwrap_or_else(|| {
+        record
+            .received_at
+            .with_timezone(&chrono_tz::America::New_York)
+            .date_naive()
+    });
+    let lookup =
+        lookup_for_confirmed_order(record.order_number.as_deref(), &record.message_id, date);
+    let existing = state
+        .ledger
+        .find_by_key(user_id, &lookup.key)
+        .await
+        .map_err(|e| (500, e))?;
+    let month = if existing.is_none() {
+        state
+            .ledger
+            .open_month_for(user_id, lookup.new_row_date, state.tracking_start_date)
+            .await
+    } else {
+        Err("no new row".to_owned())
+    };
+    let planned = plan_confirmed_order(
+        record.order_number.as_deref(),
+        date,
+        amount,
+        &PlanInput {
+            user_id,
+            account_id: state.account_id,
+            message_id: &record.message_id,
+            existing: existing.as_ref(),
+            month,
+            now,
+        },
+    );
+    if planned.outcome == InboundEmailOutcome::NeedsReview {
+        return Err((
+            400,
+            planned
+                .detail
+                .unwrap_or_else(|| "The order could not be added.".to_owned()),
+        ));
+    }
+
+    let (final_outcome, txn_id) = match planned.change {
+        LedgerChange::Create(row) => {
+            let created_id = row.id;
+            match state.ledger.save_row(row.as_ref()).await {
+                Ok(()) => (InboundEmailOutcome::Applied, created_id),
+                Err(save_err) => {
+                    // If a concurrent confirm or automatic order inserted the
+                    // same unique key just before us, link to that row instead
+                    // of failing or duplicating.
+                    if let Ok(Some(concurrent)) =
+                        state.ledger.find_by_key(user_id, &lookup.key).await
+                    {
+                        (InboundEmailOutcome::AlreadyApplied, concurrent.id)
+                    } else {
+                        return Err((500, save_err));
+                    }
+                }
             }
-            .to_owned(),
-            order_number: r.order_number,
-            link: (r.kind == InboundEmailKind::ForwardingConfirmation)
-                .then(|| {
-                    r.detail
-                        .as_deref()
-                        .and_then(budget_domain::inbound_email::google_mail_link_in)
-                        .map(str::to_owned)
-                })
-                .flatten(),
-            detail: r.detail.unwrap_or_default(),
+        }
+        LedgerChange::None => {
+            let Some(existing_id) = planned.transaction_id else {
+                return Err((500, "confirmed order has no transaction id".to_owned()));
+            };
+            (InboundEmailOutcome::AlreadyApplied, existing_id)
+        }
+    };
+
+    state
+        .inbound
+        .resolve_review(user_id, review_id, final_outcome, txn_id, now)
+        .await
+        .map_err(|e| (500, e.to_string()))?;
+    Ok(())
+}
+
+/// Confirm an order-like Amazon review item with the user-entered (or
+/// pre-filled) dollar total: adds the settled charge through the same path as
+/// automatic orders and marks the review item done.
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 400 on invalid id/amount, non-order
+/// item, or closed month; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn confirm_amazon_email_review(
+    review_id: String,
+    amount: String,
+) -> Result<(), dioxus::prelude::ServerFnError> {
+    use budget_domain::ids::InboundEmailId;
+
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let id = uuid::Uuid::parse_str(review_id.trim())
+        .map(InboundEmailId::new)
+        .map_err(|_| bad_request("malformed review id"))?;
+    let Some(state) = ingest_state().await else {
+        return Err(bad_request("review item not found"));
+    };
+    confirm_review_in_state(&state, user.id(), id, &amount)
+        .await
+        .map_err(|(code, msg)| {
+            if code == 400 {
+                bad_request(&msg)
+            } else {
+                server_error(&msg)
+            }
         })
-        .collect())
 }
 
 /// Mark one review item as seen; it leaves the list. The email's record stays

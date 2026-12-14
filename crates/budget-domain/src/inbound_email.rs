@@ -44,6 +44,13 @@ pub fn amazon_order_key(order_number: &str) -> String {
     format!("{AMAZON_KEY_PREFIX}{order_number}")
 }
 
+/// The duplicate-check key for a manually confirmed order review that had no
+/// order number (`"amazon:msg:<Message-Id>"`). One email adds at most one row.
+#[must_use]
+pub fn amazon_msg_order_key(message_id: &str) -> String {
+    format!("{AMAZON_KEY_PREFIX}msg:{message_id}")
+}
+
 /// The duplicate-check key for an inflow (cancellation or refund) announced by
 /// the email `message_id`. One email adds at most one inflow.
 #[must_use]
@@ -122,6 +129,11 @@ pub struct InboundEmail {
     pub detail: Option<String>,
     /// When the owner dismissed its review item.
     pub reviewed_at: Option<DateTime<Utc>>,
+    /// The email's own date in the home time zone (present since m0027).
+    pub email_date: Option<NaiveDate>,
+    /// Positive dollar figure the reader saw when an order-like email fell
+    /// back to review (m0028); used only to pre-fill the `/pending` box.
+    pub suggested_amount: Option<Money>,
 }
 
 impl InboundEmail {
@@ -129,6 +141,40 @@ impl InboundEmail {
     #[must_use]
     pub fn is_open_review(&self) -> bool {
         self.outcome == InboundEmailOutcome::NeedsReview && self.reviewed_at.is_none()
+    }
+
+    /// Whether this open review item looks like an Amazon order and should
+    /// offer the amount box + Confirm button on `/pending`. Non-order items
+    /// (forwarding confirmations, shipments, refunds, cancellations, marketing
+    /// or "review your purchase" emails) return `false`.
+    #[must_use]
+    pub fn is_order_like_review(&self) -> bool {
+        if !self.is_open_review() {
+            return false;
+        }
+        match self.kind {
+            InboundEmailKind::Order => true,
+            InboundEmailKind::Shipment
+            | InboundEmailKind::Cancellation
+            | InboundEmailKind::Refund
+            | InboundEmailKind::ForwardingConfirmation => false,
+            InboundEmailKind::Other => {
+                if self.order_number.is_some() || self.suggested_amount.is_some() {
+                    return true;
+                }
+                let subject = self.subject.to_ascii_lowercase();
+                let detail = self
+                    .detail
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                subject.starts_with("ordered")
+                    || subject.contains("your amazon.com order")
+                    || detail.contains("looks like an order")
+                    || detail.contains("no order total")
+                    || detail.contains("is not written in the email")
+            }
+        }
     }
 }
 
@@ -188,7 +234,28 @@ pub enum AmazonEmail {
     Unreadable {
         /// Why, in words the owner can act on.
         reason: String,
+        /// Whether the email looked like an order (so `/pending` shows the
+        /// amount box to confirm it).
+        order_like: bool,
+        /// The verified order number, when the email showed one.
+        order_number: Option<String>,
+        /// Positive dollar figure the reader proposed, when `order_like` is
+        /// true (used only to pre-fill the review box, never auto-applied).
+        suggested_amount: Option<Money>,
     },
+}
+
+impl AmazonEmail {
+    /// Build a plain non-order [`AmazonEmail::Unreadable`].
+    #[must_use]
+    pub fn unreadable(reason: impl Into<String>) -> Self {
+        Self::Unreadable {
+            reason: reason.into(),
+            order_like: false,
+            order_number: None,
+            suggested_amount: None,
+        }
+    }
 }
 
 /// Whether `amount` is written in `text` exactly as an email shows money:
@@ -200,11 +267,12 @@ pub fn amount_appears_in(amount: Money, text: &str) -> bool {
     let Some((whole, cents)) = fixed.split_once('.') else {
         return false;
     };
+    let grouped_whole = group_thousands(whole);
     let plain = format!("${whole}.{cents}");
-    let grouped = format!("${}.{cents}", group_thousands(whole));
+    let grouped = format!("${grouped_whole}.{cents}");
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    [plain, grouped].iter().any(|needle| {
-        compact.match_indices(needle.as_str()).any(|(at, _)| {
+    let has_dollar_decimal = [plain.as_str(), grouped.as_str()].iter().any(|needle| {
+        compact.match_indices(needle).any(|(at, _)| {
             // `$12.30` must not match inside `$12.305` (no such price, but
             // keep the match exact): the next char may not be a digit.
             !compact[at + needle.len()..]
@@ -212,6 +280,84 @@ pub fn amount_appears_in(amount: Money, text: &str) -> bool {
                 .next()
                 .is_some_and(|c| c.is_ascii_digit())
         })
+    });
+    if has_dollar_decimal {
+        return true;
+    }
+
+    // Split cents: `$12 34` or `$12\n34` (e.g. HTML `$12<sup>34</sup>` after
+    // tag stripping). Requires a `$`, whitespace between dollars and cents,
+    // and exactly two cent digits not followed by a digit or `.`.
+    if has_split_cents(text, whole, &grouped_whole, cents) {
+        return true;
+    }
+
+    // Plain-text Amazon emails write `Grand Total:\r\n48.20 USD` (or `USD 48.20`)
+    // with no `$` sign. Require the explicit `USD` label and exact number boundaries.
+    let plain_num = format!("{whole}.{cents}");
+    let grouped_num = format!("{grouped_whole}.{cents}");
+    has_usd_amount(text, &plain_num) || has_usd_amount(text, &grouped_num)
+}
+
+/// Whether `$<whole><ws><cents>` (or grouped whole) appears in `text`, with
+/// whitespace separating dollars and cents and no trailing digit or `.`.
+fn has_split_cents(text: &str, whole: &str, grouped_whole: &str, cents: &str) -> bool {
+    for (dollar_at, _) in text.match_indices('$') {
+        let after_dollar = text[dollar_at + 1..].trim_start();
+        for w in [whole, grouped_whole] {
+            let Some(after_whole) = after_dollar.strip_prefix(w) else {
+                continue;
+            };
+            // Must have at least one whitespace character between dollars and cents
+            // so `$1234` never matches `$12.34`.
+            let trimmed = after_whole.trim_start();
+            if trimmed.len() == after_whole.len() {
+                continue;
+            }
+            if let Some(after_cents) = trimmed.strip_prefix(cents) {
+                let next = after_cents.chars().next();
+                if !next.is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `<num> USD` or `USD <num>` (case-insensitive `USD`) appears in `text`
+/// with clean numeric and word boundaries.
+fn has_usd_amount(text: &str, num: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices(num).any(|(at, _)| {
+        let prev = lower[..at].chars().next_back();
+        if prev.is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+            return false;
+        }
+        let after = &lower[at + num.len()..];
+        if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        // Suffix form: `<num> usd`
+        if let Some(after_usd) = after.trim_start().strip_prefix("usd")
+            && !after_usd
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+        // Prefix form: `usd <num>`
+        let before = lower[..at].trim_end();
+        if let Some(before_usd) = before.strip_suffix("usd")
+            && !before_usd
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+        false
     })
 }
 
@@ -342,6 +488,8 @@ pub struct EmailFinish {
     pub transaction_id: Option<TransactionId>,
     /// Why it needs review, or the Gmail confirmation code.
     pub detail: Option<String>,
+    /// Positive dollar figure the reader saw for an order-like review item.
+    pub suggested_amount: Option<Money>,
 }
 
 /// A row not yet done, as the startup sweep sees it.
@@ -440,6 +588,19 @@ pub trait InboundEmailRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<(), RepositoryError>;
 
+    /// Mark an open review record `id` of `user_id` as confirmed: sets
+    /// `outcome` (`Applied` or `AlreadyApplied`), `transaction_id`, and
+    /// `reviewed_at` in one statement. Returns `true` when the open review row
+    /// was updated, `false` when it was already reviewed or not found.
+    async fn resolve_review(
+        &self,
+        user_id: UserId,
+        id: InboundEmailId,
+        outcome: InboundEmailOutcome,
+        transaction_id: TransactionId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError>;
+
     /// The user's records waiting on review, oldest first.
     async fn list_open_reviews(
         &self,
@@ -494,6 +655,64 @@ mod tests {
     }
 
     #[test]
+    fn usd_labeled_amounts_are_accepted_with_exact_boundaries() {
+        assert!(amount_appears_in(
+            Money::from_minor(4_820),
+            "Grand Total:\r\n48.20 USD"
+        ));
+        assert!(amount_appears_in(
+            Money::from_minor(4_820),
+            "Grand Total: USD 48.20"
+        ));
+        assert!(amount_appears_in(
+            Money::from_minor(104_820),
+            "Grand Total:\n1,048.20 usd"
+        ));
+        // Boundary guards: must not match a suffix of a larger number or prefix of more digits.
+        assert!(!amount_appears_in(
+            Money::from_minor(4_820),
+            "Grand Total: 148.20 USD"
+        ));
+        assert!(!amount_appears_in(
+            Money::from_minor(4_820),
+            "Grand Total: 48.205 USD"
+        ));
+        assert!(!amount_appears_in(
+            Money::from_minor(4_800),
+            "Grand Total:\r\n48.20 USD"
+        ));
+    }
+
+    #[test]
+    fn split_cents_with_dollar_sign_are_accepted_only_when_adjacent() {
+        assert!(amount_appears_in(
+            Money::from_minor(1_234),
+            "Order Total: $12 34"
+        ));
+        assert!(amount_appears_in(
+            Money::from_minor(1_234),
+            "Order Total:\n$12\n34"
+        ));
+        assert!(amount_appears_in(
+            Money::from_minor(104_820),
+            "Order Total: $1,048 20"
+        ));
+        // Reject more than 2 cent digits, missing currency marker, or different amount.
+        assert!(!amount_appears_in(
+            Money::from_minor(1_234),
+            "Order Total: $12 345"
+        ));
+        assert!(!amount_appears_in(
+            Money::from_minor(1_234),
+            "Order Total: 12 34"
+        ));
+        assert!(!amount_appears_in(
+            Money::from_minor(1_235),
+            "Order Total: $12 34"
+        ));
+    }
+
+    #[test]
     fn email_text_is_cut_to_the_cap_at_a_character_boundary() {
         let short = "Order Total: $20.00";
         assert_eq!(cap_email_text(short), (short, false));
@@ -530,6 +749,8 @@ mod tests {
             transaction_id: None,
             detail: Some("unreadable".into()),
             reviewed_at: None,
+            email_date: None,
+            suggested_amount: None,
         };
         assert!(e.is_open_review());
         e.reviewed_at = Some(now);

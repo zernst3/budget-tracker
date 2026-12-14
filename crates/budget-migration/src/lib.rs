@@ -67,6 +67,7 @@ mod m0024_account_value_snapshots;
 mod m0025_cash_balance_available;
 mod m0026_ai_model_tiers;
 mod m0027_inbound_email_async_read;
+mod m0028_inbound_email_suggested_amount;
 
 /// The ordered migration list run by the server at startup.
 ///
@@ -105,6 +106,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0025_cash_balance_available::Migration),
             Box::new(m0026_ai_model_tiers::Migration),
             Box::new(m0027_inbound_email_async_read::Migration),
+            Box::new(m0028_inbound_email_suggested_amount::Migration),
         ]
     }
 }

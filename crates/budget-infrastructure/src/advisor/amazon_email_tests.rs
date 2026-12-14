@@ -63,10 +63,19 @@ fn an_amount_the_email_does_not_show_is_refused() {
         &wire("order", Some("112-1234567-7654321"), Some("1048.00")),
         &e,
     );
-    let AmazonEmail::Unreadable { reason } = read else {
+    let AmazonEmail::Unreadable {
+        reason,
+        order_like,
+        order_number,
+        suggested_amount,
+    } = read
+    else {
         panic!("a made-up total must never pass");
     };
     assert!(reason.contains("not written in the email"));
+    assert!(order_like);
+    assert_eq!(order_number.as_deref(), Some("112-1234567-7654321"));
+    assert_eq!(suggested_amount, Some(Money::from_minor(104_800)));
 }
 
 #[test]
@@ -85,10 +94,19 @@ fn an_order_number_the_email_does_not_show_is_refused() {
 fn an_order_without_a_total_is_a_review_item() {
     let e = email("Your Amazon.com order", "Order #112-1234567-7654321");
     let read = verify(&wire("order", Some("112-1234567-7654321"), None), &e);
-    let AmazonEmail::Unreadable { reason } = read else {
+    let AmazonEmail::Unreadable {
+        reason,
+        order_like,
+        order_number,
+        suggested_amount,
+    } = read
+    else {
         panic!("expected a review item");
     };
     assert!(reason.contains("no order total"));
+    assert!(order_like);
+    assert_eq!(order_number.as_deref(), Some("112-1234567-7654321"));
+    assert_eq!(suggested_amount, None);
 }
 
 #[test]
@@ -153,10 +171,18 @@ fn anything_else_is_a_review_item_with_the_models_note() {
     let e = email("Deals for you", "Shop now");
     let mut w = wire("other", None, None);
     w.note = Some("A marketing email.".into());
-    let AmazonEmail::Unreadable { reason } = verify(&w, &e) else {
+    let AmazonEmail::Unreadable {
+        reason,
+        order_like,
+        suggested_amount,
+        ..
+    } = verify(&w, &e)
+    else {
         panic!("expected a review item");
     };
     assert!(reason.contains("Deals for you") && reason.contains("A marketing email."));
+    assert!(!order_like);
+    assert_eq!(suggested_amount, None);
 }
 
 #[test]
@@ -302,5 +328,61 @@ fn a_refund_to_the_card_is_not_marked_as_balance() {
             amount: Some(_),
             ..
         }
+    ));
+}
+
+#[test]
+fn plain_text_usd_grand_total_reads_and_verifies() {
+    let body =
+        "Thanks for your order!\r\nOrder # 114-1234567-7654321\r\nGrand Total:\r\n48.20 USD\r\n";
+    let e = email("Ordered: \"USB-C Hub\"", body);
+    let expected = AmazonEmail::Order {
+        order_number: "114-1234567-7654321".into(),
+        date: day(),
+        total: Money::from_minor(4_820),
+    };
+    assert_eq!(
+        verify(
+            &wire("order", Some("114-1234567-7654321"), Some("48.20")),
+            &e
+        ),
+        expected
+    );
+    assert_eq!(read_offline(&e), expected);
+    // A different amount in the same layout is still refused.
+    assert!(matches!(
+        verify(
+            &wire("order", Some("114-1234567-7654321"), Some("48.00")),
+            &e
+        ),
+        AmazonEmail::Unreadable { .. }
+    ));
+}
+
+#[test]
+fn html_superscript_cents_reads_and_verifies() {
+    let html = "<html><body>Order #114-2222222-3333333<br>Grand Total: <span>$12<sup>34</sup></span></body></html>";
+    let text = crate::inbound::html::html_to_text(html);
+    let e = email("Ordered: \"Widget\"", &text);
+    let expected = AmazonEmail::Order {
+        order_number: "114-2222222-3333333".into(),
+        date: day(),
+        total: Money::from_minor(1_234),
+    };
+    assert_eq!(
+        verify(
+            &wire("order", Some("114-2222222-3333333"), Some("12.34")),
+            &e
+        ),
+        expected
+    );
+    assert_eq!(read_offline(&e), expected);
+    // A different amount in the same split-cents layout is still refused.
+    assert!(matches!(
+        verify(
+            &wire("order", Some("114-2222222-3333333"), Some("12.35")),
+            &e
+        ),
+        AmazonEmail::Unreadable { .. }
     ));
 }

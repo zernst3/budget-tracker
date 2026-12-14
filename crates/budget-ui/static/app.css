@@ -647,6 +647,30 @@ body {
   margin-left: auto;
 }
 
+.amazon-review__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.amazon-review__amount-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.amazon-review__dollar {
+  font-weight: 600;
+}
+
+.amazon-review__amount-input {
+  width: 7.5rem;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
 .inbox {
   display: flex;
   flex-direction: column;

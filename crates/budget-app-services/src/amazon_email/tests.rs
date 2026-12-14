@@ -200,8 +200,5 @@ fn lookups_key_orders_by_number_and_inflows_by_message() {
     )
     .unwrap();
     assert_eq!(r.key, "amazon:inflow:<m>");
-    assert_eq!(
-        lookup_for(&AmazonEmail::Unreadable { reason: "x".into() }, "<m>"),
-        None
-    );
+    assert_eq!(lookup_for(&AmazonEmail::unreadable("x"), "<m>"), None);
 }

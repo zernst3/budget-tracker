@@ -17,11 +17,12 @@ use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use sea_orm::{ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement};
 use uuid::Uuid;
 
-use budget_domain::ids::{InboundEmailId, UserId};
+use budget_domain::ids::{InboundEmailId, TransactionId, UserId};
 use budget_domain::inbound_email::{
     EmailFinish, InboundEmailKind, InboundEmailOutcome, InboundEmailRepository, InsertReceived,
     NewInboundEmail,
 };
+use budget_domain::money::Money;
 use budget_infrastructure::PostgresInboundEmailRepository;
 use budget_migration::{Migrator, MigratorTrait};
 
@@ -72,6 +73,7 @@ fn applied() -> EmailFinish {
         order_number: Some("123-1234567-1234567".into()),
         transaction_id: None,
         detail: None,
+        suggested_amount: None,
     }
 }
 
@@ -97,8 +99,10 @@ async fn the_saved_then_read_flow_holds_against_real_postgres() {
     .unwrap();
     let user_id = UserId::new(user);
 
-    // --- m0027 keeps an existing (pre-migration) row valid, and re-runs. ---
-    Migrator::down(&db, Some(1)).await.expect("m0027 down");
+    // --- m0027 + m0028 keep an existing (pre-migration) row valid, and re-run. ---
+    Migrator::down(&db, Some(2))
+        .await
+        .expect("m0027+m0028 down");
     exec(
         &db,
         "INSERT INTO inbound_emails (id, user_id, message_id, mailgun_token, received_at, \
@@ -110,12 +114,12 @@ async fn the_saved_then_read_flow_holds_against_real_postgres() {
     .unwrap();
     Migrator::up(&db, None)
         .await
-        .expect("m0027 up over existing rows");
+        .expect("m0027+m0028 up over existing rows");
     let old_row = db
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,
             "SELECT status, attempts, kind::text AS kind, outcome::text AS outcome, \
-             email_text FROM inbound_emails WHERE message_id = '<old@example.com>'",
+             email_text, suggested_amount FROM inbound_emails WHERE message_id = '<old@example.com>'",
         ))
         .await
         .unwrap()
@@ -130,11 +134,17 @@ async fn the_saved_then_read_flow_holds_against_real_postgres() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        old_row
+            .try_get::<Option<rust_decimal::Decimal>>("", "suggested_amount")
+            .unwrap()
+            .is_none()
+    );
     // Down then up again, over the same data: idempotent in both directions.
-    Migrator::down(&db, Some(1))
+    Migrator::down(&db, Some(2))
         .await
-        .expect("m0027 down again");
-    Migrator::up(&db, None).await.expect("m0027 up again");
+        .expect("m0027+m0028 down again");
+    Migrator::up(&db, None).await.expect("m0027+m0028 up again");
 
     // Rebuild a known state for the rest.
     Migrator::fresh(&db).await.expect("fresh schema");
@@ -325,6 +335,7 @@ async fn the_saved_then_read_flow_holds_against_real_postgres() {
             order_number: None,
             transaction_id: None,
             detail: Some("could not be read after hours of retries".into()),
+            suggested_amount: None,
         },
     )
     .await
@@ -332,6 +343,88 @@ async fn the_saved_then_read_flow_holds_against_real_postgres() {
     assert_eq!(repo.list_open_reviews(user_id).await.unwrap().len(), 1);
     repo.mark_reviewed(user_id, review.id, t0()).await.unwrap();
     assert!(repo.list_open_reviews(user_id).await.unwrap().is_empty());
+
+    // --- m0028: suggested_amount roundtrip and resolve_review atomicity. ---
+    let order_rev = new_email(user_id, 55);
+    repo.insert_received(&order_rev).await.unwrap();
+    repo.claim(order_rev.id, t0(), Duration::minutes(5))
+        .await
+        .unwrap()
+        .unwrap();
+    repo.finish(
+        order_rev.id,
+        &EmailFinish {
+            kind: InboundEmailKind::Order,
+            outcome: InboundEmailOutcome::NeedsReview,
+            order_number: Some("114-1234567-7654321".into()),
+            transaction_id: None,
+            detail: Some("amount not written in email".into()),
+            suggested_amount: Some(Money::from_minor(4_820)),
+        },
+    )
+    .await
+    .unwrap();
+    let loaded = repo.find(user_id, order_rev.id).await.unwrap().unwrap();
+    assert_eq!(loaded.suggested_amount, Some(Money::from_minor(4_820)));
+    assert_eq!(loaded.email_date, Some(order_rev.email_date));
+    // Insert a real budget + month + transaction row so the FK on transaction_id holds.
+    let budget_id = Uuid::new_v4();
+    let month_id = Uuid::new_v4();
+    let txn_id = Uuid::new_v4();
+    exec(
+        &db,
+        "INSERT INTO budgets (id, user_id, name, effective_from, created_at) \
+         VALUES ($1, $2, 'Main', DATE '2026-11-01', now())",
+        vec![budget_id.into(), user.into()],
+    )
+    .await
+    .unwrap();
+    exec(
+        &db,
+        "INSERT INTO months (id, user_id, budget_id, year, month, status, opened_at) \
+         VALUES ($1, $2, $3, 2026, 12, 'open', now())",
+        vec![month_id.into(), user.into(), budget_id.into()],
+    )
+    .await
+    .unwrap();
+    exec(
+        &db,
+        "INSERT INTO transactions (id, user_id, month_id, date, amount, description, \
+         status, source, plaid_transaction_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, DATE '2026-12-14', -48.20, 'Amazon order 114-1234567-7654321', \
+         'settled', 'manual', 'amazon:114-1234567-7654321', now(), now())",
+        vec![txn_id.into(), user.into(), month_id.into()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.resolve_review(
+            user_id,
+            order_rev.id,
+            InboundEmailOutcome::Applied,
+            TransactionId::new(txn_id),
+            t0()
+        )
+        .await
+        .unwrap()
+    );
+    // Second resolve_review on the same row is a no-op (returns false).
+    assert!(
+        !repo
+            .resolve_review(
+                user_id,
+                order_rev.id,
+                InboundEmailOutcome::Applied,
+                TransactionId::new(txn_id),
+                t0()
+            )
+            .await
+            .unwrap()
+    );
+    let resolved = repo.find(user_id, order_rev.id).await.unwrap().unwrap();
+    assert_eq!(resolved.outcome, InboundEmailOutcome::Applied);
+    assert_eq!(resolved.transaction_id, Some(TransactionId::new(txn_id)));
+    assert!(resolved.reviewed_at.is_some());
 
     // --- The database refuses an inconsistent row, whatever the code does. ---
     let id = new_email(user_id, 60);

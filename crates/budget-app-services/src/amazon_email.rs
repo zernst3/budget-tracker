@@ -26,7 +26,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use budget_domain::enums::{TransactionSource, TransactionStatus};
 use budget_domain::ids::{AccountId, MonthId, TransactionId, UserId};
 use budget_domain::inbound_email::{
-    AmazonEmail, InboundEmailKind, InboundEmailOutcome, amazon_inflow_key, amazon_order_key,
+    AmazonEmail, InboundEmailKind, InboundEmailOutcome, amazon_inflow_key, amazon_msg_order_key,
+    amazon_order_key,
 };
 use budget_domain::money::Money;
 use budget_domain::transaction::Transaction;
@@ -39,6 +40,25 @@ pub struct Lookup {
     pub key: String,
     /// The new row's date.
     pub new_row_date: NaiveDate,
+}
+
+/// The lookup a manually confirmed order review needs before [`plan_confirmed_order`].
+/// Uses `amazon:<order>` when the email showed an order number, or
+/// `amazon:msg:<Message-Id>` when it did not.
+#[must_use]
+pub fn lookup_for_confirmed_order(
+    order_number: Option<&str>,
+    message_id: &str,
+    date: NaiveDate,
+) -> Lookup {
+    let key = match order_number {
+        Some(n) => amazon_order_key(n),
+        None => amazon_msg_order_key(message_id),
+    };
+    Lookup {
+        key,
+        new_row_date: date,
+    }
 }
 
 /// The lookup an email needs before it can be planned, or `None` when it
@@ -120,10 +140,17 @@ pub struct Plan {
     pub transaction_id: Option<TransactionId>,
     /// Why it needs review, or the forwarding confirmation code.
     pub detail: Option<String>,
+    /// Positive dollar figure the reader saw for an order-like review item.
+    pub suggested_amount: Option<Money>,
 }
 
 impl Plan {
-    fn review(kind: InboundEmailKind, order_number: Option<String>, why: String) -> Self {
+    fn review(
+        kind: InboundEmailKind,
+        order_number: Option<String>,
+        why: String,
+        suggested_amount: Option<Money>,
+    ) -> Self {
         Self {
             change: LedgerChange::None,
             kind,
@@ -131,6 +158,7 @@ impl Plan {
             order_number,
             transaction_id: None,
             detail: Some(why),
+            suggested_amount,
         }
     }
 }
@@ -143,7 +171,7 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             order_number,
             date,
             total,
-        } => plan_order(order_number, *date, *total, input),
+        } => plan_confirmed_order(Some(order_number.as_str()), *date, *total, input),
         AmazonEmail::Shipment { order_number, .. } => Plan {
             change: LedgerChange::None,
             kind: InboundEmailKind::Shipment,
@@ -151,6 +179,7 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             order_number: order_number.clone(),
             transaction_id: None,
             detail: None,
+            suggested_amount: None,
         },
         AmazonEmail::Cancellation {
             order_number,
@@ -177,6 +206,7 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             order_number: order_number.clone(),
             transaction_id: None,
             detail: Some("Refunded to the Amazon account balance, not the card.".to_owned()),
+            suggested_amount: None,
         },
         AmazonEmail::Refund {
             order_number,
@@ -194,10 +224,23 @@ pub fn plan(email: &AmazonEmail, input: &PlanInput<'_>) -> Plan {
             InboundEmailKind::ForwardingConfirmation,
             None,
             confirmation_detail(code.as_deref(), link.as_deref()),
+            None,
         ),
-        AmazonEmail::Unreadable { reason } => {
-            Plan::review(InboundEmailKind::Other, None, reason.clone())
-        }
+        AmazonEmail::Unreadable {
+            reason,
+            order_like,
+            order_number,
+            suggested_amount,
+        } => Plan::review(
+            if *order_like {
+                InboundEmailKind::Order
+            } else {
+                InboundEmailKind::Other
+            },
+            order_number.clone(),
+            reason.clone(),
+            (*order_like).then_some(*suggested_amount).flatten(),
+        ),
     }
 }
 
@@ -222,8 +265,17 @@ fn confirmation_detail(code: Option<&str>, link: Option<&str>) -> String {
     detail
 }
 
-fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInput<'_>) -> Plan {
-    let order = Some(order_number.to_owned());
+/// Plan an order charge — used for both automatic orders and manually confirmed
+/// order review items so both paths share the exact same duplicate key,
+/// description, settled status, and month checks.
+#[must_use]
+pub fn plan_confirmed_order(
+    order_number: Option<&str>,
+    date: NaiveDate,
+    total: Money,
+    input: &PlanInput<'_>,
+) -> Plan {
+    let order = order_number.map(str::to_owned);
     if let Some(row) = input.existing {
         return Plan {
             change: LedgerChange::None,
@@ -232,6 +284,7 @@ fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInp
             order_number: order,
             transaction_id: Some(row.id),
             detail: None,
+            suggested_amount: None,
         };
     }
     let total = total.abs().round_to_cents();
@@ -240,6 +293,7 @@ fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInp
             InboundEmailKind::Order,
             order,
             "The order total is $0.00, so there is nothing to charge.".to_owned(),
+            None,
         );
     }
     let month_id = match &input.month {
@@ -249,16 +303,24 @@ fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInp
                 InboundEmailKind::Order,
                 order,
                 format!("The order could not be added: {why}."),
+                Some(total),
             );
         }
+    };
+    let (description, key) = match order_number {
+        Some(n) => (format!("Amazon order {n}"), amazon_order_key(n)),
+        None => (
+            "Amazon order".to_owned(),
+            amazon_msg_order_key(input.message_id),
+        ),
     };
     let row = new_row(
         input,
         month_id,
         date,
         -total,
-        format!("Amazon order {order_number}"),
-        amazon_order_key(order_number),
+        description,
+        key,
         TransactionStatus::Settled,
     );
     Plan {
@@ -268,6 +330,7 @@ fn plan_order(order_number: &str, date: NaiveDate, total: Money, input: &PlanInp
         outcome: InboundEmailOutcome::Applied,
         order_number: order,
         detail: None,
+        suggested_amount: None,
     }
 }
 
@@ -292,6 +355,7 @@ fn plan_inflow(
                 "Amazon sent a {what} email that shows no amount, so nothing was added. \
                  Add the {what} by hand if it applies to the store card."
             ),
+            None,
         );
     };
     if let Some(row) = input.existing {
@@ -302,6 +366,7 @@ fn plan_inflow(
             order_number: order,
             transaction_id: Some(row.id),
             detail: None,
+            suggested_amount: None,
         };
     }
     let month_id = match &input.month {
@@ -311,6 +376,7 @@ fn plan_inflow(
                 kind,
                 order,
                 format!("The {what} could not be added: {why}."),
+                None,
             );
         }
     };
@@ -337,6 +403,7 @@ fn plan_inflow(
         outcome: InboundEmailOutcome::Applied,
         order_number: order,
         detail: None,
+        suggested_amount: None,
     }
 }
 

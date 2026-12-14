@@ -64,6 +64,7 @@ The Budget Assistant understands both **questions about how the app works** (it 
   - **Undo:** a part in the inbox has **Undo split**. On `/budget`, the category menu's **Undo split / held money** puts a row back in `/pending` (on a held row it undoes only the hold). `/portfolio` has **Undo** on each held row.
   - Income counts in the month the money arrives. If a month ends in the red, the shortfall carries into the next month and later income offsets it.
 - Triaging a **`Pending`** row assigns its category/treatment and moves it out of `/pending` while keeping its status `Pending` — so it shows in `/budget`'s bottom `Pending` row and **Committed** totals while staying out of **Actual (Closed Only)**.
+- **Amazon emails to review:** Forwarded Amazon store card order emails are added to the triage inbox automatically. If an order email could not be added on its own (for example, an unverified total or missing order number), it appears under **Amazon emails to review** with a dollar input (pre-filled when the reader saw a candidate total, or empty) and **Confirm** next to **Dismiss**. Check the total in your email, adjust if needed, and click **Confirm** to add the settled charge to triage without risking duplicates; non-order emails show **Dismiss** only.
 
 ---
 

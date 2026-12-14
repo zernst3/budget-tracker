@@ -14,10 +14,10 @@ use sea_orm::{
 };
 
 use budget_domain::RepositoryError;
-use budget_domain::ids::{InboundEmailId, UserId};
+use budget_domain::ids::{InboundEmailId, TransactionId, UserId};
 use budget_domain::inbound_email::{
-    ClaimedEmail, EmailFinish, InboundEmail, InboundEmailRepository, InboundEmailStatus,
-    InsertReceived, NewInboundEmail, UnfinishedEmail, UnreadEmailSummary,
+    ClaimedEmail, EmailFinish, InboundEmail, InboundEmailOutcome, InboundEmailRepository,
+    InboundEmailStatus, InsertReceived, NewInboundEmail, UnfinishedEmail, UnreadEmailSummary,
 };
 
 use budget_entities::inbound_emails;
@@ -39,14 +39,27 @@ const CLAIM_SQL: &str = "UPDATE inbound_emails \
                email_text, email_date, attempts";
 
 /// The finish (`RUST-SEAORM-RAW-SQL-ESCAPE-1`): the pg-enum casts for `kind` and
-/// `outcome` are written in SQL. Mirrors m0020 + m0027; clears the email text
-/// in the same statement (`ck_inbound_emails_done_no_body`).
+/// `outcome` are written in SQL. Mirrors m0020 + m0027 + m0028; clears the
+/// email text in the same statement (`ck_inbound_emails_done_no_body`).
 const FINISH_SQL: &str = "UPDATE inbound_emails \
      SET status = 'done', kind = $2::inbound_email_kind, \
          outcome = $3::inbound_email_outcome, order_number = $4, \
-         transaction_id = $5, detail = $6, email_text = NULL, from_address = NULL, \
+         transaction_id = $5, detail = $6, suggested_amount = $7, \
+         email_text = NULL, from_address = NULL, \
          claimed_until = NULL, next_attempt_at = NULL \
      WHERE id = $1 AND status <> 'done'";
+
+/// Mark an open review row as confirmed (`RUST-SEAORM-RAW-SQL-ESCAPE-1`):
+/// updates the pg-enum `outcome`, `transaction_id`, and `reviewed_at` in one
+/// conditional statement so double-confirming cannot overwrite a resolved row.
+const RESOLVE_REVIEW_SQL: &str = "UPDATE inbound_emails \
+     SET outcome = $3::inbound_email_outcome, \
+         transaction_id = $4, \
+         reviewed_at = $5 \
+     WHERE id = $1 AND user_id = $2 \
+       AND status = 'done' \
+       AND outcome = 'needs_review'::inbound_email_outcome \
+       AND reviewed_at IS NULL";
 
 /// The claimed row's columns (private infra row, converted to the domain
 /// projection at the boundary, `RUST-SEAORM-PROJECTION-TYPES-1`).
@@ -118,6 +131,7 @@ impl InboundEmailRepository for PostgresInboundEmailRepository {
             from_address: Set(Some(email.from_address.clone())),
             email_text: Set(Some(email.email_text.clone())),
             email_date: Set(Some(email.email_date)),
+            suggested_amount: Set(None),
         };
         match inbound_emails::Entity::insert(row)
             .exec_without_returning(&self.db)
@@ -230,6 +244,7 @@ impl InboundEmailRepository for PostgresInboundEmailRepository {
                 finish.order_number.clone().into(),
                 finish.transaction_id.map(|t| t.value()).into(),
                 finish.detail.clone().into(),
+                finish.suggested_amount.map(|m| m.as_decimal()).into(),
             ],
         );
         self.db.execute(stmt).await.map_err(map_db_err)?;
@@ -349,6 +364,29 @@ impl InboundEmailRepository for PostgresInboundEmailRepository {
             .await
             .map_err(map_db_err)?;
         Ok(())
+    }
+
+    async fn resolve_review(
+        &self,
+        user_id: UserId,
+        id: InboundEmailId,
+        outcome: InboundEmailOutcome,
+        transaction_id: TransactionId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            RESOLVE_REVIEW_SQL,
+            [
+                id.value().into(),
+                user_id.value().into(),
+                mapper::outcome_label(outcome).into(),
+                transaction_id.value().into(),
+                at.into(),
+            ],
+        );
+        let res = self.db.execute(stmt).await.map_err(map_db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn list_open_reviews(

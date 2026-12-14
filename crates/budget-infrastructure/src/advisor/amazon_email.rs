@@ -177,17 +177,91 @@ pub fn read_offline(email: &EmailToRead<'_>) -> AmazonEmail {
     verify(&wire, email)
 }
 
+/// Parse any positive dollar figure the reader proposed so an order-like review
+/// item can pre-fill the amount box even if it fails verification.
+fn parse_suggested_amount(raw: Option<&str>) -> Option<Money> {
+    let a = raw.map(str::trim).filter(|a| !a.is_empty())?;
+    let digits: String = a
+        .trim_start_matches('$')
+        .chars()
+        .filter(|c| *c != ',')
+        .collect();
+    Money::try_parse("amount", &digits)
+        .ok()
+        .map(|m| m.abs().round_to_cents())
+        .filter(Money::is_positive)
+}
+
+fn build_unreadable(
+    why: &str,
+    note: Option<&str>,
+    order_like: bool,
+    order_number: Option<String>,
+    suggested_amount: Option<Money>,
+) -> AmazonEmail {
+    let reason = match note.filter(|n| !n.trim().is_empty()) {
+        Some(note) => format!("{why} ({})", note.trim()),
+        None => why.to_owned(),
+    };
+    AmazonEmail::Unreadable {
+        reason,
+        order_like,
+        order_number,
+        suggested_amount: order_like.then_some(suggested_amount).flatten(),
+    }
+}
+
+enum VerifiedAmount {
+    Some(Money),
+    None,
+    Rejected(AmazonEmail),
+}
+
+fn verify_amount(
+    raw: Option<&str>,
+    all: &str,
+    subject: &str,
+    note: Option<&str>,
+    is_order: bool,
+    order_number: Option<String>,
+    parsed_suggested: Option<Money>,
+) -> VerifiedAmount {
+    let Some(a) = raw.map(str::trim).filter(|a| !a.is_empty()) else {
+        return VerifiedAmount::None;
+    };
+    let digits: String = a
+        .trim_start_matches('$')
+        .chars()
+        .filter(|c| *c != ',')
+        .collect();
+    let Ok(money) = Money::try_parse("amount", &digits) else {
+        return VerifiedAmount::Rejected(build_unreadable(
+            &format!("\"{subject}\": the amount \"{a}\" is not a dollar figure."),
+            note,
+            is_order,
+            order_number,
+            None,
+        ));
+    };
+    if !amount_appears_in(money, all) {
+        return VerifiedAmount::Rejected(build_unreadable(
+            &format!("\"{subject}\": the amount ${a} is not written in the email."),
+            note,
+            is_order,
+            order_number,
+            parsed_suggested,
+        ));
+    }
+    VerifiedAmount::Some(money.abs())
+}
+
 /// Check the model's answer against the email; anything unproven becomes
 /// [`AmazonEmail::Unreadable`].
 #[must_use]
 pub fn verify(wire: &WireAmazonEmail, email: &EmailToRead<'_>) -> AmazonEmail {
     let all = format!("{}\n{}", email.subject, email.text);
-    let unreadable = |why: &str| AmazonEmail::Unreadable {
-        reason: match wire.note.as_deref().filter(|n| !n.trim().is_empty()) {
-            Some(note) => format!("{why} ({})", note.trim()),
-            None => why.to_owned(),
-        },
-    };
+    let is_order = wire.kind.trim() == "order";
+    let note = wire.note.as_deref();
 
     // Shipment and delivery emails are recorded only (they mix orders), so a
     // doubtful field there is dropped rather than sent to review.
@@ -203,40 +277,37 @@ pub fn verify(wire: &WireAmazonEmail, email: &EmailToRead<'_>) -> AmazonEmail {
         };
     }
 
+    let parsed_suggested = parse_suggested_amount(wire.amount.as_deref());
     let order_number = match wire.order_number.as_deref().map(str::trim) {
         Some(n) if !n.is_empty() => {
             if !is_order_number(n) || !all.contains(n) {
-                return unreadable(&format!(
-                    "The order number \"{n}\" read from \"{}\" is not one the email shows.",
-                    email.subject
-                ));
+                return build_unreadable(
+                    &format!(
+                        "The order number \"{n}\" read from \"{}\" is not one the email shows.",
+                        email.subject
+                    ),
+                    note,
+                    is_order,
+                    None,
+                    parsed_suggested,
+                );
             }
             Some(n.to_owned())
         }
         _ => None,
     };
-    let amount = match wire.amount.as_deref().map(str::trim) {
-        Some(a) if !a.is_empty() => {
-            let digits: String = a
-                .trim_start_matches('$')
-                .chars()
-                .filter(|c| *c != ',')
-                .collect();
-            let Ok(money) = Money::try_parse("amount", &digits) else {
-                return unreadable(&format!(
-                    "\"{}\": the amount \"{a}\" is not a dollar figure.",
-                    email.subject
-                ));
-            };
-            if !amount_appears_in(money, &all) {
-                return unreadable(&format!(
-                    "\"{}\": the amount ${a} is not written in the email.",
-                    email.subject
-                ));
-            }
-            Some(money.abs())
-        }
-        _ => None,
+    let amount = match verify_amount(
+        wire.amount.as_deref(),
+        &all,
+        email.subject,
+        note,
+        is_order,
+        order_number.clone(),
+        parsed_suggested,
+    ) {
+        VerifiedAmount::Some(m) => Some(m),
+        VerifiedAmount::None => None,
+        VerifiedAmount::Rejected(e) => return e,
     };
 
     match wire.kind.trim() {
@@ -246,14 +317,26 @@ pub fn verify(wire: &WireAmazonEmail, email: &EmailToRead<'_>) -> AmazonEmail {
                 date: email.date,
                 total,
             },
-            (None, _) => unreadable(&format!(
-                "\"{}\" looks like an order, but it shows no order number.",
-                email.subject
-            )),
-            (Some(n), None) => unreadable(&format!(
-                "Order {n} (\"{}\") shows no order total, so nothing was added.",
-                email.subject
-            )),
+            (None, amt) => build_unreadable(
+                &format!(
+                    "\"{}\" looks like an order, but it shows no order number.",
+                    email.subject
+                ),
+                note,
+                true,
+                None,
+                amt.or(parsed_suggested),
+            ),
+            (Some(n), None) => build_unreadable(
+                &format!(
+                    "Order {n} (\"{}\") shows no order total, so nothing was added.",
+                    email.subject
+                ),
+                note,
+                true,
+                Some(n),
+                None,
+            ),
         },
         "cancellation" => AmazonEmail::Cancellation {
             order_number,
@@ -266,10 +349,16 @@ pub fn verify(wire: &WireAmazonEmail, email: &EmailToRead<'_>) -> AmazonEmail {
             amount,
             to_amazon_balance: refunded_to_amazon_balance(&all),
         },
-        _ => unreadable(&format!(
-            "\"{}\" is not an order, shipment, cancellation or refund email.",
-            email.subject
-        )),
+        _ => build_unreadable(
+            &format!(
+                "\"{}\" is not an order, shipment, cancellation or refund email.",
+                email.subject
+            ),
+            note,
+            false,
+            None,
+            None,
+        ),
     }
 }
 
@@ -302,8 +391,8 @@ fn find_order_number(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The first `$` figure after `label` (case-insensitive, at the start of a
-/// word, so "total" never matches inside "subtotal"), digits only.
+/// The first `$` or `USD` figure after `label` (case-insensitive, at the start
+/// of a word, so "total" never matches inside "subtotal"), digits only.
 fn amount_after(text: &str, label: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let at = lower.match_indices(label).map(|(i, _)| i).find(|&i| {
@@ -313,17 +402,97 @@ fn amount_after(text: &str, label: &str) -> Option<String> {
             .is_none_or(|c| !c.is_ascii_alphanumeric())
     })? + label.len();
     let rest = &text[at..];
-    let dollar = rest.find('$')?;
-    if dollar > 40 {
-        return None;
+    if let Some(dollar) = rest.find('$')
+        && dollar <= 40
+    {
+        let after_dollar = rest[dollar + 1..].trim_start();
+        let figure_len: usize = after_dollar
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+            .map(char::len_utf8)
+            .sum();
+        let raw = &after_dollar[..figure_len];
+        let mut figure: String = raw.chars().filter(|c| *c != ',').collect();
+        figure = figure.trim_end_matches('.').to_owned();
+        if !figure.is_empty() {
+            // Split cents: `$12 34` or `$12\n34` (no `.` yet, followed by
+            // whitespace and exactly two cent digits).
+            if !figure.contains('.') {
+                let tail = &after_dollar[figure_len..];
+                let trimmed = tail.trim_start();
+                if trimmed.len() < tail.len() && trimmed.len() >= 2 {
+                    let mut chars = trimmed.chars();
+                    if let (Some(c1), Some(c2)) = (chars.next(), chars.next())
+                        && c1.is_ascii_digit()
+                        && c2.is_ascii_digit()
+                        && !chars.next().is_some_and(|c| c.is_ascii_digit() || c == '.')
+                    {
+                        figure.push('.');
+                        figure.push(c1);
+                        figure.push(c2);
+                    }
+                }
+            }
+            return Some(figure);
+        }
     }
-    let figure: String = rest[dollar + 1..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
-        .filter(|c| *c != ',')
-        .collect();
-    let figure = figure.trim_end_matches('.').to_owned();
-    (!figure.is_empty()).then_some(figure)
+
+    // Plain-text Amazon emails write `Grand Total:\r\n48.20 USD` (or `USD 48.20`).
+    let mut window_end = rest.len().min(60);
+    while !rest.is_char_boundary(window_end) {
+        window_end -= 1;
+    }
+    usd_amount_in(&rest[..window_end])
+}
+
+/// Extract a `<digits>.<2 digits>` figure paired with `USD` (prefix or suffix).
+fn usd_amount_in(window: &str) -> Option<String> {
+    let lower = window.to_ascii_lowercase();
+    for (usd_at, _) in lower.match_indices("usd") {
+        let prev_ok = lower[..usd_at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphabetic());
+        let next_ok = lower[usd_at + 3..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphabetic());
+        if !(prev_ok && next_ok) {
+            continue;
+        }
+        // Suffix form: `48.20 USD`
+        let before = window[..usd_at].trim_end();
+        let num_rev: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+            .collect();
+        let num: String = num_rev.chars().rev().filter(|c| *c != ',').collect();
+        if is_decimal_figure(&num) {
+            return Some(num);
+        }
+        // Prefix form: `USD 48.20`
+        let after = window[usd_at + 3..].trim_start();
+        let num: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+            .filter(|c| *c != ',')
+            .collect();
+        if is_decimal_figure(&num) {
+            return Some(num);
+        }
+    }
+    None
+}
+
+fn is_decimal_figure(s: &str) -> bool {
+    let Some((whole, cents)) = s.split_once('.') else {
+        return false;
+    };
+    !whole.is_empty()
+        && whole.chars().all(|c| c.is_ascii_digit())
+        && cents.len() == 2
+        && cents.chars().all(|c| c.is_ascii_digit())
 }
 
 #[cfg(test)]

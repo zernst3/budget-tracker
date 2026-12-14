@@ -9,6 +9,7 @@ use budget_domain::ids::{InboundEmailId, TransactionId, UserId};
 use budget_domain::inbound_email::{
     InboundEmail, InboundEmailKind, InboundEmailOutcome, InboundEmailStatus,
 };
+use budget_domain::money::Money;
 
 use budget_entities::inbound_emails as e;
 
@@ -51,6 +52,8 @@ pub fn model_to_domain(m: e::Model) -> Option<InboundEmail> {
         transaction_id: m.transaction_id.map(TransactionId::new),
         detail: m.detail,
         reviewed_at: m.reviewed_at.map(|t| t.with_timezone(&Utc)),
+        email_date: m.email_date,
+        suggested_amount: m.suggested_amount.map(Money::from_decimal),
     })
 }
 
@@ -124,6 +127,7 @@ mod tests {
             from_address: None,
             email_text: None,
             email_date: None,
+            suggested_amount: None,
         }
     }
 

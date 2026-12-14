@@ -324,6 +324,36 @@ impl InboundEmailRepository for FakeInbound {
         Ok(())
     }
 
+    async fn resolve_review(
+        &self,
+        user_id: UserId,
+        id: InboundEmailId,
+        outcome: budget_domain::inbound_email::InboundEmailOutcome,
+        transaction_id: budget_domain::ids::TransactionId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        self.bump();
+        let mut rows = self.rows.lock().unwrap();
+        let Some(r) = rows.iter_mut().find(|r| {
+            r.id == id
+                && r.user_id == user_id
+                && r.status == InboundEmailStatus::Done
+                && r.reviewed_at.is_none()
+        }) else {
+            return Ok(false);
+        };
+        let Some(f) = r.finished.as_mut() else {
+            return Ok(false);
+        };
+        if f.outcome != NeedsReview {
+            return Ok(false);
+        }
+        f.outcome = outcome;
+        f.transaction_id = Some(transaction_id);
+        r.reviewed_at = Some(at);
+        Ok(true)
+    }
+
     async fn list_open_reviews(
         &self,
         user_id: UserId,
@@ -351,6 +381,8 @@ impl InboundEmailRepository for FakeInbound {
                     transaction_id: f.transaction_id,
                     detail: f.detail.clone(),
                     reviewed_at: None,
+                    email_date: r.email_date,
+                    suggested_amount: f.suggested_amount,
                 })
             })
             .collect())
@@ -358,11 +390,36 @@ impl InboundEmailRepository for FakeInbound {
 
     async fn find(
         &self,
-        _user_id: UserId,
-        _id: InboundEmailId,
+        user_id: UserId,
+        id: InboundEmailId,
     ) -> Result<Option<InboundEmail>, RepositoryError> {
         self.bump();
-        Ok(None)
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == id && r.user_id == user_id)
+            .and_then(|r| {
+                let f = r.finished.as_ref()?;
+                Some(InboundEmail {
+                    id: r.id,
+                    user_id: r.user_id,
+                    message_id: r.message_id.clone(),
+                    mailgun_token: r.token.clone(),
+                    received_at: r.received_at,
+                    sender: r.sender.clone(),
+                    subject: r.subject.clone(),
+                    kind: f.kind,
+                    outcome: f.outcome,
+                    order_number: f.order_number.clone(),
+                    transaction_id: f.transaction_id,
+                    detail: f.detail.clone(),
+                    reviewed_at: r.reviewed_at,
+                    email_date: r.email_date,
+                    suggested_amount: f.suggested_amount,
+                })
+            }))
     }
 }
 
