@@ -244,8 +244,34 @@ async fn the_saved_then_read_flow_holds_against_real_postgres() {
             .is_some()
     );
 
+    // --- /pending's light list: not-done rows only, summary columns only. ---
+    let unread = repo.list_unread(user_id).await.unwrap();
+    assert!(
+        unread.iter().any(|u| u.id == first.id),
+        "a received row is listed"
+    );
+    let reading = unread
+        .iter()
+        .find(|u| u.id == row.id)
+        .expect("a reading row is listed");
+    assert_eq!(reading.attempts, 3);
+    assert_eq!(reading.subject, "Your Amazon.com order");
+    let stranger = UserId::new(Uuid::new_v4());
+    assert!(
+        repo.list_unread(stranger).await.unwrap().is_empty(),
+        "scoped to the user"
+    );
+
     // --- Finishing clears the text; the row leaves the sweep; a second finish does nothing. ---
     repo.finish(row.id, &applied()).await.unwrap();
+    assert!(
+        repo.list_unread(user_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|u| u.id != row.id),
+        "done rows are not listed"
+    );
     assert!(
         repo.list_unfinished()
             .await

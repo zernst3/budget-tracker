@@ -17,7 +17,7 @@ use budget_domain::RepositoryError;
 use budget_domain::ids::{InboundEmailId, UserId};
 use budget_domain::inbound_email::{
     ClaimedEmail, EmailFinish, InboundEmail, InboundEmailRepository, InboundEmailStatus,
-    InsertReceived, NewInboundEmail, UnfinishedEmail,
+    InsertReceived, NewInboundEmail, UnfinishedEmail, UnreadEmailSummary,
 };
 
 use budget_entities::inbound_emails;
@@ -271,6 +271,54 @@ impl InboundEmailRepository for PostgresInboundEmailRepository {
                     status,
                     next_attempt_at: next.map(|t| t.with_timezone(&Utc)),
                     claimed_until: until.map(|t| t.with_timezone(&Utc)),
+                })
+            })
+            .collect()
+    }
+
+    async fn list_unread(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<UnreadEmailSummary>, RepositoryError> {
+        // Only the summary columns: never `email_text` or `from_address`.
+        // Served by the partial index ix_inbound_emails_unfinished (m0027).
+        let rows: Vec<(
+            uuid::Uuid,
+            String,
+            String,
+            i32,
+            Option<chrono::DateTime<chrono::FixedOffset>>,
+        )> = inbound_emails::Entity::find()
+            .select_only()
+            .columns([
+                inbound_emails::Column::Id,
+                inbound_emails::Column::Subject,
+                inbound_emails::Column::Status,
+                inbound_emails::Column::Attempts,
+                inbound_emails::Column::NextAttemptAt,
+            ])
+            .filter(inbound_emails::Column::UserId.eq(user_id.value()))
+            .filter(inbound_emails::Column::Status.ne("done"))
+            .order_by_asc(inbound_emails::Column::ReceivedAt)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(map_db_err)?;
+        rows.into_iter()
+            .map(|(id, subject, status, attempts, next)| {
+                let status = mapper::status_from_label(&status)
+                    .filter(|s| *s != InboundEmailStatus::Done)
+                    .ok_or_else(|| {
+                        RepositoryError::Database(format!(
+                            "unknown inbound email status '{status}'"
+                        ))
+                    })?;
+                Ok(UnreadEmailSummary {
+                    id: InboundEmailId::new(id),
+                    subject,
+                    status,
+                    attempts,
+                    next_attempt_at: next.map(|t| t.with_timezone(&Utc)),
                 })
             })
             .collect()

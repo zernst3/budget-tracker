@@ -48,10 +48,14 @@ Amazon emails the owner for every order and shipment. The owner moves the Amazon
    | Refund to the card, with an amount | new **Settled** inflow (+Total refund) | `amazon:inflow:<Message-Id>` |
    | Refund to the Amazon account balance | nothing (recorded as ignored): the balance works like a gift card, and balance spent later is not in a Grand Total | none |
 
+   **Not read yet** (an email saved while the AI is busy or retrying): `/pending`, in the same "Amazon emails to review" area, shows one read-only line so an arrived email is never invisible: `1 Amazon email received, waiting to be read: "<subject>"`, or `N Amazon emails received, waiting to be read` when several wait. An email that failed an attempt adds `(retrying, next try ~HH:MM ET)` (the soonest, from `next_attempt_at`; `(retrying)` alone while a retry is running). The first read in progress is not called a retry. The line has no buttons and disappears when the email is done.
+
    Everything else becomes a **review item**: an order with no readable total, a cancellation or refund with no amount, an email for a closed or future month, or any email the AI could not read within 6 hours of being received. Each says why, on `/pending`, until dismissed.
 
    Duplicates: the same email again (Mailgun's retries) is one row (unique `(user_id, message_id)`); two deliveries at once, one wins the insert; the same order in two different emails is one charge (the unique `amazon:<order number>` key); and a crash after the ledger row is written but before the row is marked done is repaired on re-run, because `apply` finds the row by its key and records `already_applied`, never a second charge.
 6. **Record**: every accepted email has a row in `inbound_emails` (migrations `m0020`, `m0027`): `status` (`received`, `reading`, `done`), and once done its kind, outcome (`applied`, `already_applied`, `ignored`, `needs_review`), order number, the transaction it touched, and the reason. The email text is kept only while the row is not done; the database refuses a done row that still holds it.
+
+   The "not read yet" line comes from one light query (`InboundEmailRepository::list_unread`, served by `ix_inbound_emails_unfinished`) that returns only id, subject, status, attempts and `next_attempt_at` for rows not done; `email_text` and `from_address` are never selected and never sent to the browser. It runs when `/pending` loads (and when the page refreshes after an action), never on a timer, so the database can still sleep.
 
 Email rows (`amazon:` keys) are never taken over by a Plaid transaction: `is_pre_plaid_pending` and `is_pre_plaid_charge` exclude them, so they stay the card's only source.
 

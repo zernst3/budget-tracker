@@ -22,6 +22,7 @@ use budget_domain::ids::{InboundEmailId, MonthId, TransactionId, UserId};
 use budget_domain::inbound_email::{
     AmazonEmail, ClaimedEmail, EmailFinish, InboundEmail, InboundEmailOutcome::NeedsReview,
     InboundEmailRepository, InboundEmailStatus, InsertReceived, NewInboundEmail, UnfinishedEmail,
+    UnreadEmailSummary,
 };
 use budget_domain::money::Money;
 use budget_domain::transaction::Transaction;
@@ -275,6 +276,27 @@ impl InboundEmailRepository for FakeInbound {
                 status: r.status,
                 next_attempt_at: r.next_attempt_at,
                 claimed_until: r.claimed_until,
+            })
+            .collect())
+    }
+
+    async fn list_unread(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<UnreadEmailSummary>, RepositoryError> {
+        self.bump();
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.user_id == user_id && r.status != InboundEmailStatus::Done)
+            .map(|r| UnreadEmailSummary {
+                id: r.id,
+                subject: r.subject.clone(),
+                status: r.status,
+                attempts: r.attempts,
+                next_attempt_at: r.next_attempt_at,
             })
             .collect())
     }

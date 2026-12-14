@@ -357,6 +357,22 @@ pub struct UnfinishedEmail {
     pub claimed_until: Option<DateTime<Utc>>,
 }
 
+/// An email saved but not read yet, as `/pending` shows it. Holds no email
+/// text and no address: only what the one-line notice needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadEmailSummary {
+    /// Surrogate key.
+    pub id: InboundEmailId,
+    /// The email's subject.
+    pub subject: String,
+    /// `Received` or `Reading`.
+    pub status: InboundEmailStatus,
+    /// Claims so far (0: never tried).
+    pub attempts: i32,
+    /// When a `Received` row is next due, after a failed attempt.
+    pub next_attempt_at: Option<DateTime<Utc>>,
+}
+
 /// Stores [`InboundEmail`] records.
 #[async_trait::async_trait]
 pub trait InboundEmailRepository: Send + Sync {
@@ -403,6 +419,14 @@ pub trait InboundEmailRepository: Send + Sync {
     /// Every row not done (`received`, or `reading`), oldest first. Run once
     /// at startup; never on a timer.
     async fn list_unfinished(&self) -> Result<Vec<UnfinishedEmail>, RepositoryError>;
+
+    /// The user's emails saved but not done, oldest first, as the light
+    /// summary `/pending` shows: never the email text or address. Run when the
+    /// page loads, never on a timer.
+    async fn list_unread(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<UnreadEmailSummary>, RepositoryError>;
 
     /// Whether a request carrying this Mailgun token was already accepted.
     async fn token_used(&self, mailgun_token: &str) -> Result<bool, RepositoryError>;

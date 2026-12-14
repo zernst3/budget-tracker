@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use chrono::Duration as ChronoDuration;
 
-use budget_domain::inbound_email::{InboundEmailOutcome, InboundEmailStatus};
+use budget_domain::inbound_email::{
+    InboundEmailOutcome, InboundEmailRepository as _, InboundEmailStatus,
+};
 use budget_ui::amazon_ingest::worker::{self, Step};
 
 use crate::harness::{Rig, ScriptedReader, order, received_row, settle};
@@ -347,4 +349,57 @@ async fn when_the_review_item_cannot_be_written_the_task_stops() {
     settle().await;
     assert_eq!(rig.inbound.calls(), calls, "no further attempts");
     assert_eq!(reader.calls(), reads);
+}
+
+/// What `/pending` shows while an email is saved but not read: nothing before,
+/// a line while it waits and retries (with the next try in ET), nothing once
+/// it is done.
+#[tokio::test(start_paused = true)]
+async fn pending_shows_an_email_that_is_saved_but_not_read_yet() {
+    use budget_ui::services::amazon_emails::{waiting_dtos, waiting_line};
+
+    let reader = ScriptedReader::always(Err("503 model busy".into()));
+    let rig = Rig::new(reader.clone());
+    let user = rig.state.user_id;
+    let line = || async {
+        let rows = rig.inbound.list_unread(user).await.unwrap();
+        waiting_line(&waiting_dtos(rows))
+    };
+
+    assert_eq!(line().await, None, "nothing has arrived");
+
+    rig.deliver("tok-1", "<order-1@example.com>", "Ordered: a thing")
+        .await;
+    settle().await;
+    // The first read failed: retrying, due 1 minute after 14:22:55 UTC (09:23 ET).
+    assert_eq!(
+        line().await.unwrap(),
+        "1 Amazon email received, waiting to be read: \"Ordered: a thing\" \
+         (retrying, next try ~09:23 ET)"
+    );
+
+    rig.deliver("tok-2", "<order-2@example.com>", "Ordered: another thing")
+        .await;
+    settle().await;
+    assert!(
+        line()
+            .await
+            .unwrap()
+            .starts_with("2 Amazon emails received"),
+        "the count when several wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_shows_nothing_once_the_email_is_read() {
+    use budget_ui::services::amazon_emails::{waiting_dtos, waiting_line};
+
+    let rig = Rig::new(happy_reader());
+    rig.deliver("tok-1", "<order-1@example.com>", "Ordered: a thing")
+        .await;
+    settle().await;
+
+    let rows = rig.inbound.list_unread(rig.state.user_id).await.unwrap();
+    assert!(rows.is_empty(), "a done row is not listed");
+    assert_eq!(waiting_line(&waiting_dtos(rows)), None);
 }
