@@ -42,6 +42,12 @@ pub fn CashFlowView() -> Element {
         });
     };
     let report = use_resource(get_cash_flow);
+    let mut session_guard = crate::use_session_guard();
+    use_effect(move || {
+        if let Some(Err(ref e)) = *report.read() {
+            let _ = session_guard.sign_out_if_unauthorized(e);
+        }
+    });
 
     let body = match &*report.read() {
         None => rsx! { p { class: "loading-text", "Loading cash flow…" } },

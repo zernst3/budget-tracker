@@ -83,6 +83,9 @@ pub enum Route {
     /// The login page — the only unauthenticated affordance.
     #[route("/")]
     Login {},
+    /// Authenticated shell: probes the session on mount/navigation and signs
+    /// out automatically when the server returns HTTP 401 (e.g. past 24 hours).
+    #[layout(AuthedLayout)]
     /// The empty XP desktop after sign-in: wallpaper, Start and the clock, with
     /// no window open (`components::desktop`). Pages open from the Start menu
     /// as windows.
@@ -111,6 +114,88 @@ pub enum Route {
     /// authenticator device.
     #[route("/account")]
     AccountView {},
+}
+
+/// Shared session guard provided by [`AuthedLayout`]: triggers a single clean
+/// sign-out (`logout()` + `Route::Login`) whenever any authenticated route or
+/// server function receives HTTP `401 Unauthorized` (such as a session past the
+/// 24-hour window).
+#[derive(Clone, Copy)]
+pub struct SessionGuard {
+    signing_out: Signal<bool>,
+    desktop: components::desktop::DesktopContext,
+    nav: dioxus::router::Navigator,
+}
+
+impl SessionGuard {
+    /// Whether an automatic sign-out redirect is already in progress.
+    #[must_use]
+    pub fn is_signing_out(&self) -> bool {
+        (self.signing_out)()
+    }
+
+    /// If `err` is HTTP `401 Unauthorized`, clear open desktop windows, destroy
+    /// the server session, and replace the current route with `Route::Login {}`.
+    /// Returns `true` when `err` was a `401`.
+    pub fn sign_out_if_unauthorized(&mut self, err: &ServerFnError) -> bool {
+        if !services::is_unauthorized_error(err) {
+            return false;
+        }
+        if !*self.signing_out.peek() {
+            self.signing_out.set(true);
+            let mut desktop = self.desktop;
+            desktop.clear();
+            let nav = self.nav;
+            spawn(async move {
+                let _ = services::logout().await;
+                nav.replace(Route::Login {});
+            });
+        }
+        true
+    }
+}
+
+/// Read the [`SessionGuard`] provided by [`AuthedLayout`].
+#[must_use]
+pub fn use_session_guard() -> SessionGuard {
+    use_context::<SessionGuard>()
+}
+
+/// Layout wrapping every authenticated route: probes [`services::current_user`]
+/// on mount and route change so refreshing or navigating past the 24-hour
+/// session window signs out automatically instead of leaving the user stuck on
+/// `401 unauthorized` error screens.
+#[component]
+fn AuthedLayout() -> Element {
+    let signing_out = use_signal(|| false);
+    let desktop = components::desktop::use_desktop();
+    let nav = use_navigator();
+    let guard = use_context_provider(|| SessionGuard {
+        signing_out,
+        desktop,
+        nav,
+    });
+    let route = use_route::<Route>();
+
+    use_effect(move || {
+        let _ = route;
+        let mut g = guard;
+        spawn(async move {
+            if let Err(err) = services::current_user().await {
+                let _ = g.sign_out_if_unauthorized(&err);
+            }
+        });
+    });
+
+    if guard.is_signing_out() {
+        return rsx! {
+            main { class: "page-content",
+                p { class: "loading-text", role: "status", "Session expired — signing out…" }
+            }
+        };
+    }
+
+    rsx! { Outlet::<Route> {} }
 }
 
 /// The root application component, shared by the server (SSR) and web (hydrate)

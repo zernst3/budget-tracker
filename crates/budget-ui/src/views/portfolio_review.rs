@@ -165,6 +165,15 @@ pub fn PortfolioReviewView() -> Element {
     });
 
     let page_nav = use_navigator();
+    let mut session_guard = crate::use_session_guard();
+    use_effect(move || {
+        if let Some(Err(ref e)) = *snapshot.read() {
+            let _ = session_guard.sign_out_if_unauthorized(e);
+        }
+        if let Some(Err(ref e)) = *positions.read() {
+            let _ = session_guard.sign_out_if_unauthorized(e);
+        }
+    });
     let on_signout = move |()| {
         spawn(async move {
             let _ = logout().await;

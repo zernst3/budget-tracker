@@ -57,7 +57,7 @@ pub use assistant::{
     AssistantConfirmResultDto, AssistantProposalDto, BudgetActionDto, PendingPlaceholderItemDto,
     confirm_budget_action, propose_budget_action,
 };
-pub use auth::{current_user, local_login, local_login_available, logout};
+pub use auth::{current_user, is_unauthorized_error, local_login, local_login_available, logout};
 pub use backup::{
     BackupFileDto, BackupStatusDto, ManualBackupResultDto, get_backup_status, trigger_manual_backup,
 };
