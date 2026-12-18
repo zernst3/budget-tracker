@@ -224,6 +224,12 @@ pub fn PendingView() -> Element {
         let _ = refresh();
         async move { get_pending_inbox().await }
     });
+    let mut session_guard = crate::use_session_guard();
+    use_effect(move || {
+        if let Some(Err(ref e)) = *inbox.read() {
+            let _ = session_guard.sign_out_if_unauthorized(e);
+        }
+    });
     let funds = use_resource(move || async move { list_funds().await });
     // Held-money names already in use (§2.11), suggested when holding a row.
     let held = use_resource(move || {
@@ -638,6 +644,9 @@ pub fn PendingView() -> Element {
                 {
                     match &*inbox.read() {
                         None => rsx! { p { class: "loading-text", "Loading inbox…" } },
+                        Some(Err(e)) if crate::services::is_unauthorized_error(e) => rsx! {
+                            p { class: "loading-text", role: "status", "Session expired — signing out…" }
+                        },
                         Some(Err(e)) => rsx! {
                             p { class: "text-error", role: "alert", "Error loading inbox: {e}" }
                             Link { to: Route::Login {}, "Return to login" }

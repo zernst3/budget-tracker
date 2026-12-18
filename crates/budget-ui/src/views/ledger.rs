@@ -520,6 +520,15 @@ pub fn LedgerView() -> Element {
         let (y, m, _) = (nav_year(), nav_month(), refresh());
         async move { get_month_ledger(y, m).await }
     });
+    let mut session_guard = crate::use_session_guard();
+    use_effect(move || {
+        if let Some(Err(ref e)) = *summary.read() {
+            let _ = session_guard.sign_out_if_unauthorized(e);
+        }
+        if let Some(Err(ref e)) = *ledger.read() {
+            let _ = session_guard.sign_out_if_unauthorized(e);
+        }
+    });
     // Ledger data source (m0015): manual deletes are a CSV / Local-mode workaround,
     // hidden while Ledger Plaid mode is ON (PROC-HIDE-DEAD-END-1). Until the modes
     // load, assume CSV mode (the server still enforces the rule).

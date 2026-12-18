@@ -110,3 +110,43 @@ pub async fn current_user() -> Result<String, ServerFnError> {
     // Data scoped to the authenticated user (SPEC §9.1 defense in depth).
     Ok(user.user().email.as_str().to_owned())
 }
+
+/// Whether `err` is an HTTP `401 Unauthorized` rejection from the auth gate.
+///
+/// Used by the authenticated layout and page views to automatically sign out
+/// and return to `Route::Login` when a 24-hour session has expired, without
+/// signing out on transient `500`/`503` or validation errors.
+#[must_use]
+pub fn is_unauthorized_error(err: &ServerFnError) -> bool {
+    matches!(err, ServerFnError::ServerError { code: 401, .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_http_401_triggers_auto_signout() {
+        let unauth = ServerFnError::ServerError {
+            message: "unauthorized".to_owned(),
+            code: 401,
+            details: None,
+        };
+        assert!(is_unauthorized_error(&unauth));
+
+        for code in [400_u16, 403, 404, 409, 500, 503] {
+            let err = ServerFnError::ServerError {
+                message: "other".to_owned(),
+                code,
+                details: None,
+            };
+            assert!(
+                !is_unauthorized_error(&err),
+                "HTTP {code} must not trigger auto-signout"
+            );
+        }
+        assert!(!is_unauthorized_error(&ServerFnError::new(
+            "network timeout"
+        )));
+    }
+}
