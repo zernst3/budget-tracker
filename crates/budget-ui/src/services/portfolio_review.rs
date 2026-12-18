@@ -221,6 +221,15 @@ pub struct AccountSummaryRowDto {
     /// Human-readable reason for the `(Est.)` badge tooltip.
     #[serde(default)]
     pub estimate_reason: Option<String>,
+    /// Positive dollar amount of cash on this account that is inaccessible
+    /// (pending outflows + untriaged settled inflows + positive held money),
+    /// already subtracted from `market_value` so the primary figure shows
+    /// usable cash.
+    #[serde(default)]
+    pub unavailable_cash: Option<String>,
+    /// Tooltip breakdown of `unavailable_cash` (pending / untriaged / held).
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
 }
 
 /// Aggregate net worth, all fields decimal strings.
@@ -230,10 +239,19 @@ pub struct NetWorthDto {
     pub total_cash: String,
     /// Sum of resolved position market values.
     pub total_positions: String,
-    /// Liabilities (v1: always `"0"`).
+    /// Liabilities (unpaid committed + held for others + untriaged inflows).
     pub liabilities: String,
     /// `total_cash + total_positions - liabilities`.
     pub total: String,
+    /// Unpaid committed expenses + active spread-payment obligations.
+    #[serde(default)]
+    pub unpaid_committed: Option<String>,
+    /// Positive held-money balances held for others (e.g. security deposit).
+    #[serde(default)]
+    pub held_owed: Option<String>,
+    /// Positive untriaged settled inflows not yet classified.
+    #[serde(default)]
+    pub untriaged_inflows: Option<String>,
 }
 
 /// The assembled grounding snapshot, rendered for the snapshot view.
@@ -1041,6 +1059,8 @@ pub fn compute_account_summaries(
                 current_yield_pct,
                 has_estimates,
                 estimate_reason,
+                unavailable_cash: None,
+                unavailable_reason: None,
             }
         })
         .collect()
@@ -1083,6 +1103,9 @@ pub fn snapshot_to_dto_with_dividends(
             total_positions: snap.net_worth.total_positions.as_decimal().to_string(),
             liabilities: snap.net_worth.liabilities.as_decimal().to_string(),
             total: snap.net_worth.total.as_decimal().to_string(),
+            unpaid_committed: None,
+            held_owed: None,
+            untriaged_inflows: None,
         },
         total_invested: snap.total_invested.as_decimal().to_string(),
         account_summaries,
@@ -2145,17 +2168,17 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
             snapshot.net_worth.total_cash + total_positions - snapshot.net_worth.liabilities;
     }
 
-    // Subtract unpaid committed expenses (open-month Pending + unmatched
-    // Expected outflows + active repayment_obligations remaining_amount) from
-    // Net Worth (`liabilities`).
-    let unpaid_committed = if let Some(db) = state.settings_db.as_deref() {
+    // Subtract unpaid committed expenses + positive held money + positive
+    // untriaged settled inflows from Net Worth (`liabilities`).
+    let breakdown = if let Some(db) = state.settings_db.as_deref() {
         load_unpaid_committed_liabilities(db, user.id()).await
     } else {
-        budget_domain::money::Money::ZERO
+        NetWorthLiabilitiesBreakdown::default()
     };
-    snapshot.net_worth.liabilities = unpaid_committed;
+    let total_liabilities = breakdown.total();
+    snapshot.net_worth.liabilities = total_liabilities;
     snapshot.net_worth.total =
-        snapshot.net_worth.total_cash + snapshot.net_worth.total_positions - unpaid_committed;
+        snapshot.net_worth.total_cash + snapshot.net_worth.total_positions - total_liabilities;
 
     // Single aggregate query for trailing 12-month dividends per share
     // (`SPIRIT-OPTIMIZE-1`: zero N+1).
@@ -2172,14 +2195,57 @@ pub async fn portfolio_snapshot() -> Result<PortfolioSnapshotDto, ServerFnError>
     // the background (`RUST-DOMAIN-5`).
     crate::services::retirement_goals::record_daily_account_snapshot(&snapshot).await;
 
-    Ok(snapshot_to_dto_with_dividends(&snapshot, &trailing_divs))
+    let mut dto = snapshot_to_dto_with_dividends(&snapshot, &trailing_divs);
+    dto.net_worth.unpaid_committed = breakdown
+        .unpaid_committed
+        .is_positive()
+        .then(|| breakdown.unpaid_committed.as_decimal().to_string());
+    dto.net_worth.held_owed = breakdown
+        .held_owed
+        .is_positive()
+        .then(|| breakdown.held_owed.as_decimal().to_string());
+    dto.net_worth.untriaged_inflows = breakdown
+        .untriaged_inflows
+        .is_positive()
+        .then(|| breakdown.untriaged_inflows.as_decimal().to_string());
+    if let Some(db) = state.settings_db.as_deref() {
+        let unavailable_map = load_account_unavailable_cash(db, user.id()).await;
+        apply_unavailable_cash_to_summaries(&mut dto.account_summaries, &unavailable_map);
+    }
+    Ok(dto)
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy)]
+struct NetWorthLiabilitiesBreakdown {
+    unpaid_committed: budget_domain::money::Money,
+    held_owed: budget_domain::money::Money,
+    untriaged_inflows: budget_domain::money::Money,
+}
+
+#[cfg(feature = "server")]
+impl Default for NetWorthLiabilitiesBreakdown {
+    fn default() -> Self {
+        Self {
+            unpaid_committed: budget_domain::money::Money::ZERO,
+            held_owed: budget_domain::money::Money::ZERO,
+            untriaged_inflows: budget_domain::money::Money::ZERO,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl NetWorthLiabilitiesBreakdown {
+    fn total(self) -> budget_domain::money::Money {
+        self.unpaid_committed + self.held_owed + self.untriaged_inflows
+    }
 }
 
 #[cfg(feature = "server")]
 async fn load_unpaid_committed_liabilities(
     db: &sea_orm::DatabaseConnection,
     user_id: budget_domain::ids::UserId,
-) -> budget_domain::money::Money {
+) -> NetWorthLiabilitiesBreakdown {
     use budget_domain::money::Money;
     use chrono::Datelike;
     use rust_decimal::Decimal;
@@ -2283,7 +2349,181 @@ async fn load_unpaid_committed_liabilities(
         _ => Money::ZERO,
     };
 
-    unpaid_this_month + obligations_remaining + held_owed_out + untriaged_inflows
+    NetWorthLiabilitiesBreakdown {
+        unpaid_committed: unpaid_this_month + obligations_remaining,
+        held_owed: held_owed_out,
+        untriaged_inflows,
+    }
+}
+
+/// Per-account inaccessible cash breakdown (all positive exact decimals).
+#[cfg(feature = "server")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AccountUnavailableCash {
+    pending_outflows: rust_decimal::Decimal,
+    untriaged_inflows: rust_decimal::Decimal,
+    held_owed: rust_decimal::Decimal,
+}
+
+#[cfg(feature = "server")]
+impl AccountUnavailableCash {
+    fn total(&self) -> rust_decimal::Decimal {
+        (self.pending_outflows + self.untriaged_inflows + self.held_owed).round_dp(2)
+    }
+
+    fn reason(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.pending_outflows > rust_decimal::Decimal::ZERO {
+            parts.push(format!(
+                "Pending: ${:.2}",
+                self.pending_outflows.round_dp(2)
+            ));
+        }
+        if self.untriaged_inflows > rust_decimal::Decimal::ZERO {
+            parts.push(format!(
+                "Untriaged: ${:.2}",
+                self.untriaged_inflows.round_dp(2)
+            ));
+        }
+        if self.held_owed > rust_decimal::Decimal::ZERO {
+            parts.push(format!("Held: ${:.2}", self.held_owed.round_dp(2)));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+/// Pure helper: subtract each cash-only account's inaccessible cash (pending
+/// outflows, untriaged settled inflows, positive held money) from its displayed
+/// `market_value` and populate `unavailable_cash` + `unavailable_reason`.
+#[cfg(feature = "server")]
+fn apply_unavailable_cash_to_summaries(
+    summaries: &mut [AccountSummaryRowDto],
+    by_label: &std::collections::HashMap<String, AccountUnavailableCash>,
+) {
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    for row in summaries {
+        if row.holding_count > 0 {
+            continue;
+        }
+        let Some(unavail) = by_label.get(&row.account_label) else {
+            continue;
+        };
+        let tot = unavail.total();
+        if tot <= Decimal::ZERO {
+            continue;
+        }
+        if let Ok(mv) = Decimal::from_str(row.market_value.trim()) {
+            let usable = (mv - tot).round_dp(2);
+            row.market_value = usable.to_string();
+        }
+        row.unavailable_cash = Some(tot.to_string());
+        row.unavailable_reason = unavail.reason();
+    }
+}
+
+/// Query per-account inaccessible cash (pending outflows, untriaged settled
+/// inflows, positive held money) keyed by `Account::display_label()`.
+#[cfg(feature = "server")]
+async fn load_account_unavailable_cash(
+    db: &sea_orm::DatabaseConnection,
+    user_id: budget_domain::ids::UserId,
+) -> std::collections::HashMap<String, AccountUnavailableCash> {
+    use rust_decimal::Decimal;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let mut out: std::collections::HashMap<String, AccountUnavailableCash> =
+        std::collections::HashMap::new();
+
+    let run_query = |sql: &'static str| async move {
+        let stmt =
+            Statement::from_sql_and_values(DbBackend::Postgres, sql, vec![user_id.value().into()]);
+        db.query_all(stmt)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| {
+                let inst: Option<String> = row.try_get("", "institution_name").ok().flatten();
+                let mask: Option<String> = row.try_get("", "account_mask").ok().flatten();
+                let name: String = row.try_get("", "name").ok()?;
+                let amt: Decimal = row.try_get("", "amt").ok()?;
+                if amt <= Decimal::ZERO {
+                    return None;
+                }
+                let label = budget_domain::account::format_institution_mask_label(
+                    inst.as_deref(),
+                    mask.as_deref(),
+                )
+                .unwrap_or(name);
+                Some((label, amt.round_dp(2)))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let (pending, untriaged, held) = tokio::join!(
+        run_query(
+            r"
+            SELECT a.institution_name, a.account_mask, a.name,
+                   COALESCE(SUM(ABS(t.amount)), 0) AS amt
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.user_id = $1
+              AND t.status = 'pending'
+              AND t.amount < 0
+              AND t.is_transfer = false
+              AND t.is_rollover = false
+              AND t.is_carryover_correction = false
+            GROUP BY a.id, a.institution_name, a.account_mask, a.name
+            ",
+        ),
+        run_query(
+            r"
+            SELECT a.institution_name, a.account_mask, a.name,
+                   COALESCE(SUM(t.amount), 0) AS amt
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.user_id = $1
+              AND t.status = 'settled'
+              AND t.amount > 0
+              AND t.category_id IS NULL
+              AND t.income_kind IS NULL
+              AND t.is_transfer = false
+              AND t.is_rollover = false
+              AND t.is_carryover_correction = false
+              AND t.is_fund_draw = false
+            GROUP BY a.id, a.institution_name, a.account_mask, a.name
+            ",
+        ),
+        run_query(
+            r"
+            SELECT a.institution_name, a.account_mask, a.name,
+                   COALESCE(SUM(sub.bal), 0) AS amt
+            FROM (
+                SELECT t.account_id, t.held_label, SUM(t.amount) AS bal
+                FROM transactions t
+                WHERE t.user_id = $1
+                  AND t.held_label IS NOT NULL
+                  AND t.account_id IS NOT NULL
+                GROUP BY t.account_id, t.held_label
+                HAVING SUM(t.amount) > 0
+            ) sub
+            JOIN accounts a ON a.id = sub.account_id
+            GROUP BY a.id, a.institution_name, a.account_mask, a.name
+            ",
+        ),
+    );
+
+    for (label, amt) in pending {
+        out.entry(label).or_default().pending_outflows += amt;
+    }
+    for (label, amt) in untriaged {
+        out.entry(label).or_default().untriaged_inflows += amt;
+    }
+    for (label, amt) in held {
+        out.entry(label).or_default().held_owed += amt;
+    }
+    out
 }
 
 #[cfg(feature = "server")]
@@ -3475,5 +3715,82 @@ mod figure_tag_tests {
             fill_figures("No tags, $5 and [fig:]", Some(&goals())),
             "No tags, $5 and [fig:]"
         );
+    }
+
+    #[test]
+    fn apply_unavailable_cash_subtracts_pending_untriaged_and_held_from_cash_rows() {
+        use crate::services::portfolio_review::{
+            AccountSummaryRowDto, AccountUnavailableCash, apply_unavailable_cash_to_summaries,
+        };
+        use rust_decimal::Decimal;
+
+        let mut rows = vec![
+            AccountSummaryRowDto {
+                account_label: "Bank of America ••••9428".to_owned(),
+                account_type: "cash".to_owned(),
+                holding_count: 0,
+                market_value: "6020.71".to_owned(),
+                cash_balance: Some("6020.71".to_owned()),
+                today_change: None,
+                today_change_pct: None,
+                adjusted_cost: None,
+                unrealized_gain_loss: None,
+                unrealized_gain_loss_pct: None,
+                est_annual_div: None,
+                current_yield_pct: None,
+                has_estimates: false,
+                estimate_reason: None,
+                unavailable_cash: None,
+                unavailable_reason: None,
+            },
+            AccountSummaryRowDto {
+                account_label: "Charles Schwab ••••166".to_owned(),
+                account_type: "investment".to_owned(),
+                holding_count: 2,
+                market_value: "12187.28".to_owned(),
+                cash_balance: None,
+                today_change: None,
+                today_change_pct: None,
+                adjusted_cost: None,
+                unrealized_gain_loss: None,
+                unrealized_gain_loss_pct: None,
+                est_annual_div: None,
+                current_yield_pct: None,
+                has_estimates: false,
+                estimate_reason: None,
+                unavailable_cash: None,
+                unavailable_reason: None,
+            },
+        ];
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "Bank of America ••••9428".to_owned(),
+            AccountUnavailableCash {
+                pending_outflows: Decimal::new(2_505, 2),
+                untriaged_inflows: Decimal::ZERO,
+                held_owed: Decimal::new(200_000, 2),
+            },
+        );
+        // Even if an investment account appeared in the map, holdings rows are untouched.
+        map.insert(
+            "Charles Schwab ••••166".to_owned(),
+            AccountUnavailableCash {
+                pending_outflows: Decimal::new(1_000, 2),
+                untriaged_inflows: Decimal::ZERO,
+                held_owed: Decimal::ZERO,
+            },
+        );
+
+        apply_unavailable_cash_to_summaries(&mut rows, &map);
+
+        assert_eq!(rows[0].market_value, "3995.66");
+        assert_eq!(rows[0].unavailable_cash.as_deref(), Some("2025.05"));
+        assert_eq!(
+            rows[0].unavailable_reason.as_deref(),
+            Some("Pending: $25.05 · Held: $2000.00")
+        );
+        assert_eq!(rows[1].market_value, "12187.28");
+        assert_eq!(rows[1].unavailable_cash, None);
     }
 }
