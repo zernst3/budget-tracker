@@ -75,6 +75,24 @@ fn code_prompt(email: CodeEmail, address: &str) -> String {
     }
 }
 
+/// `localStorage` key holding the last-used sign-in email so returning visits
+/// pre-fill the email field and can auto-prompt Touch ID / Face ID / fingerprint.
+const LAST_EMAIL_STORAGE_KEY: &str = "budget_tracker_last_email";
+
+/// Persist the last-used sign-in email to `localStorage` via `document::eval`
+/// (`RUST-DIOXUS-15`; safe no-op if storage is unavailable).
+fn save_email(raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let script = format!(
+        "const val = await dioxus.recv(); try {{ window.localStorage.setItem('{LAST_EMAIL_STORAGE_KEY}', val); }} catch (_) {{}}"
+    );
+    let eval = document::eval(&script);
+    let _ = eval.send(trimmed);
+}
+
 /// Login page.
 ///
 /// Manual QA required (checker-poor half) for the passkey path against a real
@@ -83,8 +101,10 @@ fn code_prompt(email: CodeEmail, address: &str) -> String {
 #[must_use]
 pub fn Login() -> Element {
     // Raw form text held in signals (RUST-DIOXUS-3). Validation is server-side
-    // (RUST-DIOXUS-13).
+    // (RUST-DIOXUS-13). Starts empty for SSR hydration, then pre-fills the
+    // last-used email from `localStorage` on mount.
     let mut email = use_signal(String::new);
+    let mut saved_email_loaded = use_signal(|| false);
     let mut password = use_signal(String::new);
     let mut code = use_signal(String::new);
     let mut step = use_signal(|| Step::Identify);
@@ -92,6 +112,7 @@ pub fn Login() -> Element {
     let mut notice = use_signal(|| Option::<String>::None);
     let mut error = use_signal(|| Option::<String>::None);
     let mut submitting = use_signal(|| false);
+    let mut auto_prompted = use_signal(|| false);
 
     let nav = use_navigator();
 
@@ -99,6 +120,23 @@ pub fn Login() -> Element {
     // session left open are forgotten (sign-out, or a session that expired).
     let mut desktop = use_desktop();
     use_effect(move || desktop.clear());
+
+    // Hydrate the remembered email from `localStorage` once on client mount.
+    use_effect(move || {
+        spawn(async move {
+            let script = format!(
+                "let v = ''; try {{ v = window.localStorage.getItem('{LAST_EMAIL_STORAGE_KEY}') || ''; }} catch (_) {{}} dioxus.send(v);"
+            );
+            let mut eval = document::eval(&script);
+            if let Ok(saved) = eval.recv::<String>().await {
+                let trimmed = saved.trim();
+                if !trimmed.is_empty() && email.peek().trim().is_empty() {
+                    email.set(trimmed.to_owned());
+                }
+            }
+            saved_email_loaded.set(true);
+        });
+    });
 
     // Step one passed: choose an address (or, with one address, the code).
     let mut go_to_code = move |second: SecondStep| {
@@ -135,6 +173,39 @@ pub fn Login() -> Element {
     // Local passwordless sign-in (`LOCAL_LOGIN=1`, local runs only).
     let local_mode = use_resource(|| async { local_login_available().await });
     let is_local_mode = matches!(&*local_mode.read(), Some(Ok(true)));
+
+    // Auto-prompt fingerprint / Face ID on mount when a saved email is already
+    // filled in and we are not in local-login mode. If the browser requires a
+    // user gesture or the user dismisses the biometric sheet, fall back
+    // silently without showing an error banner so one tap triggers it.
+    use_effect(move || {
+        let not_local = matches!(&*local_mode.read(), Some(Ok(false)));
+        if !not_local || !saved_email_loaded() || auto_prompted() {
+            return;
+        }
+        let saved = email.peek().trim().to_owned();
+        if saved.is_empty() {
+            return;
+        }
+        auto_prompted.set(true);
+        spawn(async move {
+            submitting.set(true);
+            let ok = async {
+                let options = start_passkey_authentication(saved.clone()).await.ok()?;
+                let assertion = authenticate_passkey_ceremony(options).await.ok()?;
+                finish_passkey_authentication(assertion).await.ok()?;
+                Some(())
+            }
+            .await
+            .is_some();
+            if ok {
+                save_email(&saved);
+                nav.push(landing_route());
+            }
+            submitting.set(false);
+        });
+    });
+
     let on_local = move |_| {
         spawn(async move {
             submitting.set(true);
@@ -149,7 +220,8 @@ pub fn Login() -> Element {
         });
     };
 
-    // Step one by passkey (RUST-DIOXUS-6: a mutation, driven by spawn).
+    // Passkey sign-in (RUST-DIOXUS-6: a mutation, driven by spawn). A verified
+    // biometric passkey signs straight in without an emailed code.
     let on_passkey = move |_| {
         spawn(async move {
             submitting.set(true);
@@ -159,7 +231,7 @@ pub fn Login() -> Element {
                 if typed_email.is_empty() {
                     return Err("Enter your email first.".to_owned());
                 }
-                let options = start_passkey_authentication(typed_email)
+                let options = start_passkey_authentication(typed_email.clone())
                     .await
                     .map_err(|_| "No passkey is available for that email.".to_owned())?;
                 let assertion = authenticate_passkey_ceremony(options).await?;
@@ -169,7 +241,10 @@ pub fn Login() -> Element {
             }
             .await;
             match result {
-                Ok(second) => go_to_code(second),
+                Ok(()) => {
+                    save_email(&typed_email);
+                    nav.push(landing_route());
+                }
                 Err(message) => error.set(Some(message)),
             }
             submitting.set(false);
@@ -183,8 +258,11 @@ pub fn Login() -> Element {
             submitting.set(true);
             error.set(None);
             let (e, p) = (email.read().clone(), password.read().clone());
-            match start_password_signin(e, p).await {
-                Ok(second) => go_to_code(second),
+            match start_password_signin(e.clone(), p).await {
+                Ok(second) => {
+                    save_email(&e);
+                    go_to_code(second);
+                }
                 Err(_) => error.set(Some("Wrong email or password.".to_owned())),
             }
             submitting.set(false);
@@ -337,7 +415,7 @@ pub fn Login() -> Element {
                         p { class: "auth-notice", role: "status", "{message}" }
                     }
                 } else {
-                    p { class: "auth-card__subtitle", "Sign in to continue." }
+                    p { class: "auth-card__subtitle", "Sign in with fingerprint / Face ID, or use your password." }
                     div { class: "auth-field",
                         label { class: "auth-field__label", r#for: "login-email", "Email" }
                         input {
