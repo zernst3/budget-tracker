@@ -31,9 +31,12 @@ pub const MAX_ATTEMPTS: i32 = 5;
 /// Minimum time between two emailed codes.
 pub const RESEND_COOLDOWN_SECS: i64 = 60;
 
-/// How long a completed sign-in lasts, from the moment it completes (not
-/// extended by activity).
+/// How long a completed sign-in lasts, from the moment it completes (hard
+/// upper bound regardless of activity).
 pub const SIGNED_IN_HOURS: i64 = 24;
+
+/// How long an inactive session remains valid before automatic sign-out.
+pub const SESSION_IDLE_MINUTES: i64 = 15;
 
 /// The number of digits in an emailed code.
 pub const CODE_DIGITS: usize = 6;
@@ -119,6 +122,17 @@ pub fn sign_in_is_current(signed_in_at: Option<i64>, now: DateTime<Utc>) -> bool
         return false;
     };
     at <= now + Duration::minutes(1) && now < at + Duration::hours(SIGNED_IN_HOURS)
+}
+
+/// Whether a session whose last activity was at `last_active_at` (unix seconds)
+/// is still within the [`SESSION_IDLE_MINUTES`] inactivity window at `now`.
+/// Missing or future timestamps fail closed.
+#[must_use]
+pub fn session_is_active(last_active_at: Option<i64>, now: DateTime<Utc>) -> bool {
+    let Some(at) = last_active_at.and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0)) else {
+        return false;
+    };
+    at <= now + Duration::minutes(1) && now < at + Duration::minutes(SESSION_IDLE_MINUTES)
 }
 
 /// An address with most of its local part hidden, for choosing where a code
@@ -237,6 +251,26 @@ mod tests {
         assert!(!sign_in_is_current(None, start));
         assert!(
             !sign_in_is_current(secs, start - Duration::hours(1)),
+            "future stamp fails closed"
+        );
+    }
+
+    #[test]
+    fn session_is_active_enforces_15_minute_idle_window() {
+        let start = at(0);
+        let secs = Some(start.timestamp());
+        assert!(session_is_active(secs, start));
+        assert!(session_is_active(
+            secs,
+            start + Duration::minutes(SESSION_IDLE_MINUTES - 1) + Duration::seconds(59)
+        ));
+        assert!(!session_is_active(
+            secs,
+            start + Duration::minutes(SESSION_IDLE_MINUTES)
+        ));
+        assert!(!session_is_active(None, start));
+        assert!(
+            !session_is_active(secs, start - Duration::minutes(5)),
             "future stamp fails closed"
         );
     }

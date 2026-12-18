@@ -185,6 +185,54 @@ fn AuthedLayout() -> Element {
         });
     });
 
+    // Automatic client-side sign-out after 15 minutes of user inactivity
+    // (paired with the authoritative server-side 15-minute idle check in
+    // `signed_in_user`). Also checks wall-clock elapsed time on
+    // `visibilitychange` so waking a sleeping laptop/phone signs out at once.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut idle_signing_out = signing_out;
+        use_effect(move || {
+            let idle_ms = budget_domain::login_code::SESSION_IDLE_MINUTES * 60 * 1000;
+            spawn(async move {
+                let script = format!(
+                    r"
+                    (() => {{
+                        const IDLE_MS = {idle_ms};
+                        let lastActive = Date.now();
+                        let done = false;
+                        const events = ['pointerdown', 'keydown', 'touchstart', 'scroll', 'mousemove'];
+                        const touch = () => {{ lastActive = Date.now(); }};
+                        const cleanup = () => {{
+                            for (const ev of events) window.removeEventListener(ev, touch, true);
+                            document.removeEventListener('visibilitychange', check);
+                            clearInterval(timer);
+                        }};
+                        const check = () => {{
+                            if (done) return;
+                            if (Date.now() - lastActive >= IDLE_MS) {{
+                                done = true;
+                                cleanup();
+                                dioxus.send('idle');
+                            }}
+                        }};
+                        for (const ev of events) window.addEventListener(ev, touch, {{ passive: true, capture: true }});
+                        document.addEventListener('visibilitychange', check);
+                        const timer = setInterval(check, 15000);
+                    }})();
+                    "
+                );
+                let mut eval = dioxus::document::eval(&script);
+                if let Ok(val) = eval.recv::<String>().await
+                    && val == "idle"
+                    && !*idle_signing_out.peek()
+                {
+                    idle_signing_out.set(true);
+                }
+            });
+        });
+    }
+
     if guard.is_signing_out() {
         return rsx! {
             main { class: "page-content",

@@ -230,13 +230,14 @@ pub async fn start_passkey_authentication(
     Ok(challenge)
 }
 
-/// Finish step one of signing in with a passkey: verify the browser's
-/// assertion, then email the step-two code (UNGATED login path, `SPEC §9.1`,
-/// `BUDGET-AUTH-GATE-1`).
+/// Finish signing in with a passkey: verify the browser's biometric assertion
+/// and immediately establish the signed-in session (UNGATED login path,
+/// `SPEC §9.1`, `BUDGET-AUTH-GATE-1`).
 ///
 /// `assertion` is the JSON the browser's `navigator.credentials.get` produced.
-/// A verified assertion does NOT sign in by itself: it opens a pending sign-in
-/// that [`finish_signin`](super::finish_signin) completes.
+/// Hardware-backed passkeys (Touch ID / Face ID / device fingerprint) satisfy
+/// phishing-resistant MFA directly and sign in without an emailed code; password
+/// sign-in still requires the emailed 6-digit code via [`finish_signin`](super::finish_signin).
 ///
 /// # Errors
 /// - `401` (opaque) if there is no pending ceremony, the assertion fails
@@ -246,7 +247,7 @@ pub async fn start_passkey_authentication(
 #[server]
 pub async fn finish_passkey_authentication(
     assertion: serde_json::Value,
-) -> Result<super::signin::SecondStep, ServerFnError> {
+) -> Result<(), ServerFnError> {
     use dioxus::fullstack::FullstackContext;
     use dioxus::fullstack::axum::Extension;
     use tower_sessions::Session;
@@ -254,7 +255,7 @@ pub async fn finish_passkey_authentication(
     use budget_domain::auth::AuthError;
 
     use crate::server_state::AppState;
-    use crate::server_state::signin::{SigninState, begin_second_step};
+    use crate::server_state::signin::{PendingSignin, SESSION_PENDING_SIGNIN_KEY};
     use crate::services::gate::unauthorized;
 
     let Extension(state) = FullstackContext::extract::<Extension<AppState>, _>()
@@ -292,9 +293,19 @@ pub async fn finish_passkey_authentication(
         Err(_) => return Err(ServerFnError::new("authentication failed")),
     };
 
-    // Step one is done; step two (the emailed or authenticator code) signs in.
-    let signin = SigninState::extract().await?;
-    begin_second_step(&session, &signin, user_id).await
+    // Clear any stale pending password sign-in, mark signed in immediately,
+    // and rotate the session id to prevent fixation.
+    let _ = session
+        .remove::<PendingSignin>(SESSION_PENDING_SIGNIN_KEY)
+        .await;
+    budget_infrastructure::mark_signed_in(&session, user_id, chrono::Utc::now())
+        .await
+        .map_err(|_| ServerFnError::new("session write failed"))?;
+    session
+        .cycle_id()
+        .await
+        .map_err(|_| ServerFnError::new("session rotation failed"))?;
+    Ok(())
 }
 
 /// One registered passkey, as the settings page lists it. Carries no key

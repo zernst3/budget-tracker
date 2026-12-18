@@ -37,7 +37,7 @@ use tower_sessions_sqlx_store::PostgresStore;
 
 use budget_domain::auth::AuthError;
 use budget_domain::ids::UserId;
-use budget_domain::login_code::sign_in_is_current;
+use budget_domain::login_code::{session_is_active, sign_in_is_current};
 
 /// The session payload key under which the authenticated user id is stored.
 ///
@@ -50,6 +50,15 @@ pub const SESSION_USER_ID_KEY: &str = "auth.user_id";
 /// moment, however active the session is; a session without it is not signed
 /// in. Written only by [`mark_signed_in`], together with the user id.
 pub const SESSION_SIGNED_IN_AT_KEY: &str = "auth.signed_in_at";
+
+/// The session payload key holding the last authenticated activity timestamp
+/// (unix seconds). Idle sessions older than
+/// [`budget_domain::login_code::SESSION_IDLE_MINUTES`] are refused and flushed.
+pub const SESSION_LAST_ACTIVE_AT_KEY: &str = "auth.last_active_at";
+
+/// Minimum elapsed seconds before refreshing [`SESSION_LAST_ACTIVE_AT_KEY`] in
+/// Postgres so rapid bursts of requests do not write the session row repeatedly.
+const IDLE_TOUCH_THROTTLE_SECS: i64 = 30;
 
 /// The session cookie name. Deliberately generic (does not name the framework).
 const COOKIE_NAME: &str = "id";
@@ -143,13 +152,19 @@ pub async fn mark_signed_in(
     session
         .insert(SESSION_SIGNED_IN_AT_KEY, now.timestamp())
         .await
+        .map_err(|e| AuthError::SessionStore(format!("session write: {e}")))?;
+    session
+        .insert(SESSION_LAST_ACTIVE_AT_KEY, now.timestamp())
+        .await
         .map_err(|e| AuthError::SessionStore(format!("session write: {e}")))
 }
 
 /// The signed-in user of `session` at `now`, or `None` when it is not signed
-/// in or its sign-in is older than
-/// [`SIGNED_IN_HOURS`](budget_domain::login_code::SIGNED_IN_HOURS). A stale
-/// sign-in is erased so the session cannot be revived.
+/// in, its sign-in is older than
+/// [`SIGNED_IN_HOURS`](budget_domain::login_code::SIGNED_IN_HOURS), or it has
+/// been idle for at least
+/// [`SESSION_IDLE_MINUTES`](budget_domain::login_code::SESSION_IDLE_MINUTES).
+/// A stale or idle sign-in is erased so the session cannot be revived.
 ///
 /// # Errors
 /// [`AuthError::SessionStore`] if the session cannot be read or cleared.
@@ -168,7 +183,17 @@ pub async fn signed_in_user(
         .get(SESSION_SIGNED_IN_AT_KEY)
         .await
         .map_err(|e| AuthError::SessionStore(format!("session read: {e}")))?;
-    if sign_in_is_current(signed_in_at, now) {
+    let last_active_at: Option<i64> = session
+        .get(SESSION_LAST_ACTIVE_AT_KEY)
+        .await
+        .map_err(|e| AuthError::SessionStore(format!("session read: {e}")))?;
+    if sign_in_is_current(signed_in_at, now) && session_is_active(last_active_at, now) {
+        if last_active_at.is_none_or(|ts| now.timestamp() - ts >= IDLE_TOUCH_THROTTLE_SECS) {
+            session
+                .insert(SESSION_LAST_ACTIVE_AT_KEY, now.timestamp())
+                .await
+                .map_err(|e| AuthError::SessionStore(format!("session write: {e}")))?;
+        }
         return Ok(Some(user_id));
     }
     session

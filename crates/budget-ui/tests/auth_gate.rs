@@ -257,6 +257,49 @@ async fn a_sign_in_older_than_24_hours_is_refused_and_erased() {
 }
 
 #[tokio::test]
+async fn a_session_idle_for_15_minutes_is_refused_and_erased() {
+    let store = Arc::new(MemoryStore::default());
+    let user = sample_user();
+    let user_id = user.id;
+    let state = app_state(Arc::new(FakeUserRepo { user }));
+
+    let session = fresh_session(&store);
+    let sixteen_min_ago = chrono::Utc::now() - chrono::Duration::minutes(16);
+    budget_infrastructure::mark_signed_in(&session, user_id, sixteen_min_ago)
+        .await
+        .unwrap();
+
+    let err = run_gate_with(state, session.clone())
+        .await
+        .expect_err("a session idle for 16 minutes must 401");
+    let dioxus::prelude::ServerFnError::ServerError { code, .. } = err else {
+        panic!("expected a ServerError(401), got {err:?}");
+    };
+    assert_eq!(code, 401);
+    let left: Option<UserId> = session.get(SESSION_USER_ID_KEY).await.unwrap();
+    assert!(left.is_none(), "the idle sign-in is erased");
+}
+
+#[tokio::test]
+async fn a_session_active_within_15_minutes_is_accepted() {
+    let store = Arc::new(MemoryStore::default());
+    let user = sample_user();
+    let user_id = user.id;
+    let state = app_state(Arc::new(FakeUserRepo { user }));
+
+    let session = fresh_session(&store);
+    let ten_min_ago = chrono::Utc::now() - chrono::Duration::minutes(10);
+    budget_infrastructure::mark_signed_in(&session, user_id, ten_min_ago)
+        .await
+        .unwrap();
+
+    let authed = run_gate_with(state, session)
+        .await
+        .expect("a session active 10 minutes ago is accepted");
+    assert_eq!(authed.user().id, user_id);
+}
+
+#[tokio::test]
 async fn a_user_id_without_a_sign_in_time_is_not_signed_in() {
     // Only `mark_signed_in` (after both steps) writes a session the gate
     // accepts; a bare user id, as older sessions carry, is refused.
