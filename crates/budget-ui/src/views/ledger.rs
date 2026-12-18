@@ -79,8 +79,14 @@ struct DayRow {
     /// child table without an extra fetch (the ledger fetch already returned
     /// them).
     transactions: Vec<LedgerTransactionDto>,
+    /// Day income total as f64 — chorale `CellValue::Float` boundary only.
+    total_income_f64: f64,
     /// Day expense total as f64 — chorale `CellValue::Float` boundary only.
     total_expense_f64: f64,
+    /// Day net total (`income + expenses`) as f64 — chorale boundary only.
+    day_net_f64: f64,
+    /// Cumulative month-to-date running total as f64 — chorale boundary only.
+    running_total_f64: f64,
 }
 
 /// One CHILD row: a single transaction in a day's drill-down (`SPEC §7`).
@@ -178,14 +184,35 @@ fn day_columns() -> Vec<ColumnDef<DayRow>> {
             CellValue::Text(d.date_label.clone())
         })
         .sortable()
-        .initial_width(160.0),
-        ColumnDef::new(ColumnId("total"), "Day total", |d: &DayRow| {
+        .initial_width(150.0),
+        ColumnDef::new(ColumnId("income"), "Income", |d: &DayRow| {
+            CellValue::Float(d.total_income_f64)
+        })
+        .alignment(Alignment::Right)
+        .render_kind(RenderKind::Currency(CurrencyCode::USD))
+        .sortable()
+        .initial_width(130.0),
+        ColumnDef::new(ColumnId("expenses"), "Expenses", |d: &DayRow| {
             CellValue::Float(d.total_expense_f64)
         })
         .alignment(Alignment::Right)
         .render_kind(RenderKind::Currency(CurrencyCode::USD))
         .sortable()
-        .initial_width(160.0),
+        .initial_width(130.0),
+        ColumnDef::new(ColumnId("total"), "Day total", |d: &DayRow| {
+            CellValue::Float(d.day_net_f64)
+        })
+        .alignment(Alignment::Right)
+        .render_kind(RenderKind::Currency(CurrencyCode::USD))
+        .sortable()
+        .initial_width(130.0),
+        ColumnDef::new(ColumnId("running"), "Running total", |d: &DayRow| {
+            CellValue::Float(d.running_total_f64)
+        })
+        .alignment(Alignment::Right)
+        .render_kind(RenderKind::Currency(CurrencyCode::USD))
+        .sortable()
+        .initial_width(140.0),
     ]
 }
 
@@ -420,7 +447,10 @@ fn build_day_rows(dto: &MonthLedgerDto) -> Vec<(RowId, DayRow)> {
                 DayRow {
                     date_label,
                     transactions: d.transactions.clone(),
+                    total_income_f64: money_to_cell_f64(d.total_income),
                     total_expense_f64: money_to_cell_f64(d.total_expense),
+                    day_net_f64: money_to_cell_f64(d.day_net),
+                    running_total_f64: money_to_cell_f64(d.running_total),
                 },
             )
         })
@@ -1296,7 +1326,10 @@ fn ledger_table_key(dto: &MonthLedgerDto) -> String {
     feed(&(dto.days.len() as u64).to_le_bytes());
     for day in &dto.days {
         feed(day.date.as_bytes());
+        feed(day.total_income.as_decimal().to_string().as_bytes());
         feed(day.total_expense.as_decimal().to_string().as_bytes());
+        feed(day.day_net.as_decimal().to_string().as_bytes());
+        feed(day.running_total.as_decimal().to_string().as_bytes());
         feed(&(day.transactions.len() as u64).to_le_bytes());
         for txn in &day.transactions {
             feed(txn.id.as_bytes());
@@ -1548,7 +1581,10 @@ mod inline_edit_tests {
             month_exists: true,
             days: vec![DayLedgerDto {
                 date: "2026-12-01".to_owned(),
+                total_income: Money::ZERO,
                 total_expense: m("-2584.30"),
+                day_net: m("-2584.30"),
+                running_total: m("-2584.30"),
                 transactions: vec![],
             }],
             month_total_expense: m("-2584.30"),
@@ -1557,7 +1593,10 @@ mod inline_edit_tests {
         let mut updated = base.clone();
         updated.days.push(DayLedgerDto {
             date: "2026-12-15".to_owned(),
+            total_income: Money::ZERO,
             total_expense: m("-450.00"),
+            day_net: m("-450.00"),
+            running_total: m("-3034.30"),
             transactions: vec![],
         });
         updated.month_total_expense = m("-3034.30");

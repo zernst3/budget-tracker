@@ -69,18 +69,32 @@ pub struct MonthLedgerDto {
     pub month_total_expense: Money,
 }
 
-/// One day's ledger row (`SPEC §7`): the day's total expense plus its
-/// individual transactions for the drill-down child table.
+/// Serde default for `Money` fields added to existing DTOs.
+fn zero_money() -> Money {
+    Money::ZERO
+}
+
+/// One day's ledger row (`SPEC §7`): the day's income, expenses, net day total,
+/// and individual transactions for the drill-down child table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayLedgerDto {
     /// The day (ISO `YYYY-MM-DD`).
     pub date: String,
-    /// The day's total EXPENSE (signed; negative = outflow), the sum of this
-    /// day's budget-counting, non-income, non-rollover transaction amounts. This
-    /// is what the day row displays; income / rollover rows are present in
-    /// `transactions` but excluded from this total (`SPEC §7`: the day row is the
-    /// "when did I spend" view).
+    /// The day's total INCOME (signed; positive = inflow), summing all triaged
+    /// budget-counting income rows (both budgeted paychecks and extra income),
+    /// excluding transfers and held money.
+    #[serde(default = "zero_money")]
+    pub total_income: Money,
+    /// The day's total EXPENSE (signed; negative = outflow), summing this day's
+    /// budget-counting, non-income, non-rollover transaction amounts.
     pub total_expense: Money,
+    /// Net cashflow for the day (`total_income + total_expense`). Equal to the
+    /// sum of every child row with `counts_in_day_total == true`.
+    #[serde(default = "zero_money")]
+    pub day_net: Money,
+    /// Cumulative month-to-date running total (`Σ day_net` through this row).
+    #[serde(default = "zero_money")]
+    pub running_total: Money,
     /// The day's transactions (every status), for the grouped child table.
     pub transactions: Vec<LedgerTransactionDto>,
 }
@@ -460,6 +474,39 @@ fn build_days_with_pending(
     build_days_core(txns, name_by_id, buffer_financed_txn_ids, true, is_open)
 }
 
+#[cfg(feature = "server")]
+fn build_ledger_txn_dto(
+    t: &budget_domain::Transaction,
+    name_by_id: &std::collections::HashMap<budget_domain::CategoryId, String>,
+    is_split: bool,
+    counts_in_day_total: bool,
+) -> LedgerTransactionDto {
+    let status = match t.status {
+        budget_domain::TransactionStatus::Settled => "settled",
+        budget_domain::TransactionStatus::Expected => "expected",
+        budget_domain::TransactionStatus::Pending => "pending",
+    };
+    LedgerTransactionDto {
+        id: t.id.to_string(),
+        date: t.date.to_string(),
+        category_id: t.category_id.map(|c| c.to_string()),
+        category_name: t.category_id.and_then(|c| name_by_id.get(&c).cloned()),
+        uncategorized: t.category_id.is_none(),
+        amount: t.amount,
+        description: t.description.clone(),
+        local_name: t.local_name.clone(),
+        comment: t.comment.clone(),
+        status: status.to_owned(),
+        is_rollover: t.is_carryover(),
+        is_income: t.is_income(),
+        counts_in_budget: t.counts_in_budget() && !t.is_matched_placeholder(),
+        is_transfer: t.is_transfer,
+        held_label: t.held_label.clone(),
+        is_split,
+        counts_in_day_total,
+    }
+}
+
 /// Shared pure day-grouping core (`SPEC §7`).
 ///
 /// When `separate_pending` is `true`, open unposted rows (`Pending`, or
@@ -483,14 +530,19 @@ fn build_days_core(
     use budget_domain::counts_in_month_expense_remaining;
 
     let mut pending_rows: Vec<LedgerTransactionDto> = Vec::new();
-    let mut pending_total = Money::ZERO;
+    let mut pending_expense_total = Money::ZERO;
+    let mut pending_income_total = Money::ZERO;
     let mut by_day: BTreeMap<chrono::NaiveDate, Vec<LedgerTransactionDto>> = BTreeMap::new();
-    let mut day_total: BTreeMap<chrono::NaiveDate, Money> = BTreeMap::new();
+    let mut day_expense: BTreeMap<chrono::NaiveDate, Money> = BTreeMap::new();
+    let mut day_income: BTreeMap<chrono::NaiveDate, Money> = BTreeMap::new();
 
     // Split payments (§2.11): the bank rows that have parts in this month.
     let split_parents: std::collections::HashSet<budget_domain::ids::TransactionId> =
         txns.iter().filter_map(|t| t.split_parent_id).collect();
     for t in txns {
+        if split_parents.contains(&t.id) {
+            continue;
+        }
         if separate_pending
             && ((!t.is_triaged()
                 && !t.is_carryover()
@@ -501,49 +553,38 @@ fn build_days_core(
         {
             continue;
         }
-        let is_income = t.is_income();
-        let counts =
+        let counts_expense =
             counts_in_month_expense_remaining(t, &[], buffer_financed_txn_ids) && !t.is_carryover();
-        let row_counts_in_budget = t.counts_in_budget() && !t.is_matched_placeholder();
-
-        let status = match t.status {
-            TransactionStatus::Settled => "settled",
-            TransactionStatus::Expected => "expected",
-            TransactionStatus::Pending => "pending",
-        };
-
-        let dto = LedgerTransactionDto {
-            id: t.id.to_string(),
-            date: t.date.to_string(),
-            category_id: t.category_id.map(|c| c.to_string()),
-            category_name: t.category_id.and_then(|c| name_by_id.get(&c).cloned()),
-            uncategorized: t.category_id.is_none(),
-            amount: t.amount,
-            description: t.description.clone(),
-            local_name: t.local_name.clone(),
-            comment: t.comment.clone(),
-            status: status.to_owned(),
-            is_rollover: t.is_carryover(),
-            is_income,
-            counts_in_budget: row_counts_in_budget,
-            is_transfer: t.is_transfer,
-            held_label: t.held_label.clone(),
-            is_split: t.is_split_part() || split_parents.contains(&t.id),
-            counts_in_day_total: counts,
-        };
+        let counts_income = t.is_income()
+            && !t.is_transfer
+            && !t.is_held()
+            && !t.is_matched_placeholder()
+            && t.counts_in_budget();
+        let dto = build_ledger_txn_dto(
+            t,
+            name_by_id,
+            t.is_split_part() || split_parents.contains(&t.id),
+            counts_expense || counts_income,
+        );
 
         let is_open_pending = separate_pending
             && (t.status == TransactionStatus::Pending
                 || (t.status == TransactionStatus::Expected && !t.is_matched_placeholder()));
 
         if is_open_pending {
-            if counts {
-                pending_total += t.amount;
+            if counts_expense {
+                pending_expense_total += t.amount;
+            }
+            if counts_income {
+                pending_income_total += t.amount;
             }
             pending_rows.push(dto);
         } else {
-            if counts {
-                *day_total.entry(t.date).or_insert(Money::ZERO) += t.amount;
+            if counts_expense {
+                *day_expense.entry(t.date).or_insert(Money::ZERO) += t.amount;
+            }
+            if counts_income {
+                *day_income.entry(t.date).or_insert(Money::ZERO) += t.amount;
             }
             by_day.entry(t.date).or_default().push(dto);
         }
@@ -551,22 +592,34 @@ fn build_days_core(
 
     let mut days: Vec<DayLedgerDto> = Vec::with_capacity(by_day.len() + 1);
     let mut month_total = Money::ZERO;
+    let mut running_total = Money::ZERO;
     for (date, transactions) in by_day {
-        let total = day_total.get(&date).copied().unwrap_or(Money::ZERO);
-        month_total += total;
+        let total_expense = day_expense.get(&date).copied().unwrap_or(Money::ZERO);
+        let total_income = day_income.get(&date).copied().unwrap_or(Money::ZERO);
+        let day_net = total_income + total_expense;
+        month_total += total_expense;
+        running_total += day_net;
         days.push(DayLedgerDto {
             date: date.to_string(),
-            total_expense: total,
+            total_income,
+            total_expense,
+            day_net,
+            running_total,
             transactions,
         });
     }
     // Place the dedicated `"Pending"` row at the bottom of the Date column so
     // closed calendar dates read chronologically top-to-bottom.
     if separate_pending && (is_open || !pending_rows.is_empty()) {
-        month_total += pending_total;
+        let pending_net = pending_income_total + pending_expense_total;
+        month_total += pending_expense_total;
+        running_total += pending_net;
         days.push(DayLedgerDto {
             date: "Pending".to_owned(),
-            total_expense: pending_total,
+            total_income: pending_income_total,
+            total_expense: pending_expense_total,
+            day_net: pending_net,
+            running_total,
             transactions: pending_rows,
         });
     }
@@ -1682,5 +1735,90 @@ mod tests {
         assert_eq!(flow.actual_spent, Money::from_minor(-5_000));
         assert_eq!(flow.pending_expenses, Money::from_minor(-2_500));
         assert_eq!(flow.month_expenses, Money::from_minor(-7_500));
+    }
+
+    #[test]
+    fn split_parent_row_is_hidden_from_ledger_leaving_only_non_held_parts() {
+        let names = std::collections::HashMap::new();
+
+        // Superseded bank row ($1,000.00) marked as transfer when split.
+        let mut parent = txn(day(2026, 12, 18), None, Money::from_minor(100_000));
+        parent.is_transfer = true;
+
+        // Child 1: $400.00 counted as extra income (should appear in Ledger).
+        let mut income_part = txn(day(2026, 12, 18), None, Money::from_minor(40_000));
+        income_part.split_parent_id = Some(parent.id);
+        income_part.income_kind = Some(IncomeKind::New);
+
+        // Child 2: $600.00 held for others (should NOT appear in Ledger).
+        let mut held_part = txn(day(2026, 12, 18), None, Money::from_minor(60_000));
+        held_part.split_parent_id = Some(parent.id);
+        held_part.is_transfer = true;
+        held_part.held_label = Some("Deposit Hold".to_owned());
+
+        let txns = vec![parent, income_part.clone(), held_part];
+
+        // Open month (`build_days_with_pending`): only the non-held income part appears,
+        // and it counts in total_income and day_net (Option B).
+        let (open_days, _) = build_days_with_pending(&txns, &names, &[], true);
+        let open_ids: Vec<String> = open_days
+            .iter()
+            .flat_map(|d| d.transactions.iter().map(|t| t.id.clone()))
+            .collect();
+        assert_eq!(open_ids, vec![income_part.id.to_string()]);
+        let dec18 = open_days
+            .iter()
+            .find(|d| d.date == "2026-12-18")
+            .expect("2026-12-18 row present");
+        assert_eq!(dec18.total_income, Money::from_minor(40_000));
+        assert_eq!(dec18.total_expense, Money::ZERO);
+        assert_eq!(dec18.day_net, Money::from_minor(40_000));
+        assert!(dec18.transactions[0].counts_in_day_total);
+
+        // Closed month (`build_days`): superseded parent is also excluded.
+        let (closed_days, _) = build_days(&txns, &names, &[]);
+        let closed_ids: Vec<String> = closed_days
+            .iter()
+            .flat_map(|d| d.transactions.iter().map(|t| t.id.clone()))
+            .collect();
+        assert!(!closed_ids.contains(&txns[0].id.to_string()));
+    }
+
+    #[test]
+    fn day_ledger_tracks_income_expenses_and_day_net_together() {
+        let cat = CategoryId::generate();
+        let names = std::collections::HashMap::from([(cat, "Groceries".to_owned())]);
+
+        // Earlier day expenses (-$2,000) followed by payday (+$2,500 paycheck + $400 extra - $125 expense)
+        // plus an excluded internal transfer (-$500).
+        let early_expense = txn(day(2026, 12, 1), Some(cat), Money::from_minor(-200_000));
+        let mut paycheck = txn(day(2026, 12, 15), None, Money::from_minor(250_000));
+        paycheck.income_kind = Some(IncomeKind::Budgeted);
+        let mut extra = txn(day(2026, 12, 15), None, Money::from_minor(40_000));
+        extra.income_kind = Some(IncomeKind::New);
+        let expense = txn(day(2026, 12, 15), Some(cat), Money::from_minor(-12_500));
+        let mut transfer = txn(day(2026, 12, 15), None, Money::from_minor(-50_000));
+        transfer.is_transfer = true;
+
+        let txns = vec![early_expense, paycheck, extra, expense, transfer];
+        let (days, month_expense) = build_days_with_pending(&txns, &names, &[], true);
+        let d01 = days
+            .iter()
+            .find(|d| d.date == "2026-12-01")
+            .expect("2026-12-01 row present");
+        let d15 = days
+            .iter()
+            .find(|d| d.date == "2026-12-15")
+            .expect("2026-12-15 row present");
+
+        // Dec 1: -$2,000 expense -> running_total = -$2,000.
+        assert_eq!(d01.running_total, Money::from_minor(-200_000));
+        // Dec 15: Income = $2,900; Expenses = -$125; Day total = +$2,775;
+        // Running total = -$2,000 + $2,775 = +$775. Transfer (-$500) excluded.
+        assert_eq!(d15.total_income, Money::from_minor(290_000));
+        assert_eq!(d15.total_expense, Money::from_minor(-12_500));
+        assert_eq!(d15.day_net, Money::from_minor(277_500));
+        assert_eq!(d15.running_total, Money::from_minor(77_500));
+        assert_eq!(month_expense, Money::from_minor(-212_500));
     }
 }
