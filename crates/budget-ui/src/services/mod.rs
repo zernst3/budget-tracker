@@ -122,8 +122,9 @@ pub use split_hold::{
 };
 pub use triage::{
     AutoFillTriageResultDto, FundDto, OpenPendingChargeDto, PastePendingResultDto, PendingRowDto,
-    PullResultDto, TreatmentDto, TriageRequestDto, TriageResultDto, TriageSuggestionDto,
-    get_pending_inbox, import_pasted_pending, list_funds, list_open_pending_charges,
-    list_pre_plaid_pending_charges, pull, remove_pre_plaid_pending_charge, suggest_pending_triage,
-    triage_transaction,
+    PullResultDto, RecentlyTriagedDto, TreatmentDto, TriageRequestDto, TriageResultDto,
+    TriageSuggestionDto, get_pending_inbox, import_pasted_pending, list_funds,
+    list_open_pending_charges, list_pre_plaid_pending_charges, list_recently_triaged, pull,
+    remove_pre_plaid_pending_charge, suggest_pending_triage, triage_transaction,
+    undo_triage_transaction,
 };

@@ -399,6 +399,252 @@ pub async fn get_pending_inbox() -> Result<Vec<PendingRowDto>, dioxus::prelude::
         .collect())
 }
 
+/// One recently triaged transaction in the current open month, shown in the
+/// collapsible **Recently triaged** section at the bottom of `/pending` so the
+/// user can undo a mis-click and send it back to the triage inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentlyTriagedDto {
+    /// Transaction UUID string.
+    pub id: String,
+    /// ISO `YYYY-MM-DD` transaction date.
+    pub date: String,
+    /// Merchant / transaction description.
+    pub description: String,
+    /// Exact signed amount (`BUDGET-MONEY-1`).
+    pub amount: Money,
+    /// `"settled"`, `"pending"`, or `"expected"`.
+    pub status: String,
+    /// Plain-language summary of how it was triaged (e.g. `"Groceries"`,
+    /// `"Transfer"`, `"Count as income"`, `"Held: Sublet Security Deposit"`).
+    pub treatment_label: String,
+    /// Optional user comment.
+    pub comment: Option<String>,
+    /// Whether **Undo** is allowed (open month, non-system, non-fund-draw).
+    pub can_undo: bool,
+}
+
+#[cfg(feature = "server")]
+fn build_recently_triaged_dto(
+    t: budget_domain::Transaction,
+    cat_names: &std::collections::HashMap<budget_domain::CategoryId, String>,
+    buffer_financed_ids: &[budget_domain::ids::TransactionId],
+    is_open: bool,
+) -> RecentlyTriagedDto {
+    use budget_domain::enums::{IncomeKind, TransactionStatus};
+
+    let status = match t.status {
+        TransactionStatus::Settled => "settled",
+        TransactionStatus::Pending => "pending",
+        TransactionStatus::Expected => "expected",
+    }
+    .to_owned();
+    let base_label = if let Some(ref label) = t.held_label {
+        format!("Held: {label}")
+    } else if t.is_transfer {
+        "Transfer".to_owned()
+    } else if let Some(kind) = t.income_kind {
+        match kind {
+            IncomeKind::Budgeted => "Paycheck (budgeted income)".to_owned(),
+            IncomeKind::New => "Count as income".to_owned(),
+        }
+    } else if t.is_fund_draw {
+        t.category_id
+            .and_then(|cid| cat_names.get(&cid))
+            .map_or_else(
+                || "Paid from savings".to_owned(),
+                |n| format!("{n} (savings)"),
+            )
+    } else {
+        t.category_id
+            .and_then(|cid| cat_names.get(&cid))
+            .cloned()
+            .unwrap_or_else(|| "Categorized".to_owned())
+    };
+    let treatment_label = if t.is_split_part() {
+        format!("Split part · {base_label}")
+    } else {
+        base_label
+    };
+    let can_undo = is_open && !t.is_fund_draw && !buffer_financed_ids.contains(&t.id);
+    RecentlyTriagedDto {
+        id: t.id.to_string(),
+        date: t.date.to_string(),
+        description: t.description,
+        amount: t.amount,
+        status,
+        treatment_label,
+        comment: t.comment,
+        can_undo,
+    }
+}
+
+/// List up to 30 most recently triaged transactions in the current open month
+/// (`BUDGET-AUTH-GATE-1`).
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn list_recently_triaged()
+-> Result<Vec<RecentlyTriagedDto>, dioxus::prelude::ServerFnError> {
+    use chrono::Datelike;
+
+    use crate::server_state::MonthViewState;
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let state = MonthViewState::extract().await?;
+
+    let today = chrono::Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let Some(month) = state
+        .months
+        .find_by_year_month(
+            user.id(),
+            today.year(),
+            i32::try_from(today.month()).unwrap_or(1),
+        )
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Ok(Vec::new());
+    };
+    let is_open = month.status == budget_domain::MonthStatus::Open;
+
+    let (txns, categories, buffer_financed_ids) = tokio::try_join!(
+        async {
+            state
+                .transactions
+                .list_for_month(month.id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        async {
+            state
+                .budgets
+                .list_categories(month.budget_id)
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+        async {
+            state
+                .funds
+                .list_buffer_financed_transaction_ids(user.id())
+                .await
+                .map_err(|e| internal_error(&e))
+        },
+    )?;
+
+    let cat_names: std::collections::HashMap<budget_domain::CategoryId, String> =
+        categories.into_iter().map(|c| (c.id, c.name)).collect();
+    let split_parents: std::collections::HashSet<budget_domain::ids::TransactionId> =
+        txns.iter().filter_map(|t| t.split_parent_id).collect();
+
+    let mut triaged: Vec<budget_domain::Transaction> = txns
+        .into_iter()
+        .filter(|t| {
+            t.is_triaged()
+                && !t.is_carryover()
+                && !t.is_matched_placeholder()
+                && !split_parents.contains(&t.id)
+        })
+        .collect();
+    triaged.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.date.cmp(&a.date))
+    });
+    triaged.truncate(30);
+
+    Ok(triaged
+        .into_iter()
+        .map(|t| build_recently_triaged_dto(t, &cat_names, &buffer_financed_ids, is_open))
+        .collect())
+}
+
+/// Undo a triaged transaction in an open month and send it back to the
+/// `/pending` triage inbox (`BUDGET-AUTH-GATE-1`).
+///
+/// Held-money and split rows delegate to `TriageService::undo_split_or_hold`;
+/// normal categorized / transfer / income rows clear `category_id`,
+/// `income_kind`, and `is_transfer`.
+///
+/// # Errors
+/// HTTP 401 without a valid session; HTTP 400 on invalid id, closed month, or
+/// system/fund-draw row; HTTP 500 on persistence failure.
+#[allow(clippy::unused_async)]
+#[server]
+pub async fn undo_triage_transaction(
+    transaction_id: String,
+) -> Result<(), dioxus::prelude::ServerFnError> {
+    use budget_domain::ids::TransactionId;
+
+    use crate::server_state::{MonthViewState, TriageState};
+    use crate::services::gate::require_authed_user;
+
+    let user = require_authed_user().await?;
+    let txn_id = uuid::Uuid::parse_str(transaction_id.trim())
+        .map(TransactionId::new)
+        .map_err(|_| bad_request("malformed transaction_id"))?;
+    let month_state = MonthViewState::extract().await?;
+
+    let Some(mut row) = month_state
+        .transactions
+        .find_by_id(txn_id)
+        .await
+        .map_err(|e| internal_error(&e))?
+        .filter(|t| t.user_id == user.id())
+    else {
+        return Err(bad_request("transaction not found"));
+    };
+
+    if row.is_held() || row.is_split_part() {
+        let triage_state = TriageState::extract().await?;
+        return triage_state
+            .triage
+            .undo_split_or_hold(user.id(), txn_id, chrono::Utc::now())
+            .await
+            .map_err(|e| domain_error(&e));
+    }
+
+    if row.is_carryover() || row.is_fund_draw {
+        return Err(bad_request(
+            "system or savings-draw rows cannot be undone here",
+        ));
+    }
+    let Some(month) = month_state
+        .months
+        .find_by_id(row.month_id)
+        .await
+        .map_err(|e| internal_error(&e))?
+    else {
+        return Err(bad_request("month not found"));
+    };
+    if month.status != budget_domain::MonthStatus::Open {
+        return Err(bad_request("cannot undo triage in a closed month"));
+    }
+    let buffer_ids = month_state
+        .funds
+        .list_buffer_financed_transaction_ids(user.id())
+        .await
+        .map_err(|e| internal_error(&e))?;
+    if buffer_ids.contains(&row.id) {
+        return Err(bad_request("spread-payment rows cannot be undone here"));
+    }
+
+    row.category_id = None;
+    row.income_kind = None;
+    row.is_transfer = false;
+    row.updated_at = chrono::Utc::now();
+    month_state
+        .transactions
+        .save(&row, None)
+        .await
+        .map_err(|e| internal_error(&e))?;
+    Ok(())
+}
+
 /// The authenticated user's OPEN pending charges — the candidates a closed inbox
 /// row may settle at triage (`BUDGET-NO-DOUBLE-CHARGE-1`). Empty in Ledger Plaid
 /// mode, where Plaid settles pending charges itself.
@@ -1140,6 +1386,15 @@ fn bad_request(message: &str) -> dioxus::prelude::ServerFnError {
 /// error text for server logs; it reveals no user data and no secret.
 #[cfg(feature = "server")]
 fn domain_error(e: &budget_domain::DomainError) -> dioxus::prelude::ServerFnError {
+    dioxus::prelude::ServerFnError::ServerError {
+        message: e.to_string(),
+        code: 500,
+        details: None,
+    }
+}
+
+#[cfg(feature = "server")]
+fn internal_error(e: &budget_domain::RepositoryError) -> dioxus::prelude::ServerFnError {
     dioxus::prelude::ServerFnError::ServerError {
         message: e.to_string(),
         code: 500,

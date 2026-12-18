@@ -2227,7 +2227,63 @@ async fn load_unpaid_committed_liabilities(
         _ => Money::ZERO,
     };
 
-    unpaid_this_month + obligations_remaining
+    // 3. Positive held-money balances (money sitting in your accounts that
+    //    belongs to someone else, e.g. a sublet security deposit or tax
+    //    reserve) are liabilities and must not inflate Net Worth.
+    let held_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT COALESCE(SUM(bal), 0) AS held_owed
+        FROM (
+            SELECT SUM(amount) AS bal
+            FROM transactions
+            WHERE user_id = $1
+              AND held_label IS NOT NULL
+            GROUP BY held_label
+            HAVING SUM(amount) > 0
+        ) sub
+        ",
+        vec![user_id.value().into()],
+    );
+    let held_owed_out = match db.query_one(held_stmt).await {
+        Ok(Some(row)) => row
+            .try_get::<Decimal>("", "held_owed")
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+            .map_or(Money::ZERO, |d| Money::from_decimal(d).round_to_cents()),
+        _ => Money::ZERO,
+    };
+
+    // 4. Positive untriaged settled inflows sitting in bank cash must not
+    //    inflate Net Worth before the user classifies them (e.g. income vs.
+    //    held security deposit).
+    let untriaged_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"
+        SELECT COALESCE(SUM(t.amount), 0) AS untriaged_in
+        FROM transactions t
+        WHERE t.user_id = $1
+          AND t.status = 'settled'
+          AND t.amount > 0
+          AND t.category_id IS NULL
+          AND t.income_kind IS NULL
+          AND t.is_transfer = false
+          AND t.is_rollover = false
+          AND t.is_carryover_correction = false
+          AND t.is_fund_draw = false
+        ",
+        vec![user_id.value().into()],
+    );
+    let untriaged_inflows = match db.query_one(untriaged_stmt).await {
+        Ok(Some(row)) => row
+            .try_get::<Decimal>("", "untriaged_in")
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+            .map_or(Money::ZERO, |d| Money::from_decimal(d).round_to_cents()),
+        _ => Money::ZERO,
+    };
+
+    unpaid_this_month + obligations_remaining + held_owed_out + untriaged_inflows
 }
 
 #[cfg(feature = "server")]
