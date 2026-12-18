@@ -116,15 +116,12 @@ pub enum Route {
     AccountView {},
 }
 
-/// Shared session guard provided by [`AuthedLayout`]: triggers a single clean
-/// sign-out (`logout()` + `Route::Login`) whenever any authenticated route or
-/// server function receives HTTP `401 Unauthorized` (such as a session past the
-/// 24-hour window).
+/// Shared session guard provided by [`AuthedLayout`]: flips `signing_out` so
+/// `AuthedLayout` itself runs the logout + redirect in its own effect scope
+/// (never cancelled when child views unmount).
 #[derive(Clone, Copy)]
 pub struct SessionGuard {
     signing_out: Signal<bool>,
-    desktop: components::desktop::DesktopContext,
-    nav: dioxus::router::Navigator,
 }
 
 impl SessionGuard {
@@ -134,22 +131,15 @@ impl SessionGuard {
         (self.signing_out)()
     }
 
-    /// If `err` is HTTP `401 Unauthorized`, clear open desktop windows, destroy
-    /// the server session, and replace the current route with `Route::Login {}`.
-    /// Returns `true` when `err` was a `401`.
+    /// If `err` is HTTP `401 Unauthorized`, signal [`AuthedLayout`] to clear
+    /// open desktop windows, destroy the server session, and replace the route
+    /// with `Route::Login {}`. Returns `true` when `err` was a `401`.
     pub fn sign_out_if_unauthorized(&mut self, err: &ServerFnError) -> bool {
         if !services::is_unauthorized_error(err) {
             return false;
         }
         if !*self.signing_out.peek() {
             self.signing_out.set(true);
-            let mut desktop = self.desktop;
-            desktop.clear();
-            let nav = self.nav;
-            spawn(async move {
-                let _ = services::logout().await;
-                nav.replace(Route::Login {});
-            });
         }
         true
     }
@@ -168,14 +158,22 @@ pub fn use_session_guard() -> SessionGuard {
 #[component]
 fn AuthedLayout() -> Element {
     let signing_out = use_signal(|| false);
-    let desktop = components::desktop::use_desktop();
+    let mut desktop = components::desktop::use_desktop();
     let nav = use_navigator();
-    let guard = use_context_provider(|| SessionGuard {
-        signing_out,
-        desktop,
-        nav,
-    });
+    let guard = use_context_provider(|| SessionGuard { signing_out });
     let route = use_route::<Route>();
+
+    // Run logout + redirect inside `AuthedLayout`'s own effect scope so
+    // unmounting `Outlet::<Route>` (child views) cannot cancel the redirect.
+    use_effect(move || {
+        if signing_out() {
+            desktop.clear();
+            spawn(async move {
+                let _ = services::logout().await;
+                nav.replace(Route::Login {});
+            });
+        }
+    });
 
     use_effect(move || {
         let _ = route;
