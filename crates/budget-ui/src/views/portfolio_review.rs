@@ -218,12 +218,27 @@ pub fn PortfolioReviewView() -> Element {
     let net_worth_total = snap_opt
         .as_ref()
         .map_or_else(|| "0.00".to_owned(), |s| fmt_dollar_str(&s.net_worth.total));
+    let mut show_nw_breakdown = use_signal(|| false);
     let unpaid_committed_opt = snap_opt.as_ref().and_then(|s| {
         Decimal::from_str(s.net_worth.liabilities.trim())
             .ok()
             .filter(|d| *d > Decimal::ZERO)
             .map(fmt_decimal_2dp)
     });
+    let fmt_opt_money = |opt: Option<&str>| {
+        opt.and_then(|v| Decimal::from_str(v.trim()).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .map(fmt_decimal_2dp)
+    };
+    let nw_unpaid_opt = snap_opt
+        .as_ref()
+        .and_then(|s| fmt_opt_money(s.net_worth.unpaid_committed.as_deref()));
+    let nw_held_opt = snap_opt
+        .as_ref()
+        .and_then(|s| fmt_opt_money(s.net_worth.held_owed.as_deref()));
+    let nw_untriaged_opt = snap_opt
+        .as_ref()
+        .and_then(|s| fmt_opt_money(s.net_worth.untriaged_inflows.as_deref()));
     let invested_total = snap_opt.as_ref().map_or_else(
         || "0.00".to_owned(),
         |s| fmt_dollar_str(&s.net_worth.total_positions),
@@ -434,8 +449,52 @@ pub fn PortfolioReviewView() -> Element {
                     span { class: "portfolio-kpi__label", "Net Worth" }
                     strong { class: "portfolio-kpi__value", "${net_worth_total}" }
                     if let Some(unpaid) = unpaid_committed_opt {
-                        span { class: "portfolio-kpi__sub amount--negative",
-                            "Less unpaid committed & held: -${unpaid}"
+                        {
+                            let mut tip_parts = Vec::new();
+                            if let Some(ref u) = nw_unpaid_opt {
+                                tip_parts.push(format!("Unpaid committed: -${u}"));
+                            }
+                            if let Some(ref h) = nw_held_opt {
+                                tip_parts.push(format!("Held for others: -${h}"));
+                            }
+                            if let Some(ref t) = nw_untriaged_opt {
+                                tip_parts.push(format!("Untriaged inflows: -${t}"));
+                            }
+                            let tip_text = if tip_parts.is_empty() {
+                                format!("Deductions: -${unpaid}")
+                            } else {
+                                tip_parts.join(" · ")
+                            };
+                            let breakdown_open = show_nw_breakdown();
+                            rsx! {
+                                div { class: "nw-deductions-row",
+                                    span { class: "portfolio-kpi__sub amount--negative",
+                                        "Less deductions: -${unpaid}"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "nw-help-btn",
+                                        title: "{tip_text}",
+                                        aria_label: "Show Net Worth deductions breakdown",
+                                        aria_expanded: "{breakdown_open}",
+                                        onclick: move |_| show_nw_breakdown.set(!breakdown_open),
+                                        "?"
+                                    }
+                                    if breakdown_open {
+                                        div { class: "nw-help-popover", role: "status",
+                                            if let Some(u) = nw_unpaid_opt {
+                                                div { "Unpaid committed: -${u}" }
+                                            }
+                                            if let Some(h) = nw_held_opt {
+                                                div { "Held for others: -${h}" }
+                                            }
+                                            if let Some(t) = nw_untriaged_opt {
+                                                div { "Untriaged inflows: -${t}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -878,6 +937,7 @@ fn AggregateAccountTable(
 
     // Compute Portfolio Total footer using exact Decimal math (`BUDGET-MONEY-1`).
     let mut tot_mv = Decimal::ZERO;
+    let mut tot_unavail = Decimal::ZERO;
     let mut tot_today = Decimal::ZERO;
     let mut has_today = false;
     let mut tot_cost = Decimal::ZERO;
@@ -890,6 +950,13 @@ fn AggregateAccountTable(
     for s in &summaries {
         if let Ok(mv) = Decimal::from_str(s.market_value.trim()) {
             tot_mv += mv;
+        }
+        if let Some(u) = s
+            .unavailable_cash
+            .as_deref()
+            .and_then(|v| Decimal::from_str(v.trim()).ok())
+        {
+            tot_unavail += u;
         }
         if let Some(d) = s
             .today_change
@@ -1022,6 +1089,13 @@ fn AggregateAccountTable(
                                                 "(Est.)"
                                             }
                                         }
+                                        if let Some(unavail) = s.unavailable_cash.as_deref() {
+                                            div {
+                                                class: "account-cell-sub",
+                                                title: "{s.unavailable_reason.clone().unwrap_or_else(|| \"Pending, untriaged, or held cash\".to_owned())}",
+                                                "(${fmt_dollar_str(unavail)} unavailable)"
+                                            }
+                                        }
                                     }
                                     td { class: "{today_cls}", "{today_txt}" }
                                     td { class: "{gain_cls}", "{gain_txt}" }
@@ -1043,6 +1117,13 @@ fn AggregateAccountTable(
                                     class: "badge-mini badge-mini--est",
                                     title: "Includes one or more accounts with S&P 500 proxy or DRIP/payroll estimates",
                                     "(Est.)"
+                                }
+                            }
+                            if tot_unavail > Decimal::ZERO {
+                                div {
+                                    class: "account-cell-sub",
+                                    title: "Total cash currently inaccessible across cash accounts (pending outflows, untriaged inflows, or held money)",
+                                    "(${fmt_decimal_2dp(tot_unavail)} unavailable)"
                                 }
                             }
                         }
