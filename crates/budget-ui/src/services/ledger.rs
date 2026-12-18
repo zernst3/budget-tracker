@@ -491,6 +491,16 @@ fn build_days_core(
     let split_parents: std::collections::HashSet<budget_domain::ids::TransactionId> =
         txns.iter().filter_map(|t| t.split_parent_id).collect();
     for t in txns {
+        if separate_pending
+            && ((!t.is_triaged()
+                && !t.is_carryover()
+                && !t.is_fund_draw
+                && !buffer_financed_txn_ids.contains(&t.id))
+                || t.is_held()
+                || (t.status == TransactionStatus::Pending && t.amount.is_positive()))
+        {
+            continue;
+        }
         let is_income = t.is_income();
         let counts =
             counts_in_month_expense_remaining(t, &[], buffer_financed_txn_ids) && !t.is_carryover();
@@ -789,7 +799,11 @@ fn compute_month_income_and_expenses(
     let mut pending_expenses = Money::ZERO;
 
     for t in transactions {
-        if !counts_in_budget(t.status) || t.is_matched_placeholder() || t.is_transfer {
+        if !counts_in_budget(t.status)
+            || t.is_matched_placeholder()
+            || t.is_transfer
+            || (!t.is_triaged() && !t.is_carryover())
+        {
             continue;
         }
         match t.income_kind {
@@ -1624,5 +1638,49 @@ mod tests {
         let jan_effective = apply_pending_month_boundary(Vec::new(), dec_txns, 2027, 1);
         assert_eq!(jan_effective.len(), 1);
         assert_eq!(jan_effective[0].id, last_bday_pending.id);
+    }
+
+    #[test]
+    fn untriaged_rows_are_excluded_from_ledger_and_committed_totals() {
+        let cat = CategoryId::generate();
+        let names = std::collections::HashMap::from([(cat, "Groceries".to_owned())]);
+
+        // One triaged settled expense and one triaged pending expense.
+        let triaged_settled = txn(day(2026, 12, 10), Some(cat), Money::from_minor(-5_000));
+        let mut triaged_pending = txn(day(2026, 12, 16), Some(cat), Money::from_minor(-2_500));
+        triaged_pending.status = TransactionStatus::Pending;
+
+        // One untriaged pending inflow (e.g. pending deposit not yet split/triaged)
+        // and one untriaged settled outflow. Neither may appear in `/budget` or
+        // distort Committed / Actual / Total Remainder.
+        let mut untriaged_pending_inflow = txn(day(2026, 12, 17), None, Money::from_minor(130_871));
+        untriaged_pending_inflow.status = TransactionStatus::Pending;
+        let untriaged_settled = txn(day(2026, 12, 17), None, Money::from_minor(-4_200));
+
+        let txns = vec![
+            triaged_settled,
+            triaged_pending,
+            untriaged_pending_inflow,
+            untriaged_settled,
+        ];
+
+        let (days, month_total) = build_days_with_pending(&txns, &names, &[], true);
+        // Only the 2 triaged rows appear: Dec 10 (-$50.00) and Pending (-$25.00).
+        let rendered_count: usize = days.iter().map(|d| d.transactions.len()).sum();
+        assert_eq!(rendered_count, 2);
+        assert_eq!(month_total, Money::from_minor(-7_500));
+
+        let (spent_map, _) = super::build_category_spent_maps(&txns, &[]);
+        let flow = compute_month_income_and_expenses(
+            &txns,
+            &[],
+            &[],
+            &spent_map,
+            Money::from_minor(500_000),
+            true,
+        );
+        assert_eq!(flow.actual_spent, Money::from_minor(-5_000));
+        assert_eq!(flow.pending_expenses, Money::from_minor(-2_500));
+        assert_eq!(flow.month_expenses, Money::from_minor(-7_500));
     }
 }

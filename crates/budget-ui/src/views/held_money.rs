@@ -1,27 +1,22 @@
 //! `/portfolio`: money you hold that is not yours to spend
 //! (`docs/PLAID_SYNC_DESIGN.md` §2.11), e.g. a sublet's security deposit.
 //!
-//! Held money sits in your bank balance, so Cash and Net Worth above include
-//! it; this card says how much of that is owed back. Each name's balance is the
-//! sum of its rows: what came in minus what went back. A name at zero is settled.
-//! Undo puts one row back in `/pending`.
+//! Held money sits in your bank balance, so Cash above includes it while Net
+//! Worth subtracts what you hold for others. Each name's balance is the sum of
+//! its rows: what came in minus what went back. A name at zero is settled.
+//! Read-only here — undo lives in `/pending` (Recently triaged) and `/budget`.
 
 use dioxus::prelude::*;
 
 use budget_domain::Money;
 
-use crate::services::{HeldBalanceDto, list_held_balances, undo_split_or_hold};
+use crate::services::{HeldBalanceDto, list_held_balances};
 use crate::views::ledger::fmt_currency;
 
-/// The held-money card. Renders nothing while there is no held money.
+/// The held-money card (read-only). Renders nothing while there is no held money.
 #[component]
 pub fn HeldMoney() -> Element {
-    let mut refresh = use_signal(|| 0_u32);
-    let mut error = use_signal(|| None::<String>);
-    let balances = use_resource(move || {
-        let _ = refresh();
-        async move { list_held_balances().await }
-    });
+    let balances = use_resource(move || async move { list_held_balances().await });
 
     let list: Vec<HeldBalanceDto> = match &*balances.read() {
         Some(Ok(list)) if !list.is_empty() => list.clone(),
@@ -38,16 +33,13 @@ pub fn HeldMoney() -> Element {
         section { class: "portfolio-card held-money", aria_label: "Held money",
             h2 { "Held money" }
             p { class: "text-muted",
-                "Money in your accounts that is not yours to spend, or money you paid out that is owed back. Cash and Net Worth above include what you hold; none of it is counted as income or spending."
+                "Money in your accounts that is not yours to spend, or money you paid out that is owed back. Cash above includes what you hold; Net Worth subtracts what you hold for others. None of it is counted as income or spending."
             }
             if !held_for_others.is_zero() {
                 p { "Held for others: " strong { "{fmt_currency(held_for_others)}" } }
             }
             if !owed_to_you.is_zero() {
                 p { "Owed back to you: " strong { "{fmt_currency(owed_to_you)}" } }
-            }
-            if let Some(msg) = error() {
-                p { class: "text-error", role: "alert", "{msg}" }
             }
             for balance in list {
                 div { class: "held-money__group", key: "{balance.label}",
@@ -64,29 +56,6 @@ pub fn HeldMoney() -> Element {
                                         td { class: "amount", "{fmt_currency(row.amount)}" }
                                         td { "{row.description}" }
                                         td { class: "text-muted col-opt", "{row.comment.clone().unwrap_or_default()}" }
-                                        td {
-                                            button {
-                                                r#type: "button",
-                                                class: "btn--ghost",
-                                                title: "Not held money after all: put this row back in Pending",
-                                                onclick: {
-                                                    let id = row.id.clone();
-                                                    move |_| {
-                                                        let id = id.clone();
-                                                        spawn(async move {
-                                                            match undo_split_or_hold(id).await {
-                                                                Ok(()) => {
-                                                                    error.set(None);
-                                                                    refresh.set(refresh() + 1);
-                                                                }
-                                                                Err(e) => error.set(Some(format!("Could not undo: {e}"))),
-                                                            }
-                                                        });
-                                                    }
-                                                },
-                                                "Undo"
-                                            }
-                                        }
                                     }
                                 }
                             }

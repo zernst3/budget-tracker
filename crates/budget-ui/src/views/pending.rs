@@ -67,10 +67,11 @@ use crate::Route;
 use crate::components::{NavBar, WindowControls};
 use crate::services::{
     CsvScanResultDto, EnvelopeCategoryDto, FundDto, OpenPendingChargeDto, PendingRowDto,
-    TreatmentDto, TriageRequestDto, TriageSuggestionDto, delete_ledger_transaction,
-    get_data_source_modes, get_envelope_summary, get_pending_inbox, list_funds, list_held_balances,
-    list_open_pending_charges, logout, scan_bank_csv_folder, suggest_pending_triage,
-    sync_plaid_vault_accounts, triage_transaction,
+    RecentlyTriagedDto, TreatmentDto, TriageRequestDto, TriageSuggestionDto,
+    delete_ledger_transaction, get_data_source_modes, get_envelope_summary, get_pending_inbox,
+    list_funds, list_held_balances, list_open_pending_charges, list_recently_triaged, logout,
+    scan_bank_csv_folder, suggest_pending_triage, sync_plaid_vault_accounts, triage_transaction,
+    undo_triage_transaction,
 };
 use crate::views::amazon_email_reviews::AmazonEmailReviews;
 use crate::views::csv_import_dialog::{CsvImportDialog, format_upload_summary};
@@ -678,6 +679,96 @@ pub fn PendingView() -> Element {
                         }
                     }
                 }
+
+                // -- Recently triaged (collapsible history with Undo) --
+                RecentlyTriagedSection {
+                    refresh,
+                    on_changed: move |()| refresh.set(refresh() + 1),
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn RecentlyTriagedSection(refresh: Signal<u32>, on_changed: EventHandler<()>) -> Element {
+    let mut open = use_signal(|| false);
+    let mut busy_id = use_signal(|| Option::<String>::None);
+    let mut error = use_signal(|| Option::<String>::None);
+    let rows = use_resource(move || {
+        let _ = refresh();
+        async move { list_recently_triaged().await }
+    });
+
+    let list: Vec<RecentlyTriagedDto> = match &*rows.read() {
+        Some(Ok(items)) if !items.is_empty() => items.clone(),
+        _ => return rsx! {},
+    };
+    let count = list.len();
+    let is_open = open();
+
+    rsx! {
+        section { class: "pre-plaid", style: "margin-top: 1.5rem;", aria_label: "Recently triaged",
+            div { style: "display: flex; align-items: center; gap: 0.75rem;",
+                h2 { class: "pre-plaid__title", style: "margin: 0;", "Recently triaged ({count})" }
+                button {
+                    r#type: "button",
+                    class: "btn--ghost",
+                    onclick: move |_| open.set(!is_open),
+                    if is_open { "Hide" } else { "Show" }
+                }
+            }
+            if is_open {
+                p { class: "text-muted", style: "margin: 0.4rem 0 0.75rem;",
+                    "This month's triaged transactions. Click Undo to send a row back to the triage inbox above."
+                }
+                if let Some(msg) = error() {
+                    p { class: "text-error", role: "alert", "{msg}" }
+                }
+                div { class: "inbox",
+                    for row in list {
+                        div { class: "inbox-card", key: "{row.id}",
+                            div { class: "inbox-card__header",
+                                span { class: "inbox-card__date", "{row.date}" }
+                                span { class: "inbox-card__amount", "{fmt_currency(row.amount)}" }
+                                if row.status == "pending" {
+                                    span { class: "badge-mini badge--pending", "Pending" }
+                                }
+                                span { class: "inbox-card__desc", "{row.description}" }
+                                span { class: "badge-mini", "{row.treatment_label}" }
+                                if row.can_undo {
+                                    button {
+                                        r#type: "button",
+                                        class: "btn--ghost pre-plaid__remove",
+                                        title: "Send this row back to the triage inbox",
+                                        disabled: busy_id().as_deref() == Some(row.id.as_str()),
+                                        onclick: {
+                                            let id = row.id.clone();
+                                            move |_| {
+                                                let id = id.clone();
+                                                busy_id.set(Some(id.clone()));
+                                                spawn(async move {
+                                                    match undo_triage_transaction(id).await {
+                                                        Ok(()) => {
+                                                            error.set(None);
+                                                            on_changed.call(());
+                                                        }
+                                                        Err(e) => error.set(Some(format!("Could not undo: {e}"))),
+                                                    }
+                                                    busy_id.set(None);
+                                                });
+                                            }
+                                        },
+                                        "Undo"
+                                    }
+                                }
+                            }
+                            if let Some(c) = row.comment.as_deref().filter(|s| !s.trim().is_empty()) {
+                                p { class: "text-muted", style: "margin: 0.25rem 0 0;", "{c}" }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1062,11 +1153,19 @@ fn PendingRowCard(
                 }
 
                 // Submit & Delete (Delete is a CSV / Local-mode workaround).
-                button {
-                    class: "triage-btn",
-                    disabled: draft.submitting,
-                    onclick: on_submit,
-                    if draft.submitting { "Triaging…" } else { "Triage" }
+                // Pending inflows cannot be triaged until they post (income never
+                // counts until settled, and split/hold requires a posted row).
+                if row.is_pending && row.amount.is_positive() {
+                    span { class: "text-muted",
+                        "Waiting to post — deposits can be triaged or split once settled."
+                    }
+                } else {
+                    button {
+                        class: "triage-btn",
+                        disabled: draft.submitting,
+                        onclick: on_submit,
+                        if draft.submitting { "Triaging…" } else { "Triage" }
+                    }
                 }
                 if csv_mode && !row.is_split_part {
                     button {

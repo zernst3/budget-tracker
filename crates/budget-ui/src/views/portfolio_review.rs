@@ -435,7 +435,7 @@ pub fn PortfolioReviewView() -> Element {
                     strong { class: "portfolio-kpi__value", "${net_worth_total}" }
                     if let Some(unpaid) = unpaid_committed_opt {
                         span { class: "portfolio-kpi__sub amount--negative",
-                            "Less unpaid committed: -${unpaid}"
+                            "Less unpaid committed & held: -${unpaid}"
                         }
                     }
                 }

@@ -417,7 +417,10 @@ fn render_market_context(prompt: &mut String, snapshot: &PortfolioSnapshot) {
          The market-wide news at the end (rates, legislation, oil, conflicts) \
          is not about any one holding: cite it as [market:ID] and present it \
          only as a POSSIBLE cause, and only when the item concerns the \
-         holding's company, its industry, or a broad market driver.\n",
+         holding's company, its industry, or a broad market driver. \
+         When naming any holding in news or narrative text, format it as \
+         \"Company Name (TICKER)\" when the company or fund name is known \
+         (otherwise use the bare ticker).\n",
     );
     let mut listed: Vec<&str> = Vec::new();
     for pp in &snapshot.positions {
